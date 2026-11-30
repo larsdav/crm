@@ -78,6 +78,10 @@ npm run e2e       # browser smoke test against the preview (needs Playwright)
 
 ## Deploy
 
+**Live at https://crm.predigg.com** (first deployed 30 Nov 2026). The Turnstile secret is stored in the Worker, and predigg.com's Email Routing catch-all points at the Worker. The Worker rejects any address that isn't a `@crm.predigg.com` workspace alias.
+
+Deploying from a Claude Code cloud session: the session proxy replaces `Authorization` headers to api.cloudflare.com with the saved token, which breaks Wrangler's static asset upload (that step uses a short-lived upload token). Code-only deploys work normally. When static files change, upload them through the Cloudflare connector first; Wrangler then finds nothing missing. Deploying from GitHub Actions has no such issue.
+
 Production is `crm.predigg.com` (the `production` environment in `wrangler.jsonc`). These already exist in the Cloudflare account:
 - **D1:** `crm-control`, with migrations 0001 and 0002 applied.
 - **R2:** the `crm-files` bucket.
