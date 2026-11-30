@@ -93,7 +93,7 @@
   ],
 
   // Nightly backup of every workspace to R2 (03:17 UTC).
-  "triggers": { "crons": ["17 3 * * *"] },
+  "triggers": { "crons": ["17 3 * * *", "7 * * * *"] },
 
   // Production: build with `CLOUDFLARE_ENV=production npm run build`, then deploy.
   // Bindings aren't inherited by environments, so they're repeated here.
@@ -150,7 +150,7 @@
         { "name": "crm-restores", "binding": "RESTORES", "class_name": "RestoreWorkflow" },
         { "name": "crm-deletions", "binding": "DELETIONS", "class_name": "WorkspaceDeletionWorkflow" }
       ],
-      "triggers": { "crons": ["17 3 * * *"] }
+      "triggers": { "crons": ["17 3 * * *", "7 * * * *"] }
     }
   }
 }

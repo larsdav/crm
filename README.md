@@ -180,6 +180,11 @@ npm run deploy
 
     It upserts in batches, prunes listings the new release dropped, and rebuilds the filter counts. Use `--sql out.sql` with `wrangler d1 execute crm-directory --local --file out.sql` for local development.
 
+- **Daily summary email**: at 7am in each user's own timezone (taken from their browser), one email covers overdue and due-today tasks, deals closing in the next two weeks, and deals gone quiet, across all their workspaces.
+  - Only sent on days with something to do, and never twice for the same day.
+  - Turn it off in Settings → Your account, or with the one-click unsubscribe link (`List-Unsubscribe`, RFC 8058). Visiting the link only shows a confirm button, so mail scanners can't unsubscribe anyone.
+  - An hourly cron (`7 * * * *`) queues the users who are due.
+
 ## Sign-in methods
 
 - **Email link** (always on) with Turnstile bot protection.

@@ -6,6 +6,7 @@
 import { chunk, embed, extractFromEmail, vectorsEnabled, aiEnabled } from "./ai";
 import { isSafeOutboundUrl, signPayload } from "./lib/net";
 import { lookupCompany } from "./enrich";
+import { sendDigest } from "./digest";
 
 export interface WebhookEvent {
   id: string;
@@ -28,7 +29,8 @@ export type QueueMessage =
       event: WebhookEvent;
     }
   | { kind: "embed" | "unembed" | "extract"; workspace_id: string; activity_id: string }
-  | { kind: "enrich"; workspace_id: string; company_id: string };
+  | { kind: "enrich"; workspace_id: string; company_id: string }
+  | { kind: "digest"; user_id: string; date: string };
 
 const MAX_CHUNKS = 4;
 
@@ -50,9 +52,22 @@ export async function handleQueue(batch: MessageBatch<QueueMessage>, env: Env): 
         ? deliver(msg as Message<Extract<QueueMessage, { kind: "webhook" }>>, env)
         : msg.body.kind === "enrich"
           ? enrichJob(msg as Message<Extract<QueueMessage, { kind: "enrich" }>>, env)
-          : aiJob(msg, env),
+          : msg.body.kind === "digest"
+            ? digestJob(msg as Message<Extract<QueueMessage, { kind: "digest" }>>, env)
+            : aiJob(msg, env),
     ),
   );
+}
+
+/** One user's daily summary. The day is claimed before sending, so a retry can't send twice. */
+async function digestJob(msg: Message<Extract<QueueMessage, { kind: "digest" }>>, env: Env): Promise<void> {
+  try {
+    await sendDigest(env, msg.body.user_id, msg.body.date);
+    msg.ack();
+  } catch (err) {
+    console.error(JSON.stringify({ level: "error", where: "digest", user: msg.body.user_id, error: String(err).slice(0, 300) }));
+    msg.ack(); // a missed digest isn't worth retrying into a duplicate
+  }
 }
 
 /** Website lookup for a company. A failed lookup is stored (and shown) rather than retried forever. */

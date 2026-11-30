@@ -6,6 +6,9 @@ export { WorkspaceDO } from "./do/workspace";
 export { AutomationWorkflow } from "./workflows";
 export { ExportWorkflow, RestoreWorkflow, WorkspaceDeletionWorkflow } from "./jobs";
 import { deletePrefix } from "./jobs";
+import { dueDigests } from "./digest";
+
+export const DIGEST_CRON = "7 * * * *";
 
 export default {
   fetch: app.fetch,
@@ -24,8 +27,14 @@ export default {
   },
 
   /** Nightly: back up every workspace to R2 and purge expired auth rows. */
-  async scheduled(_controller, env, ctx) {
+  async scheduled(controller, env, ctx) {
     const now = Date.now();
+    // Hourly: queue the daily summaries for users whose local time is 7am.
+    if (controller.cron === DIGEST_CRON) {
+      const due = await dueDigests(env, now);
+      for (let i = 0; i < due.length; i += 100) await env.EVENTS.sendBatch(due.slice(i, i + 100).map((d) => ({ body: { kind: "digest" as const, ...d } })));
+      return;
+    }
     ctx.waitUntil(
       env.DB.batch([
         env.DB.prepare(`DELETE FROM sessions WHERE expires_at < ?`).bind(now),

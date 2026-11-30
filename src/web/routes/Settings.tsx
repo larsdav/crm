@@ -756,6 +756,13 @@ function Account() {
       toast({ message: "Saved", tone: "info" });
     },
   });
+  const digest = useMutation({
+    mutationFn: (on: boolean) => api("/me/preferences", { method: "PATCH", body: { digest: on } }),
+    onSuccess: (_d, on) => {
+      qc.invalidateQueries({ queryKey: ["me"] });
+      toast({ message: on ? "Daily summary on" : "Daily summary off", tone: "info" });
+    },
+  });
   const [deleting, setDeleting] = useState(false);
   const delAccount = useMutation({
     mutationFn: () => api("/me", { method: "DELETE", body: { confirm_email: me.data?.user.email } }),
@@ -781,6 +788,20 @@ function Account() {
         </div>
         <Button type="submit" loading={save.isPending} disabled={!name.trim()}>Save</Button>
       </form>
+      <label className="mt-4 flex items-start gap-2 text-sm">
+        <input
+          type="checkbox"
+          className="mt-0.5"
+          checked={!!me.data?.user.digest}
+          onChange={(e) => digest.mutate(e.target.checked)}
+          disabled={digest.isPending}
+        />
+        <span>
+          Email me a daily summary at 7am
+          {me.data?.user.timezone && <span className="text-muted"> ({me.data.user.timezone.replace(/_/g, " ")})</span>}
+          <span className="block text-xs text-muted">Overdue and due tasks, deals closing soon and deals gone quiet. Only sent when there's something to do.</span>
+        </span>
+      </label>
       <div className="mt-4 flex flex-wrap gap-2">
         <Button variant="ghost" onClick={() => logoutAll.mutate()} loading={logoutAll.isPending}>
           Sign out of all devices

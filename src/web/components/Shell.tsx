@@ -52,6 +52,15 @@ export function Shell() {
   const [navOpen, setNavOpen] = useState(false);
 
   useLiveUpdates(wid);
+  // Keep the user's timezone current so the daily summary arrives at 7am their time.
+  const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  useEffect(() => {
+    if (me.data && browserTz && me.data.user.timezone !== browserTz) {
+      api("/me/preferences", { method: "PATCH", body: { timezone: browserTz } })
+        .then(() => qc.invalidateQueries({ queryKey: ["me"] }))
+        .catch(() => undefined);
+    }
+  }, [me.data, browserTz, qc]);
   const objects = useObjects(wid);
   useEffect(() => localStorage.setItem("last-workspace", wid), [wid]);
   useHotkey(isPalette, () => setPalette(true));
