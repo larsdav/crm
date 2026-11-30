@@ -381,7 +381,7 @@ export async function openBrowser<B>(launcher: BrowserLauncher<B>, binding: unkn
 }
 
 async function renderWithBrowser(env: Env, url: string): Promise<string | null> {
-  const binding = (env as { BROWSER?: Fetcher }).BROWSER;
+  const binding = (env as unknown as { BROWSER?: unknown }).BROWSER;
   if (!binding) return null;
   const { default: puppeteer } = await import("@cloudflare/puppeteer");
   const { browser } = await openBrowser(puppeteer as unknown as BrowserLauncher<import("@cloudflare/puppeteer").Browser>, binding);

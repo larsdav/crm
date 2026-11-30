@@ -11,6 +11,7 @@ import { Dialog, Spinner } from "./ui";
 interface Hit {
   object_type: string;
   object_id: string;
+  kind?: string | null;
   title: string;
   snippet: string;
   target: string | null;
@@ -97,7 +98,7 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
                   </span>
                   <span className="shrink-0 text-xs text-muted">
                     {h.match === "semantic" && <span className="mr-1.5 rounded bg-accent-soft px-1 text-accent" title="Matched by meaning, not exact words">≈ meaning</span>}
-                    {TYPE_LABEL[h.object_type]?.one}
+                    {h.kind ?? TYPE_LABEL[h.object_type]?.one}
                   </span>
                 </Command.Item>
               ))}

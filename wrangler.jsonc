@@ -38,6 +38,13 @@
       "database_name": "crm-control",
       "database_id": "00000000-0000-0000-0000-000000000000",
       "migrations_dir": "migrations"
+    },
+    {
+      // Shared, read-only company directory (open data). See scripts/directory/.
+      "binding": "DIRECTORY",
+      "database_name": "crm-directory",
+      "database_id": "00000000-0000-0000-0000-000000000001",
+      "migrations_dir": "migrations-directory"
     }
   ],
 
@@ -118,6 +125,12 @@
           "database_name": "crm-control",
           "database_id": "5d63b4d7-2e66-4ec1-a4a8-ea3116887ac1",
           "migrations_dir": "migrations"
+        },
+        {
+          "binding": "DIRECTORY",
+          "database_name": "crm-directory",
+          "database_id": "134644b2-27e3-496b-b3bb-97c752135f3e",
+          "migrations_dir": "migrations-directory"
         }
       ],
       "durable_objects": { "bindings": [{ "name": "WORKSPACE", "class_name": "WorkspaceDO" }] },

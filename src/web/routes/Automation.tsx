@@ -4,7 +4,7 @@ import { useWorkspace } from "../components/Shell";
 import { Badge, Button, Card, Field, FieldAction, Input, QueryError, Select, SkeletonList, Textarea, useConfirm, useCopy, useToast } from "../components/ui";
 import { api, ApiError } from "../lib/api";
 import { personName, relative } from "../lib/format";
-import { invalidateRecords, useMembers, usePipelines } from "../lib/hooks";
+import { invalidateRecords, useMembers, useObjects, usePipelines } from "../lib/hooks";
 
 // ------------------------------------------------------------------ API keys
 
@@ -256,7 +256,7 @@ export function Webhooks() {
 interface Automation {
   id: string;
   name: string;
-  trigger: { type: string; object_type?: string; stage_id?: string };
+  trigger: { type: string; object_type?: string; object_id?: string; stage_id?: string };
   delay_minutes: number;
   actions: { type: string; title?: string; due_in_days?: number; assign_to?: string; user_id?: string; subject?: string; message?: string }[];
   enabled: number;
@@ -279,6 +279,7 @@ export function Automations() {
   const [trigger, setTrigger] = useState("stage_changed");
   const [objectType, setObjectType] = useState("deals");
   const [stageId, setStageId] = useState("");
+  const objects = useObjects(wid);
   const [delayDays, setDelayDays] = useState("0");
   const [action, setAction] = useState("create_task");
   const [title, setTitle] = useState("Follow up on {{name}}");
@@ -293,7 +294,9 @@ export function Automations() {
     mutationFn: () => {
       const t =
         trigger === "record_created"
-          ? { type: trigger, object_type: objectType }
+          ? objectType.startsWith("records:")
+            ? { type: trigger, object_type: "records", object_id: objectType.slice(8) }
+            : { type: trigger, object_type: objectType }
           : trigger === "stage_changed"
             ? { type: trigger, stage_id: stageId || stages[0]?.id }
             : { type: trigger };
@@ -327,7 +330,13 @@ export function Automations() {
   const describe = (a: Automation) => {
     const when =
       a.trigger.type === "record_created"
-        ? `a ${a.trigger.object_type === "people" ? "person" : a.trigger.object_type?.replace(/s$/, "").replace(/ie$/, "y")} is created`
+        ? `a ${
+            a.trigger.object_type === "records"
+              ? (objects.data?.find((o) => o.id === a.trigger.object_id)?.singular.toLowerCase() ?? "custom record")
+              : a.trigger.object_type === "people"
+                ? "person"
+                : a.trigger.object_type?.replace(/s$/, "").replace(/ie$/, "y")
+          } is created`
         : a.trigger.type === "stage_changed"
           ? `a deal enters ${stages.find((s) => s.id === a.trigger.stage_id)?.label ?? "a stage"}`
           : a.trigger.type === "deal_won"
@@ -421,6 +430,11 @@ export function Automations() {
                   <option value="deals">Deal</option>
                   <option value="people">Person</option>
                   <option value="companies">Company</option>
+                  {objects.data?.map((o) => (
+                    <option key={o.id} value={`records:${o.id}`}>
+                      {o.singular}
+                    </option>
+                  ))}
                 </Select>
               )}
             </Field>

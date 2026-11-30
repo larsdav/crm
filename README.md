@@ -60,8 +60,11 @@ Cron (03:17 UTC) ──▶ backups + auth cleanup
 | Analytics Engine | Per-request API metrics by workspace |
 | Turnstile | Bot protection on sign-in |
 | Cron Triggers | Nightly backups |
-
-Queues (webhook delivery) and Workflows (delayed automations) arrived in Phase 2. Workers AI, Vectorize and Browser Run are Phase 3.
+| Queues | Webhook delivery, AI jobs (embeddings, email extraction), website lookups |
+| Workflows | Delayed automations, exports, backups, restores, workspace deletion |
+| Workers AI + AI Gateway | Summaries, email suggestions, plain-English reports, industry labels |
+| Vectorize | Semantic search over notes and emails |
+| Browser Run | Quote PDFs; rendering JavaScript-only company websites |
 
 ## Develop
 
@@ -93,10 +96,8 @@ CRM_LOCAL_ONLY=1 npm run preview   # fully offline preview: no remote AI/Vectori
 
 **Live at https://crm.predigg.com** (first deployed 30 Nov 2026). The Turnstile secret is stored in the Worker, and predigg.com's Email Routing catch-all points at the Worker. The Worker rejects any address that isn't a `@crm.predigg.com` workspace alias.
 
-Deploying from a Claude Code cloud session: the session proxy replaces `Authorization` headers to api.cloudflare.com with the saved token, which breaks Wrangler's static asset upload (that step uses a short-lived upload token). Code-only deploys work normally. When static files change, upload them through the Cloudflare connector first; Wrangler then finds nothing missing. Deploying from GitHub Actions has no such issue.
-
 Production is `crm.predigg.com` (the `production` environment in `wrangler.jsonc`). These already exist in the Cloudflare account:
-- **D1:** `crm-control`, with migrations 0001 and 0002 applied.
+- **D1:** `crm-control`. Migrations are applied automatically by the deploy command.
 - **R2:** the `crm-files` bucket.
 - **Queues:** `crm-events` and `crm-events-dlq`.
 - **Turnstile:** the sign-in widget.
@@ -104,7 +105,7 @@ Production is `crm.predigg.com` (the `production` environment in `wrangler.jsonc
 
 **Deploys run on Cloudflare Workers Builds** (the Cloudflare ↔ GitHub integration) on every push to `main`:
 - Build command: `CLOUDFLARE_ENV=production npm run build`
-- Deploy command: `npx wrangler d1 migrations apply crm-control --remote --env production && npx wrangler deploy`
+- Deploy command: `npx wrangler d1 migrations apply crm-control --remote --env production && npx wrangler d1 migrations apply crm-directory --remote --env production && npx wrangler deploy`
 
 Builds run on Cloudflare with its own build token, so the static asset upload works normally. GitHub Actions only runs the checks (typecheck, tests, audit, browser smoke test).
 
@@ -153,6 +154,31 @@ npm run deploy
   - **Fetching rules:** plain fetch first. Browser Run renders a page only if it comes back as an empty JavaScript shell.
   - **Safety:** robots.txt is respected, and every redirect is re-checked against the outbound-URL guard (public https hosts only). In Browser Run the same guard is applied to every request the page makes, and images, fonts and media are never loaded. Lookups are capped at 300 per workspace per day. Pages are capped at 1.5 MB and 8 seconds, and the page text is treated as untrusted data in the AI prompt.
   - **Tested** on real homepages (Basecamp, Shopify, Linear), including a prompt-injection attempt in the page text.
+  - **Limit:** automatic lookups are capped at 100 per workspace per day, so a big import doesn't fire thousands of fetches. "Look up" on a company page works past the cap.
+
+- **PDF quotes**: on any deal, "New quote" creates a numbered draft (Q-1001, Q-1002…).
+  - **Building a quote:** add lines from the price book (Settings → Price book) or as custom lines, with quantities (decimals allowed), unit prices and per-line discounts, plus a quote discount, tax, a valid-until date, notes and terms.
+  - **Totals:** calculated in integer cents by one shared function, so the editor, the stored quote and the PDF always match.
+  - **Preview:** a printable page that works anywhere (Print → Save as PDF).
+  - **Download PDF:** rendered by Browser Run with JavaScript off and every network request blocked, then cached in R2 per quote version.
+  - **Send to customer:** emails the PDF to the deal's contact, logs the email on the timeline, and marks the quote sent. Sent quotes are locked; "Duplicate" starts a new draft.
+  - **Accepting** a quote sets the deal's amount to the quote total.
+  - **Settings:** seller details, default terms, tax, validity and paper size (Letter/A4) live in Settings → Quotes.
+  - **Data handling:** quotes are included in backups. Erasing a person scrubs them from quotes and deletes affected PDFs. Webhooks: `quotes.created`, `quotes.sent`, `quotes.accepted`, `quotes.declined`.
+
+- **Find companies**: search 285,000+ Minnesota businesses from Overture Maps open data, and add them to the CRM as companies.
+  - **Searching:** by name, type or city, with filters for city, category, has website, has phone, and unverified listings (hidden by default).
+  - **Adding:** "Add to CRM" copies a listing in with phone, address and industry. It dedupes by an earlier link, then website domain, then the same name in the same city; existing companies only get empty fields filled. The website lookup then fills in the rest.
+  - **Data policy:** companies only. No people, and email only for shared inboxes (info@, sales@ …). Closed places and non-businesses (lakes, parks, monuments…) are dropped. Booking and social platforms aren't treated as a company's website.
+  - **Shared domains:** a domain used by more than 3 listings (franchise agents such as Edward Jones or State Farm, and chains) is shown but never used to merge companies.
+  - **Storage:** a separate shared D1 database (`crm-directory`, binding `DIRECTORY`) with FTS5 search; customer data never goes in it. Attribution is shown on the page.
+  - **Loading or refreshing a state:** export an Overture places CSV with the same columns, then run:
+
+    ```bash
+    CLOUDFLARE_ACCOUNT_ID=… DIRECTORY_DB_ID=… CLOUDFLARE_API_TOKEN=… node scripts/directory/load.ts places.csv --state MN --remote
+    ```
+
+    It upserts in batches, prunes listings the new release dropped, and rebuilds the filter counts. Use `--sql out.sql` with `wrangler d1 execute crm-directory --local --file out.sql` for local development.
 
 ## Platform features added after the November 2026 review
 

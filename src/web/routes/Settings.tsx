@@ -10,6 +10,7 @@ import { invalidateConfig, invalidateRecords, useFields, useMe, useMembers, useO
 import type { ObjectDef } from "../lib/api";
 import { ApiKeys, Automations, Duplicates, Webhooks } from "./Automation";
 import { SwitchCrm } from "./Importer";
+import { ProductsCard, QuoteSettingsCard } from "./QuoteSettings";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -23,6 +24,8 @@ export function SettingsPage() {
       <Members />
       {isAdmin && <CustomObjects />}
       {isAdmin && <CustomFields />}
+      {isAdmin && <QuoteSettingsCard />}
+      {isAdmin && <ProductsCard />}
       {canEdit && <Automations />}
       {canEdit && <Duplicates />}
       {canEdit && <SwitchCrm />}
@@ -547,15 +550,36 @@ function CustomFields() {
 function Import() {
   const { wid } = useWorkspace();
   const qc = useQueryClient();
-  const [type, setType] = useState<"people" | "companies">("people");
+  // "people", "companies", or "records:<custom object id>"
+  const [type, setType] = useState<string>("people");
   const [rows, setRows] = useState<string[][] | null>(null);
   const [mapping, setMapping] = useState<string[]>([]);
   const [result, setResult] = useState<{ created: number; skipped: { index: number; reason: string }[] } | null>(null);
   const [fileError, setFileError] = useState<string | null>(null);
   // Bumped to remount the file input, so the same file can be chosen again after an import.
   const [inputKey, setInputKey] = useState(0);
-  const fields = IMPORT_FIELDS[type];
-  const guess = (header: string[], t: "people" | "companies") => header.map((h) => guessField(h, IMPORT_FIELDS[t] as unknown as { key: string; aliases: string[] }[]));
+  const objects = useObjects(wid);
+  const allFields = useFields(wid);
+  type ImportField = { key: string; label: string; aliases: readonly string[] };
+  /** The CRM fields a CSV column can map to, for people, companies or one custom object. */
+  const fieldsFor = (t: string): readonly ImportField[] => {
+    const oid = t.startsWith("records:") ? t.slice(8) : null;
+    if (!oid) return IMPORT_FIELDS[t as "people" | "companies"];
+    const def = objects.data?.find((o) => o.id === oid);
+    return [
+      { key: "name", label: "Name", aliases: ["name", "title", `${def?.singular.toLowerCase() ?? ""} name`] },
+      ...(def?.link_companies ? [{ key: "company", label: "Company name", aliases: ["company", "company name", "organization", "account"] }] : []),
+      ...(allFields.data ?? [])
+        .filter((f) => f.object_type === oid)
+        .map((f) => ({ key: `custom.${f.key}`, label: f.label, aliases: [f.label.toLowerCase(), f.key.replace(/_/g, " ")] })),
+    ];
+  };
+  const objectId = type.startsWith("records:") ? type.slice(8) : null;
+  const objectDef = objects.data?.find((o) => o.id === objectId);
+  const fields = fieldsFor(type);
+  const guess = (header: string[], t: string) => header.map((h) => guessField(h, fieldsFor(t) as unknown as { key: string; aliases: string[] }[]));
+  const required = type === "people" ? "first_name" : "name";
+  const many = objectDef?.plural.toLowerCase() ?? TYPE_LABEL[type]?.many.toLowerCase() ?? "records";
 
   const onFile = async (file: File | undefined) => {
     setResult(null);
@@ -585,7 +609,8 @@ function Import() {
       let created = 0;
       const skipped: { index: number; reason: string }[] = [];
       for (let i = 0; i < data.length; i += 1000) {
-        const res = await api<{ created: number; skipped: { index: number; reason: string }[] }>(`/w/${wid}/import/${type}`, {
+        const path = objectId ? `/w/${wid}/import/records?object_id=${objectId}` : `/w/${wid}/import/${type}`;
+        const res = await api<{ created: number; skipped: { index: number; reason: string }[] }>(path, {
           body: { rows: data.slice(i, i + 1000) },
         });
         created += res.created;
@@ -611,7 +636,7 @@ function Import() {
               className="w-40"
               value={type}
               onChange={(e) => {
-                const t = e.target.value as "people" | "companies";
+                const t = e.target.value;
                 setType(t);
                 setResult(null);
                 // The chosen file stays: only the column matching depends on the type.
@@ -620,6 +645,11 @@ function Import() {
             >
               <option value="people">People</option>
               <option value="companies">Companies</option>
+              {objects.data?.map((o) => (
+                <option key={o.id} value={`records:${o.id}`}>
+                  {o.plural}
+                </option>
+              ))}
             </Select>
           )}
         </Field>
@@ -646,7 +676,7 @@ function Import() {
             ))}
           </div>
           <Button variant="primary" loading={run.isPending} onClick={() => run.mutate()}
-            disabled={!mapping.includes(type === "people" ? "first_name" : "name")}>
+            disabled={!mapping.includes(required)}>
             Import {rows.length - 1} rows
           </Button>
           {run.error && (
@@ -659,7 +689,7 @@ function Import() {
       )}
       {result && (
         <div className="mt-4 text-sm" role="status">
-          <p>Imported {result.created} {TYPE_LABEL[type].many.toLowerCase()}.</p>
+          <p>Imported {result.created} {many}.</p>
           {result.skipped.length > 0 && (
             <details className="mt-1">
               <summary className="cursor-pointer text-muted">{result.skipped.length} rows skipped</summary>

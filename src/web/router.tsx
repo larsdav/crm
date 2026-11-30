@@ -73,6 +73,16 @@ const objectList = createRoute({
   path: "/o/$oid",
   component: lazyRouteComponent(() => import("./routes/ObjectPage"), "ObjectListPage"),
 });
+const findCompanies = createRoute({
+  getParentRoute: () => wsRoute,
+  path: "/find",
+  component: lazyRouteComponent(() => import("./routes/FindCompanies"), "FindCompaniesPage"),
+});
+const quote = createRoute({
+  getParentRoute: () => wsRoute,
+  path: "/quotes/$qid",
+  component: lazyRouteComponent(() => import("./routes/Quote"), "QuotePage"),
+});
 const record = createRoute({
   getParentRoute: () => wsRoute,
   path: "/$type/$id",
@@ -85,7 +95,7 @@ const routeTree = root.addChildren([
   verify,
   invite,
   onboarding,
-  wsRoute.addChildren([today, people, companies, deals, tasks, dashboard, reports, settings, objectList, record]),
+  wsRoute.addChildren([today, people, companies, deals, tasks, dashboard, reports, settings, objectList, quote, findCompanies, record]),
 ]);
 
 export const router = createRouter({ routeTree, defaultPreload: "intent", defaultPendingComponent: FullPageSpinner });

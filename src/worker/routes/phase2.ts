@@ -1,3 +1,5 @@
+import { reportSpec } from "../../shared/reports";
+import { productInput, quoteInput, quotePatch } from "../../shared/quotes";
 import { Hono } from "hono";
 import { z } from "zod";
 import {
@@ -6,7 +8,11 @@ import {
   companyInput,
   dealInput,
   mergeInput,
+  noteInput,
+  objectDefInput,
+  objectDefPatch,
   personInput,
+  recordInput,
   sendEmailInput,
   taskInput,
   WEBHOOK_EVENTS,
@@ -197,6 +203,49 @@ export function openApiDocument(appUrl: string) {
       ...record("companies", companyInput),
       ...record("deals", dealInput),
       ...record("tasks", taskInput),
+      ...record("records", recordInput),
+      "/w/{workspace_id}/objects": {
+        get: { summary: "Custom object types (Projects, Contracts…). Their records live under /records?object_id=…", responses: { 200: { description: "{ items }" } } },
+        post: { summary: "Define a custom object (admin)", requestBody: { content: { "application/json": { schema: schema(objectDefInput) } } }, responses: { 201: { description: "Created" } } },
+      },
+      "/w/{workspace_id}/objects/{id}": {
+        patch: { summary: "Rename or change links (admin)", requestBody: { content: { "application/json": { schema: schema(objectDefPatch) } } }, responses: { 200: { description: "Updated" } } },
+        delete: { summary: "Remove the object type; its records are soft-deleted (admin)", responses: { 200: { description: "{ records }" } } },
+      },
+      "/w/{workspace_id}/notes": { post: { summary: "Log a note, call or meeting on a record", requestBody: { content: { "application/json": { schema: schema(noteInput) } } }, responses: { 201: { description: "Activity" } } } },
+      "/w/{workspace_id}/reports/catalog": { get: { summary: "Objects and fields reports can use", responses: { 200: { description: "{ catalog, currencies }" } } } },
+      "/w/{workspace_id}/reports/run": {
+        post: { summary: "Run a report spec", requestBody: { content: { "application/json": { schema: schema(z.object({ spec: reportSpec })) } } }, responses: { 200: { description: "{ rows, total, value_type, currency }" }, 422: { description: "Field not in the catalog" } } },
+      },
+      "/w/{workspace_id}/reports/ask": {
+        post: { summary: "Plain-English question to a validated spec and its result (needs AI)", requestBody: { content: { "application/json": { schema: schema(z.object({ question: z.string() })) } } }, responses: { 200: { description: "{ spec, result }" } } },
+      },
+      "/w/{workspace_id}/reports": { get: { summary: "Saved reports", responses: { 200: { description: "{ items }" } } }, post: { summary: "Save a report", responses: { 201: { description: "Saved" } } } },
+      "/w/{workspace_id}/products": {
+        get: { summary: "Price book (add ?all=1 for archived)", responses: { 200: { description: "{ items }" } } },
+        post: { summary: "Add a product (admin)", requestBody: { content: { "application/json": { schema: schema(productInput) } } }, responses: { 201: { description: "Created" } } },
+      },
+      "/w/{workspace_id}/quotes": {
+        get: { summary: "Quotes, optionally for one deal", parameters: [{ name: "deal_id", in: "query" }], responses: { 200: { description: "{ items }" } } },
+        post: { summary: "Create a draft quote. Money in minor units; quantity in thousandths; percentages in basis points.", requestBody: { content: { "application/json": { schema: schema(quoteInput) } } }, responses: { 201: { description: "Quote with lines and totals" } } },
+      },
+      "/w/{workspace_id}/quotes/{id}": {
+        get: { summary: "Quote with lines and totals", responses: { 200: { description: "Quote" } } },
+        patch: { summary: "Edit a draft (If-Match: \"<version>\")", requestBody: { content: { "application/json": { schema: schema(quotePatch) } } }, responses: { 200: { description: "Quote" }, 409: { description: "Sent quotes are locked" } } },
+        delete: { summary: "Delete a draft", responses: { 204: { description: "Deleted" } } },
+      },
+      "/w/{workspace_id}/quotes/{id}/status": { post: { summary: "Mark sent, accepted (sets the deal amount) or declined", responses: { 200: { description: "Quote" } } } },
+      "/w/{workspace_id}/quotes/{id}/pdf": { get: { summary: "The quote as a PDF", responses: { 200: { description: "application/pdf" } } } },
+      "/w/{workspace_id}/directory/search": {
+        get: {
+          summary: "Search the open-data business directory (companies only)",
+          parameters: ["q", "state", "city", "category", "website", "phone", "unverified", "page"].map((name) => ({ name, in: "query" })),
+          responses: { 200: { description: "{ items (with company_id when already in the CRM), page, has_more }" } },
+        },
+      },
+      "/w/{workspace_id}/directory/add": {
+        post: { summary: "Add listings as companies (deduped)", requestBody: { content: { "application/json": { schema: schema(z.object({ ids: z.array(z.string()).max(100) })) } } }, responses: { 200: { description: "{ added, linked, items }" } } },
+      },
       "/w/{workspace_id}/search": { get: { summary: "Full-text search", parameters: [{ name: "q", in: "query", required: true }], responses: { 200: { description: "Hits" } } } },
       "/w/{workspace_id}/pipelines": { get: { summary: "Pipelines and stages", responses: { 200: { description: "Pipelines" } } } },
       "/w/{workspace_id}/{type}/{id}/timeline": { get: { summary: "Activity timeline for a person, company or deal", responses: { 200: { description: "Activities" } } } },

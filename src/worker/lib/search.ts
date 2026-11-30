@@ -6,6 +6,8 @@ export interface Hit {
   title: string;
   snippet: string;
   target: string | null;
+  /** Custom-object records: the object's name ("Project"). */
+  kind?: string | null;
   match: "keyword" | "semantic" | "both";
 }
 

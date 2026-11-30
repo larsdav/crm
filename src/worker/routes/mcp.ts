@@ -16,6 +16,8 @@ import { type AppEnv, type Ctx, jsonBody, workspaceStub } from "../lib/context";
 import { reportSpec } from "../../shared/reports";
 import { AppError, fromUnknown } from "../lib/errors";
 import { hybridSearch } from "../lib/search";
+import { addInput, addToCrm, searchDirectory, searchQuery } from "./directory";
+import { formatQty } from "../../shared/quotes";
 
 export const mcp = new Hono<AppEnv>();
 
@@ -94,6 +96,106 @@ const TOOLS: Record<string, Tool> = {
         fields: o.fields.map((f) => ({ key: f.key, type: f.type, values: f.values })),
       })),
   },
+  create_record: {
+    description: "Create a record of a custom object (get object ids from list_custom_objects). Optionally link a company, person or deal if the object allows it.",
+    input: z.object({ object_id: id, name: z.string().min(1).max(200), company_id: id.optional(), person_id: id.optional(), deal_id: id.optional() }),
+    write: true,
+    run: async (c, a) => slim(await stub(c).create("records", a, actor(c))),
+  },
+  list_products: {
+    description: "List the price book: products with unit prices (major currency units) for building quotes.",
+    input: z.object({}),
+    run: async (c) =>
+      ((await stub(c).listProducts()) as Record<string, any>[]).map((p) => ({ id: p.id, name: p.name, sku: p.sku, unit_price: p.unit_price_minor / 100, currency: p.currency, description: p.description })),
+  },
+  list_quotes: {
+    description: "List quotes (number, status, total), optionally for one deal.",
+    input: z.object({ deal_id: id.optional() }),
+    run: async (c, a) =>
+      ((await stub(c).listQuotes(a.deal_id)) as Record<string, any>[]).map((q) => ({ id: q.id, number: `Q-${q.number}`, title: q.title, deal: q.deal_name, status: q.status, total: q.total_minor / 100, currency: q.currency })),
+  },
+  get_quote: {
+    description: "Get one quote with its lines and totals (major currency units).",
+    input: z.object({ id }),
+    run: async (c, a) => {
+      const q = (await stub(c).getQuote(a.id)) as Record<string, any>;
+      return {
+        id: q.id,
+        number: `Q-${q.number}`,
+        status: q.status,
+        deal: { id: q.deal_id, name: q.deal_name },
+        currency: q.currency,
+        valid_until: q.valid_until,
+        lines: q.lines.map((l: any) => ({ name: l.name, quantity: formatQty(l.quantity_milli), unit_price: l.unit_price_minor / 100, discount_pct: l.discount_bp / 100, total: l.total_minor / 100 })),
+        subtotal: q.subtotal_minor / 100,
+        discount: q.discount_minor / 100,
+        tax: q.tax_minor / 100,
+        total: q.total_minor / 100,
+      };
+    },
+  },
+  create_quote: {
+    description:
+      "Create a DRAFT quote on a deal (a person reviews and sends it). Lines use product_id from list_products or a free-text name; prices in major units (e.g. 480.00); discounts in percent.",
+    input: z.object({
+      deal_id: id,
+      lines: z
+        .array(
+          z.object({
+            product_id: id.optional(),
+            name: z.string().min(1).max(200).optional(),
+            quantity: z.number().positive().max(1e6).default(1),
+            unit_price: z.number().min(0).max(1e11).optional(),
+            discount_pct: z.number().min(0).max(100).default(0),
+          }),
+        )
+        .min(1)
+        .max(50),
+      discount_pct: z.number().min(0).max(100).default(0),
+      notes: z.string().max(5000).optional(),
+    }),
+    write: true,
+    run: async (c, a) => {
+      const products = new Map(((await stub(c).listProducts(true)) as Record<string, any>[]).map((p) => [p.id, p]));
+      const lines = a.lines.map((l: any, i: number) => {
+        const p = l.product_id ? products.get(l.product_id) : null;
+        if (l.product_id && !p) throw new AppError("validation", `Line ${i + 1}: unknown product_id`);
+        const name = l.name ?? p?.name;
+        if (!name) throw new AppError("validation", `Line ${i + 1}: give a product_id or a name`);
+        const unit = l.unit_price ?? (p ? p.unit_price_minor / 100 : undefined);
+        if (unit === undefined) throw new AppError("validation", `Line ${i + 1}: give a unit_price`);
+        return {
+          product_id: p ? p.id : null,
+          name,
+          description: p?.description ?? null,
+          quantity_milli: Math.round(l.quantity * 1000),
+          unit_price_minor: Math.round(unit * 100),
+          discount_bp: Math.round(l.discount_pct * 100),
+        };
+      });
+      const q = (await stub(c).createQuote({ deal_id: a.deal_id, lines, discount_bp: Math.round(a.discount_pct * 100), tax_bp: 0, notes: a.notes ?? null }, actor(c))) as Record<string, any>;
+      return { id: q.id, number: `Q-${q.number}`, status: q.status, total: q.total_minor / 100, currency: q.currency, url: `${c.env.APP_URL}/w/${c.get("membership").workspace_id}/quotes/${q.id}` };
+    },
+  },
+  search_directory: {
+    description:
+      "Search the open-data business directory (company listings, no people) by name/type/city, e.g. 'dental rochester'. Results show company_id when already in the CRM. Use add_from_directory to add them.",
+    input: z.object({ query: z.string().max(120).optional(), state: z.string().regex(/^[A-Z]{2}$/).default("MN"), category: z.string().max(60).optional(), city: z.string().max(80).optional(), page: z.number().int().min(0).max(40).default(0) }),
+    run: async (c, a) => {
+      const q = searchQuery.parse({ q: a.query, state: a.state, category: a.category, city: a.city?.toLowerCase(), page: a.page });
+      const r = await searchDirectory(c.env, c.get("membership").workspace_id, q);
+      return {
+        items: r.items.map((x: any) => ({ id: x.id, name: x.name, category: x.category_label, city: x.city, phone: x.phone, website: x.domain, in_crm: x.company_id })),
+        has_more: r.has_more,
+      };
+    },
+  },
+  add_from_directory: {
+    description: "Add directory listings (ids from search_directory) to the CRM as companies. Deduplicates against existing companies.",
+    input: addInput,
+    write: true,
+    run: async (c, a) => addToCrm(c.env, c.get("membership").workspace_id, a.ids, c.get("user").id),
+  },
   pipeline_overview: {
     description: "Pipeline totals by stage, 6-month weighted forecast, 90-day win rate, and open deals with health warnings.",
     input: z.object({}),
@@ -112,9 +214,9 @@ const TOOLS: Record<string, Tool> = {
     },
   },
   create_note: {
-    description: "Log a note, call or meeting on a person, company or deal.",
+    description: "Log a note, call or meeting on a person, company, deal or custom-object record ('records').",
     input: z.object({
-      target_type: z.enum(["people", "companies", "deals"]),
+      target_type: z.enum(["people", "companies", "deals", "records"]),
       target_id: id,
       body: z.string().min(1).max(20000),
       kind: z.enum(["note", "call", "meeting"]).default("note"),
@@ -127,7 +229,7 @@ const TOOLS: Record<string, Tool> = {
     input: z.object({
       title: z.string().min(1).max(300),
       due_date: z.iso.date().optional(),
-      related_type: z.enum(["people", "companies", "deals"]).optional(),
+      related_type: z.enum(["people", "companies", "deals", "records"]).optional(),
       related_id: id.optional(),
     }),
     write: true,

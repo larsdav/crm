@@ -79,6 +79,8 @@ const BASE: Record<Exclude<ReportObject, "records">, { label: string; fields: Re
       t("industry", "Industry", "text", "t.industry"),
       t("size", "Size", "text", "t.size"),
       t("domain", "Domain", "text", "t.domain"),
+      t("city", "City", "text", "t.city"),
+      t("state", "State", "text", "t.state"),
       t("owner", "Owner", "user", "t.owner_id"),
       t("created_at", "Created", "time", "t.created_at"),
       t("last_activity_at", "Last activity", "time", "t.last_activity_at"),

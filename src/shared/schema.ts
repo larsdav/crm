@@ -68,6 +68,11 @@ export const companyInput = z.object({
   industry: optionalText(120),
   size: optionalText(40),
   description: optionalText(5000),
+  phone: optionalText(50),
+  street: optionalText(200),
+  city: optionalText(100),
+  state: optionalText(50),
+  postal_code: optionalText(20),
   owner_id: optionalId,
   custom: customValuesSchema,
 });
@@ -199,7 +204,7 @@ export const profileInput = z.object({ name: trimmed(120).min(1) });
 /** Live-update message pushed from the workspace Durable Object to browsers. */
 export interface ChangeEvent {
   type: "change";
-  object_type: ObjectType | "activities" | "pipelines" | "fields" | "objects" | "reports";
+  object_type: ObjectType | "activities" | "pipelines" | "fields" | "objects" | "reports" | "quotes" | "products";
   id: string | null;
   op: "create" | "update" | "delete" | "restore";
   actor_id: string | null;
@@ -224,6 +229,7 @@ export const WEBHOOK_EVENTS = [
   "deals.created", "deals.updated", "deals.deleted", "deals.stage_changed",
   "tasks.created", "tasks.updated", "tasks.deleted",
   "records.created", "records.updated", "records.deleted",
+  "quotes.created", "quotes.sent", "quotes.accepted", "quotes.declined",
   "activities.created",
 ] as const;
 
@@ -233,7 +239,12 @@ export const webhookInput = z.object({
 });
 
 const automationTrigger = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("record_created"), object_type: z.enum(["people", "companies", "deals"]) }),
+  z.object({
+    type: z.literal("record_created"),
+    object_type: z.enum(["people", "companies", "deals", "records"]),
+    /** With object_type "records": which custom object. */
+    object_id: id.optional(),
+  }),
   z.object({ type: z.literal("stage_changed"), stage_id: id }),
   z.object({ type: z.literal("deal_won") }),
   z.object({ type: z.literal("deal_lost") }),

@@ -283,7 +283,7 @@ const BASE = process.env.E2E_BASE || "http://localhost:5173";
     await page.screenshot({ path: `${OUT}/09-projects-list.png` });
   });
   await step("company website card: look up on demand", async () => {
-    await page.getByRole("link", { name: "Companies" }).click();
+    await page.getByRole("link", { name: "Companies", exact: true }).click();
     await page.getByRole("link", { name: "Globex Corporation" }).click();
     const card = page.locator("section", { has: page.getByRole("heading", { name: "From their website" }) });
     await card.getByText("Not looked up yet").waitFor();
@@ -321,6 +321,77 @@ const BASE = process.env.E2E_BASE || "http://localhost:5173";
     await overTime.waitFor();
     await overTime.getByRole("button", { name: "Table" }).click();
     await page.getByRole("columnheader", { name: "Month" }).waitFor();
+  });
+  await step("quotes: price book, build a quote, preview, accept", async () => {
+    await page.getByRole("link", { name: "Settings" }).click();
+    const qs = page.locator("section", { has: page.getByRole("heading", { name: "Quotes", exact: true }) });
+    await qs.getByLabel("Your company details").fill("Acme Sales Ltd.\n1 Market Street, Chicago");
+    await qs.getByLabel("Default tax %").fill("10");
+    await qs.getByRole("button", { name: "Save quote settings" }).click();
+    await page.getByText("Quote settings saved").waitFor();
+    const pb = page.locator("section", { has: page.getByRole("heading", { name: "Price book" }) });
+    await pb.getByLabel("Product").fill("Seat licence");
+    await pb.getByLabel("Unit price").fill("480");
+    await pb.getByRole("button", { name: "Add product" }).click();
+    await pb.getByText("$480.00").waitFor();
+    // Edit in a dialog, then put the price back for the quote below.
+    await pb.getByRole("button", { name: "Edit" }).first().click();
+    await page.getByRole("dialog").getByLabel("Unit price").fill("500");
+    await page.getByRole("dialog").getByLabel("Description").fill("Per user, per year");
+    await page.getByRole("button", { name: "Save product" }).click();
+    await pb.getByText("$500.00").waitFor();
+    await pb.getByRole("button", { name: "Edit" }).first().click();
+    await page.getByRole("dialog").getByLabel("Unit price").fill("480");
+    await page.getByRole("button", { name: "Save product" }).click();
+    await pb.getByText("$480.00").waitFor();
+
+    await page.getByRole("link", { name: "Deals" }).first().click();
+    await page.getByRole("link", { name: "Globex pilot" }).first().click();
+    await page.getByRole("heading", { name: "Globex pilot" }).waitFor();
+    const card = page.locator("section", { has: page.getByRole("heading", { name: /^Quotes \(/ }) });
+    await card.getByRole("button", { name: "New quote" }).click();
+    await page.getByRole("heading", { name: /^Q-1001/ }).waitFor();
+    await page.getByLabel("Add from price book").selectOption({ label: "Seat licence · $480.00" });
+    await page.getByLabel("Item 1 quantity").fill("10");
+    await page.getByRole("button", { name: "+ Custom line" }).click();
+    await page.getByLabel("Item 2 name").fill("Onboarding <workshop>");
+    await page.getByLabel("Item 2 unit price").fill("1500");
+    await page.getByLabel("Item 2 discount %").fill("10");
+    // 10 × 480 + 1,500 − 10% = 6,150; + 10% tax = 6,765.
+    await page.getByText("$6,765.00").first().waitFor();
+    await page.getByRole("button", { name: "Save quote" }).click();
+    await page.getByText("Quote saved").waitFor();
+    await page.screenshot({ path: `${OUT}/12-quote.png` });
+
+    const [preview] = await Promise.all([page.waitForEvent("popup"), page.getByRole("link", { name: "Preview" }).click()]);
+    await preview.getByText("Onboarding <workshop>").waitFor();
+    await preview.getByText("Acme Sales Ltd.").waitFor();
+    await preview.getByText("$6,765.00").waitFor();
+    await preview.screenshot({ path: `${OUT}/13-quote-preview.png`, fullPage: true });
+    await preview.close();
+    await page.bringToFront();
+
+    await page.getByRole("button", { name: "Mark accepted" }).click();
+    await page.getByText("Accepted. The deal's amount now matches this quote.").waitFor();
+    await page.getByText("Sent quotes are locked").waitFor();
+    await page.getByRole("link", { name: "Globex pilot" }).click();
+    await page.getByText("$6,765.00").first().waitFor();
+  });
+  await step("find companies: search the directory and add one to the CRM", async () => {
+    await page.getByRole("link", { name: "Find companies" }).click();
+    await page.getByText(/Minnesota businesses from open data/).waitFor();
+    await page.getByLabel("Search businesses").fill("dental rochester");
+    await page.getByLabel("City").selectOption("rochester");
+    const row = page.getByRole("row", { name: /Rochester Dental Clinic/ }).first();
+    await row.waitFor();
+    await page.screenshot({ path: `${OUT}/14-find-companies.png` });
+    await row.getByRole("button", { name: "Add" }).click();
+    await page.getByText("1 added to your CRM").waitFor();
+    await row.getByText("In CRM").click();
+    await page.getByRole("heading", { name: "Rochester Dental Clinic" }).waitFor();
+    await page.getByText("Dental clinic").first().waitFor();
+    await page.getByText(/\(507\) \d{3}-\d{4}/).first().waitFor();
+    await page.screenshot({ path: `${OUT}/15-company-from-directory.png` });
   });
   await step("mobile layout", async () => {
     await page.setViewportSize({ width: 390, height: 844 });

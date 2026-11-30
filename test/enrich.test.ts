@@ -184,6 +184,14 @@ describe("enrichment end to end", () => {
     expect((await api(w(`/companies/${co.id}`), { session: s })).json.enrichment).toBeNull();
   });
 
+  it("caps automatic lookups per workspace per day (imports can't trigger thousands)", async () => {
+    const { AUTO_ENRICH_PER_DAY } = await import("../src/worker/do/workspace");
+    const stub = env.WORKSPACE.getByName(wid);
+    let granted = 0;
+    for (let i = 0; i < AUTO_ENRICH_PER_DAY + 5; i++) if (await stub.takeEnrichBudget()) granted++;
+    expect(granted).toBe(AUTO_ENRICH_PER_DAY);
+  });
+
   it("the manual lookup needs a domain and a member", async () => {
     const co = (await api(w("/companies"), { body: { name: "No site" }, session: s })).json;
     const r = await api(w(`/companies/${co.id}/enrich`), { method: "POST", session: s });

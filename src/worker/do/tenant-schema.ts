@@ -327,7 +327,70 @@ export const TENANT_MIGRATIONS: string[] = [
   ALTER TABLE companies ADD COLUMN enrichment TEXT;
   ALTER TABLE companies ADD COLUMN enriched_at INTEGER;
   `,
-  /* 9: indexes for lookups by activity and by time */ `
+  /* 9: price book and quotes */ `
+  CREATE TABLE products (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    sku TEXT,
+    description TEXT,
+    unit_price_minor INTEGER NOT NULL,
+    currency TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE TABLE quotes (
+    id TEXT PRIMARY KEY,
+    number INTEGER NOT NULL UNIQUE,
+    deal_id TEXT NOT NULL REFERENCES deals(id),
+    title TEXT,
+    status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'sent', 'accepted', 'declined')),
+    currency TEXT NOT NULL,
+    valid_until TEXT,
+    discount_bp INTEGER NOT NULL DEFAULT 0,
+    tax_bp INTEGER NOT NULL DEFAULT 0,
+    tax_label TEXT,
+    notes TEXT,
+    terms TEXT,
+    bill_to TEXT NOT NULL DEFAULT '{}',
+    subtotal_minor INTEGER NOT NULL DEFAULT 0,
+    discount_minor INTEGER NOT NULL DEFAULT 0,
+    tax_minor INTEGER NOT NULL DEFAULT 0,
+    total_minor INTEGER NOT NULL DEFAULT 0,
+    pdf_key TEXT,
+    pdf_version INTEGER,
+    sent_at INTEGER,
+    sent_to TEXT,
+    decided_at INTEGER,
+    created_by TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    deleted_at INTEGER
+  );
+  CREATE INDEX quotes_deal ON quotes(deal_id, created_at DESC);
+  CREATE TABLE quote_lines (
+    id TEXT PRIMARY KEY,
+    quote_id TEXT NOT NULL REFERENCES quotes(id),
+    position INTEGER NOT NULL,
+    product_id TEXT,
+    name TEXT NOT NULL,
+    description TEXT,
+    quantity_milli INTEGER NOT NULL,
+    unit_price_minor INTEGER NOT NULL,
+    discount_bp INTEGER NOT NULL DEFAULT 0,
+    total_minor INTEGER NOT NULL
+  );
+  CREATE INDEX quote_lines_quote ON quote_lines(quote_id, position);
+  `,
+  /* 10: company phone and address (filled from the directory or by hand) */ `
+  ALTER TABLE companies ADD COLUMN phone TEXT;
+  ALTER TABLE companies ADD COLUMN street TEXT;
+  ALTER TABLE companies ADD COLUMN city TEXT;
+  ALTER TABLE companies ADD COLUMN state TEXT;
+  ALTER TABLE companies ADD COLUMN postal_code TEXT;
+  `,
+  /* 11: indexes for lookups by activity and by time */ `
   -- "Which records does this activity belong to?" (deal contact counts, search targets, erasure, webhooks).
   -- The primary key leads with (object_type, object_id), so without this every such lookup scanned.
   CREATE INDEX activity_links_activity ON activity_links(activity_id, object_type);

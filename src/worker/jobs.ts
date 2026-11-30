@@ -180,7 +180,7 @@ export class WorkspaceDeletionWorkflow extends WorkflowEntrypoint<Env, DeletionP
       })) as string | null;
       if (!after) break;
     }
-    for (const prefix of ["emails", "exports", "backups"]) {
+    for (const prefix of ["emails", "exports", "backups", "quotes"]) {
       await step.do(`r2 ${prefix}`, STEP_RETRY, async () => deletePrefix(this.env.FILES, `${prefix}/${wid}/`));
     }
     await step.do("database", STEP_RETRY, async () => stub.wipe());

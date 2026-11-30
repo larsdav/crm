@@ -9,8 +9,8 @@
     "deploy": "CLOUDFLARE_ENV=production npm run build && wrangler deploy",
     "typecheck": "tsc -b",
     "test": "vitest run",
-    "db:migrate:local": "wrangler d1 migrations apply crm-control --local",
-    "db:migrate:remote": "wrangler d1 migrations apply crm-control --remote --env production",
+    "db:migrate:local": "wrangler d1 migrations apply crm-directory --local && wrangler d1 migrations apply crm-control --local",
+    "db:migrate:remote": "wrangler d1 migrations apply crm-control --remote --env production && wrangler d1 migrations apply crm-directory --remote --env production",
     "cf-typegen": "wrangler types src/worker/worker-configuration.d.ts",
     "e2e": "node e2e/smoke.cjs",
     "e2e:regressions": "node e2e/regressions.cjs"

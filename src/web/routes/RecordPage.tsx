@@ -12,9 +12,11 @@ import { date, initials, money, personName, recordTitle, relative, TYPE_LABEL } 
 import { invalidateConfig, invalidateRecords, useFields, useMembers, useObjects, usePipelines } from "../lib/hooks";
 import { StageBadge } from "./Deals";
 import { TaskRow } from "./Tasks";
+import { formatPhone } from "../../shared/directory";
+import { DealQuotes } from "./Quote";
 
 type RecordType = "people" | "companies" | "deals" | "records";
-type Full = Rec & { related: { people?: Rec[]; deals?: Rec[]; tasks?: Rec[]; records?: Rec[] } };
+type Full = Rec & { related: { people?: Rec[]; deals?: Rec[]; tasks?: Rec[]; records?: Rec[]; quotes?: Rec[] } };
 const LINK_DEFAULT = { people: "person_id", companies: "company_id", deals: "deal_id" } as const;
 
 export function RecordPage() {
@@ -164,6 +166,17 @@ export function RecordPage() {
               <EditableField label="Domain" value={r.domain as string} disabled={!canEdit} onSave={set("domain")} />
               <EditableField label="Industry" value={r.industry as string} disabled={!canEdit} onSave={set("industry")} />
               <EditableField label="Size" value={r.size as string} disabled={!canEdit} onSave={set("size")} />
+              <EditableField
+                label="Phone"
+                value={r.phone as string}
+                display={r.phone ? <a className="text-accent hover:underline" href={`tel:${r.phone}`} onClick={(e) => e.stopPropagation()}>{formatPhone(String(r.phone))}</a> : undefined}
+                disabled={!canEdit}
+                onSave={set("phone")}
+              />
+              <EditableField label="Street" value={r.street as string} disabled={!canEdit} onSave={set("street")} />
+              <EditableField label="City" value={r.city as string} disabled={!canEdit} onSave={set("city")} />
+              <EditableField label="State" value={r.state as string} disabled={!canEdit} onSave={set("state")} />
+              <EditableField label="ZIP" value={r.postal_code as string} disabled={!canEdit} onSave={set("postal_code")} />
               <EditableField label="About" kind="textarea" value={r.description as string} disabled={!canEdit} onSave={set("description")} />
             </>
           )}
@@ -192,6 +205,7 @@ export function RecordPage() {
         </Card>
 
         {type === "companies" && <CompanyWebsite company={r} />}
+        {type === "deals" && <DealQuotes wid={wid} deal={r} items={r.related.quotes ?? []} />}
 
         {r.related.people && (
           <RelatedList title="People" wid={wid} type="people" items={r.related.people} label={(p) => personName(p)} sub={(p) => (p.title as string) ?? ""}
