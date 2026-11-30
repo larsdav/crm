@@ -64,7 +64,7 @@ export const EXPORT_TABLES: Record<string, string[]> = {
 /** Columns a client may write, per object type. Anything else is ignored. */
 const WRITABLE: Record<ObjectType, readonly string[]> = {
   people: ["first_name", "last_name", "email", "phone", "title", "company_id", "owner_id", "linkedin_url"],
-  companies: ["name", "domain", "industry", "size", "description", "owner_id"],
+  companies: ["name", "domain", "industry", "size", "description", "owner_id", "phone", "street", "city", "state", "postal_code"],
   deals: ["name", "pipeline_id", "stage_id", "amount_minor", "currency", "close_date", "company_id", "person_id", "owner_id"],
   tasks: ["title", "notes", "due_at", "assignee_id", "related_type", "related_id"],
   records: ["object_id", "name", "company_id", "person_id", "deal_id", "owner_id"],
@@ -1766,6 +1766,77 @@ export class WorkspaceDO extends DurableObject<Env> {
     this.insertActivity({ type: "system", subject, actor_id: actorId, metadata: { quote_id: quoteId } }, [["deals", q.deal_id as string]]);
   }
 
+  // ---------------------------------------------------------------- company directory
+
+  /** Which directory listings are already companies here: linked before, or same website domain. */
+  async directoryMatches(places: { id: string; domain: string | null }[]): Promise<Record<string, string>> {
+    const out: Record<string, string> = {};
+    for (const p of places) {
+      const linked = this.sql
+        .exec(
+          `SELECT c.id FROM import_map m JOIN companies c ON c.id = m.object_id AND c.deleted_at IS NULL
+           WHERE m.source = 'directory' AND m.object_type = 'companies' AND m.external_id = ?`,
+          p.id,
+        )
+        .toArray()[0];
+      const byDomain = !linked && p.domain ? this.sql.exec(`SELECT id FROM companies WHERE domain = ? AND deleted_at IS NULL`, p.domain).toArray()[0] : null;
+      const hit = (linked ?? byDomain)?.id as string | undefined;
+      if (hit) out[p.id] = hit;
+    }
+    return out;
+  }
+
+  /**
+   * Add directory listings as companies. Dedupes by earlier link, then website
+   * domain, then same name in the same city; existing companies only get their
+   * empty fields filled.
+   */
+  async addFromDirectory(
+    places: { id: string; name: string; category: string | null; domain: string | null; phone: string | null; street: string | null; city: string | null; state: string | null; postal_code: string | null; industry: string }[],
+    actor: Actor,
+  ): Promise<{ place_id: string; company_id: string; created: boolean }[]> {
+    const results: { place_id: string; company_id: string; created: boolean }[] = [];
+    this.ctx.storage.transactionSync(() => {
+      for (const p of places) {
+        const data = {
+          name: p.name,
+          domain: p.domain,
+          industry: p.industry,
+          phone: p.phone,
+          street: p.street,
+          city: p.city,
+          state: p.state,
+          postal_code: p.postal_code,
+        };
+        const linked = this.sql
+          .exec(
+            `SELECT c.id FROM import_map m JOIN companies c ON c.id = m.object_id AND c.deleted_at IS NULL
+             WHERE m.source = 'directory' AND m.object_type = 'companies' AND m.external_id = ?`,
+            p.id,
+          )
+          .toArray()[0];
+        const existing =
+          linked ??
+          (p.domain ? this.sql.exec(`SELECT id FROM companies WHERE domain = ? AND deleted_at IS NULL`, p.domain).toArray()[0] : undefined) ??
+          (p.city
+            ? this.sql.exec(`SELECT id FROM companies WHERE lower(name) = lower(?) AND lower(coalesce(city, '')) = lower(?) AND deleted_at IS NULL LIMIT 1`, p.name, p.city).toArray()[0]
+            : undefined);
+        let id: string;
+        if (existing) {
+          id = existing.id as string;
+          const { name: _n, ...rest } = data;
+          this.fillEmpty("companies", id, rest);
+        } else {
+          id = this.insertRecord("companies", data, actor);
+        }
+        this.sql.exec(`INSERT OR REPLACE INTO import_map (source, object_type, external_id, object_id) VALUES ('directory', 'companies', ?, ?)`, p.id, id);
+        results.push({ place_id: p.id, company_id: id, created: !existing });
+      }
+    });
+    if (results.length) this.broadcast({ type: "change", object_type: "companies", id: null, op: "create", actor_id: actor.id });
+    return results;
+  }
+
   // ---------------------------------------------------------------- enrichment
 
   /**
@@ -2478,7 +2549,7 @@ function searchDoc(type: ObjectType, r: Row): { title: string; body: string } {
     case "people":
       return { title: `${s(r.first_name)} ${s(r.last_name)}`.trim(), body: [r.email, r.title, r.phone].map(s).join(" ") };
     case "companies":
-      return { title: s(r.name), body: [r.domain, r.industry, r.description].map(s).join(" ") };
+      return { title: s(r.name), body: [r.domain, r.industry, r.city, r.description].map(s).join(" ") };
     case "deals":
       return { title: s(r.name), body: "" };
     case "tasks":

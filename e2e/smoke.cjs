@@ -281,7 +281,7 @@ const BASE = process.env.E2E_BASE || "http://localhost:5173";
     await page.screenshot({ path: `${OUT}/09-projects-list.png` });
   });
   await step("company website card: look up on demand", async () => {
-    await page.getByRole("link", { name: "Companies" }).click();
+    await page.getByRole("link", { name: "Companies", exact: true }).click();
     await page.getByRole("link", { name: "Globex Corporation" }).click();
     const card = page.locator("section", { has: page.getByRole("heading", { name: "From their website" }) });
     await card.getByText("Not looked up yet").waitFor();
@@ -361,6 +361,22 @@ const BASE = process.env.E2E_BASE || "http://localhost:5173";
     await page.getByText("Sent quotes are locked").waitFor();
     await page.getByRole("link", { name: "Globex pilot" }).click();
     await page.getByText("$6,765.00").first().waitFor();
+  });
+  await step("find companies: search the directory and add one to the CRM", async () => {
+    await page.getByRole("link", { name: "Find companies" }).click();
+    await page.getByText(/Minnesota businesses from open data/).waitFor();
+    await page.getByLabel("Search businesses").fill("dental rochester");
+    await page.getByLabel("City").selectOption("rochester");
+    const row = page.getByRole("row", { name: /Rochester Dental Clinic/ }).first();
+    await row.waitFor();
+    await page.screenshot({ path: `${OUT}/14-find-companies.png` });
+    await row.getByRole("button", { name: "Add" }).click();
+    await page.getByText("1 added to your CRM").waitFor();
+    await row.getByText("In CRM").click();
+    await page.getByRole("heading", { name: "Rochester Dental Clinic" }).waitFor();
+    await page.getByText("Dental clinic").first().waitFor();
+    await page.getByText(/\(507\) \d{3}-\d{4}/).first().waitFor();
+    await page.screenshot({ path: `${OUT}/15-company-from-directory.png` });
   });
   await step("mobile layout", async () => {
     await page.setViewportSize({ width: 390, height: 844 });

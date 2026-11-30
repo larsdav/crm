@@ -34,6 +34,7 @@ const NAV = [
   { to: "/w/$wid", label: "Today", icon: "☀", exact: true },
   { to: "/w/$wid/people", label: "People", icon: "👤" },
   { to: "/w/$wid/companies", label: "Companies", icon: "🏢" },
+  { to: "/w/$wid/find", label: "Find companies", icon: "⌕" },
   { to: "/w/$wid/deals", label: "Deals", icon: "◆" },
   { to: "/w/$wid/tasks", label: "Tasks", icon: "✓" },
   { to: "/w/$wid/dashboard", label: "Dashboard", icon: "▤" },

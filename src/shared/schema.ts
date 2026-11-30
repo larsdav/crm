@@ -68,6 +68,11 @@ export const companyInput = z.object({
   industry: optionalText(120),
   size: optionalText(40),
   description: optionalText(5000),
+  phone: optionalText(50),
+  street: optionalText(200),
+  city: optionalText(100),
+  state: optionalText(50),
+  postal_code: optionalText(20),
   owner_id: optionalId,
   custom: customValuesSchema,
 });

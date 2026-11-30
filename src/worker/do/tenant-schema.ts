@@ -383,4 +383,11 @@ export const TENANT_MIGRATIONS: string[] = [
   );
   CREATE INDEX quote_lines_quote ON quote_lines(quote_id, position);
   `,
+  /* 10: company phone and address (filled from the directory or by hand) */ `
+  ALTER TABLE companies ADD COLUMN phone TEXT;
+  ALTER TABLE companies ADD COLUMN street TEXT;
+  ALTER TABLE companies ADD COLUMN city TEXT;
+  ALTER TABLE companies ADD COLUMN state TEXT;
+  ALTER TABLE companies ADD COLUMN postal_code TEXT;
+  `,
 ];

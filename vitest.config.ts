@@ -19,6 +19,7 @@ function testWranglerConfig(): string {
 
 export default defineConfig(async () => {
   const migrations = await readD1Migrations(path.join(import.meta.dirname, "migrations"));
+  const directoryMigrations = await readD1Migrations(path.join(import.meta.dirname, "migrations-directory"));
   return {
     plugins: [
       cloudflareTest({
@@ -26,6 +27,7 @@ export default defineConfig(async () => {
         miniflare: {
           bindings: {
             TEST_MIGRATIONS: migrations,
+            TEST_DIRECTORY_MIGRATIONS: directoryMigrations,
             ENVIRONMENT: "test",
             // Google sign-in enabled in tests (token + JWKS endpoints are faked); Microsoft left off.
             GOOGLE_CLIENT_ID: "test-google-client",

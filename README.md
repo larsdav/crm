@@ -105,7 +105,7 @@ Production is `crm.predigg.com` (the `production` environment in `wrangler.jsonc
 
 **Deploys run on Cloudflare Workers Builds** (the Cloudflare ↔ GitHub integration) on every push to `main`:
 - Build command: `CLOUDFLARE_ENV=production npm run build`
-- Deploy command: `npx wrangler d1 migrations apply crm-control --remote --env production && npx wrangler deploy`
+- Deploy command: `npx wrangler d1 migrations apply crm-control --remote --env production && npx wrangler d1 migrations apply crm-directory --remote --env production && npx wrangler deploy`
 
 Builds run on Cloudflare with its own build token, so the static asset upload works normally. GitHub Actions only runs the checks (typecheck, tests, audit, browser smoke test).
 
@@ -165,6 +165,20 @@ npm run deploy
   - **Accepting** a quote sets the deal's amount to the quote total.
   - **Settings:** seller details, default terms, tax, validity and paper size (Letter/A4) live in Settings → Quotes.
   - **Data handling:** quotes are included in backups. Erasing a person scrubs them from quotes and deletes affected PDFs. Webhooks: `quotes.created`, `quotes.sent`, `quotes.accepted`, `quotes.declined`.
+
+- **Find companies**: search 285,000+ Minnesota businesses from Overture Maps open data, and add them to the CRM as companies.
+  - **Searching:** by name, type or city, with filters for city, category, has website, has phone, and unverified listings (hidden by default).
+  - **Adding:** "Add to CRM" copies a listing in with phone, address and industry. It dedupes by an earlier link, then website domain, then the same name in the same city; existing companies only get empty fields filled. The website lookup then fills in the rest.
+  - **Data policy:** companies only. No people, and email only for shared inboxes (info@, sales@ …). Closed places and non-businesses (lakes, parks, monuments…) are dropped. Booking and social platforms aren't treated as a company's website.
+  - **Shared domains:** a domain used by more than 3 listings (franchise agents such as Edward Jones or State Farm, and chains) is shown but never used to merge companies.
+  - **Storage:** a separate shared D1 database (`crm-directory`, binding `DIRECTORY`) with FTS5 search; customer data never goes in it. Attribution is shown on the page.
+  - **Loading or refreshing a state:** export an Overture places CSV with the same columns, then run:
+
+    ```bash
+    CLOUDFLARE_ACCOUNT_ID=… DIRECTORY_DB_ID=… CLOUDFLARE_API_TOKEN=… node scripts/directory/load.ts places.csv --state MN --remote
+    ```
+
+    It upserts in batches, prunes listings the new release dropped, and rebuilds the filter counts. Use `--sql out.sql` with `wrangler d1 execute crm-directory --local --file out.sql` for local development.
 
 ## Sign-in methods
 

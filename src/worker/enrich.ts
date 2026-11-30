@@ -305,7 +305,7 @@ export async function parseHomepage(html: string, url: string): Promise<Parsed> 
 // ------------------------------------------------------------------ pipeline
 
 async function renderWithBrowser(env: Env, url: string): Promise<string | null> {
-  const binding = (env as { BROWSER?: Fetcher }).BROWSER;
+  const binding = (env as unknown as { BROWSER?: unknown }).BROWSER;
   if (!binding) return null;
   const { default: puppeteer } = await import("@cloudflare/puppeteer");
   const browser = await puppeteer.launch(binding as never);
