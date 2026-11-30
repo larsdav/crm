@@ -102,23 +102,11 @@ Production is `crm.predigg.com` (the `production` environment in `wrangler.jsonc
 - **Turnstile:** the sign-in widget.
 - **Email:** sending (DKIM/SPF/DMARC) and inbound MX for `crm.predigg.com`.
 
-**Deploys run from GitHub Actions** on every push to `main`, after the checks pass. One-time setup in the GitHub repo settings:
-1. Create a Cloudflare API token (My Profile → API Tokens → Create Token → Custom token):
-   - **Account resources:** include only your account.
-   - **Account permissions:**
-     - Workers Scripts: Edit (this also covers Durable Objects and Workflows)
-     - D1: Edit
-     - Workers R2 Storage: Edit
-     - Queues: Edit
-     - Workers Observability: Edit
-     - Account Settings: Read
-   - **Zone resources:** include only predigg.com.
-   - **Zone permissions:**
-     - Workers Routes: Edit
-     - DNS: Edit
-     - Zone: Read
-2. Add it as the repository secret `CLOUDFLARE_API_TOKEN`.
-3. Add the repository variable `CLOUDFLARE_ACCOUNT_ID` = `5d52800e9af3efd357985ee6297e1025`.
+**Deploys run on Cloudflare Workers Builds** (the Cloudflare ↔ GitHub integration) on every push to `main`:
+- Build command: `CLOUDFLARE_ENV=production npm run build`
+- Deploy command: `npx wrangler d1 migrations apply crm-control --remote --env production && npx wrangler deploy`
+
+Builds run on Cloudflare with its own build token, so the static asset upload works normally. GitHub Actions only runs the checks (typecheck, tests, audit, browser smoke test).
 
 After the first deploy, two steps need the Worker to exist:
 - Store the Turnstile secret in the Worker. Sign-in stays off (it fails closed) until this is done.
