@@ -90,6 +90,8 @@ quotes.get("/quotes/:id/preview", async (c) => {
 
 quotes.get("/quotes/:id/pdf", async (c) => {
   const m = c.get("membership");
+  const rl = await c.env.RL_AI.limit({ key: `pdf:${c.get("user").id}` });
+  if (!rl.success) throw new AppError("rate_limited", "Too many PDF downloads. Try again in a minute.");
   const pdf = await renderOrExplain(() => ensureQuotePdf(c.env, m.workspace_id, m.workspace_name, idParam(c)));
   const obj = await c.env.FILES.get(pdf.key);
   if (!obj) throw new AppError("not_found", "PDF not found");

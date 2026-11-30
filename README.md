@@ -60,8 +60,11 @@ Cron (03:17 UTC) ──▶ backups + auth cleanup
 | Analytics Engine | Per-request API metrics by workspace |
 | Turnstile | Bot protection on sign-in |
 | Cron Triggers | Nightly backups |
-
-Queues (webhook delivery) and Workflows (delayed automations) arrived in Phase 2. Workers AI, Vectorize and Browser Run are Phase 3.
+| Queues | Webhook delivery, AI jobs (embeddings, email extraction), website lookups |
+| Workflows | Delayed automations, exports, backups, restores, workspace deletion |
+| Workers AI + AI Gateway | Summaries, email suggestions, plain-English reports, industry labels |
+| Vectorize | Semantic search over notes and emails |
+| Browser Run | Quote PDFs; rendering JavaScript-only company websites |
 
 ## Develop
 
@@ -93,10 +96,8 @@ CRM_LOCAL_ONLY=1 npm run preview   # fully offline preview: no remote AI/Vectori
 
 **Live at https://crm.predigg.com** (first deployed 30 Nov 2026). The Turnstile secret is stored in the Worker, and predigg.com's Email Routing catch-all points at the Worker. The Worker rejects any address that isn't a `@crm.predigg.com` workspace alias.
 
-Deploying from a Claude Code cloud session: the session proxy replaces `Authorization` headers to api.cloudflare.com with the saved token, which breaks Wrangler's static asset upload (that step uses a short-lived upload token). Code-only deploys work normally. When static files change, upload them through the Cloudflare connector first; Wrangler then finds nothing missing. Deploying from GitHub Actions has no such issue.
-
 Production is `crm.predigg.com` (the `production` environment in `wrangler.jsonc`). These already exist in the Cloudflare account:
-- **D1:** `crm-control`, with migrations 0001 and 0002 applied.
+- **D1:** `crm-control`. Migrations are applied automatically by the deploy command.
 - **R2:** the `crm-files` bucket.
 - **Queues:** `crm-events` and `crm-events-dlq`.
 - **Turnstile:** the sign-in widget.
@@ -153,6 +154,7 @@ npm run deploy
   - **Fetching rules:** plain fetch first. Browser Run renders a page only if it comes back as an empty JavaScript shell.
   - **Safety:** robots.txt is respected, and every redirect is re-checked against the outbound-URL guard (public https hosts only). Pages are capped at 1.5 MB and 8 seconds, and the page text is treated as untrusted data in the AI prompt.
   - **Tested** on real homepages (Basecamp, Shopify, Linear), including a prompt-injection attempt in the page text.
+  - **Limit:** automatic lookups are capped at 100 per workspace per day, so a big import doesn't fire thousands of fetches. "Look up" on a company page works past the cap.
 
 - **PDF quotes**: on any deal, "New quote" creates a numbered draft (Q-1001, Q-1002…).
   - **Building a quote:** add lines from the price book (Settings → Price book) or as custom lines, with quantities (decimals allowed), unit prices and per-line discounts, plus a quote discount, tax, a valid-until date, notes and terms.

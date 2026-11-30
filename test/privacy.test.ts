@@ -122,10 +122,11 @@ describe("ownership, workspace and account deletion", () => {
     const ws = await createWorkspace(owner, "Doomed");
     await env.FILES.put(`emails/${ws}/x.eml`, "raw");
     await env.FILES.put(`backups/${ws}/2026-11-01/manifest.json`, "{}");
+    await env.FILES.put(`quotes/${ws}/Q1/v1.pdf`, "%PDF");
     await api(`/w/${ws}/people`, { body: { first_name: "Gone" }, session: owner });
     expect((await api(`/w/${ws}`, { method: "DELETE", body: { confirm_name: "doomed" }, session: owner })).status).toBe(422);
     expect((await api(`/w/${ws}`, { method: "DELETE", body: { confirm_name: "Doomed" }, session: owner })).status).toBe(202);
     expect((await api(`/w/${ws}/people`, { session: owner })).status).toBe(404);
-    await waitFor(async () => (await env.FILES.list({ prefix: `emails/${ws}/` })).objects.length === 0 && (await env.FILES.list({ prefix: `backups/${ws}/` })).objects.length === 0);
+    await waitFor(async () => (await env.FILES.list({ prefix: `emails/${ws}/` })).objects.length === 0 && (await env.FILES.list({ prefix: `backups/${ws}/` })).objects.length === 0 && (await env.FILES.list({ prefix: `quotes/${ws}/` })).objects.length === 0);
   });
 });

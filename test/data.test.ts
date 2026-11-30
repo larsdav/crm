@@ -28,6 +28,10 @@ beforeAll(async () => {
   }
   await api(w("/deals"), { body: { name: "Backed-up deal", amount_minor: 990000, company_id: co.json.id }, session: owner });
   await api(w("/fields"), { body: { object_type: "deals", label: "Region", type: "text" }, session: owner });
+  await api(w("/quote-settings"), { method: "PUT", body: { seller: "Data Co Ltd.", default_terms: "Net 15.", paper: "a4" }, session: owner });
+  const deals = (await api(w("/deals"), { session: owner })).json.items;
+  const quote = (await api(w("/quotes"), { body: { deal_id: deals[0].id, lines: [{ name: "Plan", quantity_milli: 1000, unit_price_minor: 5000 }] }, session: owner })).json;
+  await env.WORKSPACE.getByName(wid).setQuotePdf(quote.id, quote.version, `quotes/${wid}/${quote.id}/v${quote.version}.pdf`);
   const obj = await api(w("/objects"), { body: { singular: "Contract", plural: "Contracts" }, session: owner });
   await api(w("/records"), { body: { object_id: obj.json.id, name: "Backup MSA", company_id: co.json.id }, session: owner });
 });
@@ -107,6 +111,16 @@ describe("backups and restore drill", () => {
 
     const count = async (ws: string, type: string) => (await api(`/w/${ws}/${type}?limit=200`, { session: owner })).json.items.length;
     for (const type of ["people", "companies", "deals", "records"]) expect(await count(target, type)).toBe(await count(wid, type));
+    // Quote settings and numbering come back; restored quotes don't point at the source's PDFs.
+    expect((await api(`/w/${target}/quote-settings`, { session: owner })).json).toMatchObject({ seller: "Data Co Ltd.", default_terms: "Net 15.", paper: "a4" });
+    const restoredQuotes = (await api(`/w/${target}/quotes`, { session: owner })).json.items;
+    expect(restoredQuotes.map((q: any) => q.number)).toEqual([1001]);
+    expect((await api(`/w/${target}/quotes/${restoredQuotes[0].id}`, { session: owner })).json.pdf_key).toBeNull();
+    const next = await api(`/w/${target}/quotes`, { body: { deal_id: restoredQuotes[0].deal_id }, session: owner });
+    expect(next.status).toBe(201);
+    expect(next.json.number).toBe(1002);
+    // The restored workspace keeps its own identity.
+    expect(await env.WORKSPACE.getByName(target).getQuote(next.json.id)).toBeTruthy();
     // Custom objects and their records come back, searchable.
     expect((await api(`/w/${target}/objects`, { session: owner })).json.items.map((o: any) => o.plural)).toEqual(["Contracts"]);
     expect((await api(`/w/${target}/search?q=msa`, { session: owner })).json.items[0].title).toBe("Backup MSA");

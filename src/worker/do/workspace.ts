@@ -54,6 +54,7 @@ export const EXPORT_TABLES: Record<string, string[]> = {
   records: ["id"],
   automations: ["id"],
   reports: ["id"],
+  meta: ["key"],
   products: ["id"],
   quotes: ["id"],
   quote_lines: ["id"],
@@ -104,6 +105,7 @@ const SELECT: Record<ObjectType, string> = {
             FROM records t JOIN object_defs o ON o.id = t.object_id
             LEFT JOIN companies c ON c.id = t.company_id LEFT JOIN people p ON p.id = t.person_id LEFT JOIN deals d ON d.id = t.deal_id`,
 };
+export const AUTO_ENRICH_PER_DAY = 100;
 const RECORD_LINK_COL = { companies: "company_id", people: "person_id", deals: "deal_id" } as const;
 
 const FREEMAIL = new Set([
@@ -470,6 +472,10 @@ export class WorkspaceDO extends DurableObject<Env> {
       deals: this.rows(`SELECT id, name, amount_minor, currency, close_date, created_at FROM deals WHERE person_id = ?`, id),
       tasks: this.rows(`SELECT * FROM tasks WHERE related_type = 'people' AND related_id = ?`, id),
       history: this.rows(`SELECT seq, type, data, at FROM events WHERE object_type = 'people' AND object_id = ? ORDER BY seq`, id),
+      quotes: this.rows(
+        `SELECT id, number, title, status, currency, total_minor, bill_to, sent_at, sent_to, created_at FROM quotes WHERE json_extract(bill_to, '$.person_id') = ?`,
+        id,
+      ),
     };
   }
 
@@ -584,6 +590,10 @@ export class WorkspaceDO extends DurableObject<Env> {
     let n = 0;
     this.ctx.storage.transactionSync(() => {
       for (const r of rows) {
+        // Settings and counters come along; the workspace's own id never does.
+        if (table === "meta" && r.key === "workspace_id") continue;
+        // Rendered PDFs belong to the source workspace's storage: render fresh copies instead.
+        if (table === "quotes") Object.assign(r, { pdf_key: null, pdf_version: null });
         const cols = Object.keys(r).filter((c) => known.has(c));
         if (!cols.length) continue;
         const values = cols.map((c) => {
@@ -1125,7 +1135,9 @@ export class WorkspaceDO extends DurableObject<Env> {
       // Look up a company's website when it gets (or changes) its domain.
       if (this.env.ENRICHMENT !== "off" && e.object_type === "companies" && (e.type === "created" || (e.type === "updated" && "domain" in JSON.parse(e.data as string)))) {
         const co = this.sql.exec(`SELECT domain, enriched_at FROM companies WHERE id = ? AND deleted_at IS NULL`, e.object_id).toArray()[0];
-        if (co?.domain && !isReservedDomain(co.domain as string) && (e.type === "updated" || !co.enriched_at)) messages.push({ body: { kind: "enrich", workspace_id: wid, company_id: e.object_id as string } });
+        if (co?.domain && !isReservedDomain(co.domain as string) && (e.type === "updated" || !co.enriched_at) && this.takeEnrichBudget()) {
+          messages.push({ body: { kind: "enrich", workspace_id: wid, company_id: e.object_id as string } });
+        }
       }
       if (e.object_type === "activities" && aiJobs) {
         if (e.type === "created" && JSON.parse(e.data as string).type !== "system") {
@@ -1580,8 +1592,9 @@ export class WorkspaceDO extends DurableObject<Env> {
     this.ctx.storage.transactionSync(() => {
       const deal = this.sql.exec(`SELECT * FROM deals WHERE id = ? AND deleted_at IS NULL`, input.deal_id).toArray()[0];
       if (!deal) throw new AppError("validation", "Deal not found");
-      const n = this.sql.exec(`SELECT value FROM meta WHERE key = 'quote_seq'`).toArray()[0]?.value;
-      const number = n ? Number(n) + 1 : 1001;
+      const n = Number(this.sql.exec(`SELECT value FROM meta WHERE key = 'quote_seq'`).toArray()[0]?.value ?? 0);
+      const used = Number(this.sql.exec(`SELECT coalesce(max(number), 0) AS m FROM quotes`).one().m);
+      const number = Math.max(n, used, 1000) + 1;
       this.sql.exec(`INSERT OR REPLACE INTO meta (key, value) VALUES ('quote_seq', ?)`, String(number));
       const now = Date.now();
       const validUntil = input.valid_until ?? new Date(now + settings.valid_days * DAY).toISOString().slice(0, 10);
@@ -1754,6 +1767,20 @@ export class WorkspaceDO extends DurableObject<Env> {
   }
 
   // ---------------------------------------------------------------- enrichment
+
+  /**
+   * Automatic lookups are capped per workspace per day, so importing thousands
+   * of companies doesn't fire thousands of fetches, renders and AI calls.
+   * "Look up" on a company page still works past the cap.
+   */
+  takeEnrichBudget(): boolean {
+    const key = `enrich_budget:${new Date().toISOString().slice(0, 10)}`;
+    const used = Number(this.sql.exec(`SELECT value FROM meta WHERE key = ?`, key).toArray()[0]?.value ?? 0);
+    if (used >= AUTO_ENRICH_PER_DAY) return false;
+    this.sql.exec(`DELETE FROM meta WHERE key LIKE 'enrich_budget:%' AND key <> ?`, key);
+    this.sql.exec(`INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)`, key, String(used + 1));
+    return true;
+  }
 
   async companyDomain(id: string): Promise<string | null> {
     return (this.sql.exec(`SELECT domain FROM companies WHERE id = ? AND deleted_at IS NULL`, id).toArray()[0]?.domain as string) ?? null;

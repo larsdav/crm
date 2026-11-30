@@ -191,6 +191,8 @@ describe("price book and settings", () => {
       const page = (await stub.exportPage(t, null)) as unknown as { rows: unknown[] };
       expect(page.rows.length).toBeGreaterThan(0);
     }
+    const pe = await fetchRaw(w(`/people/${person}/privacy-export`), owner);
+    expect(((await pe.json()) as any).quotes.map((x: any) => x.number).sort()).toEqual([1001, 1002, 1003]); // every quote addressed to them, even a deleted draft
     const before = (await api(w(`/quotes/${quote.id}`), { session: owner })).json;
     expect(await env.FILES.head(before.pdf_key)).not.toBeNull();
     expect((await api(w(`/people/${person}/erase`), { method: "POST", session: owner })).status).toBe(200);
