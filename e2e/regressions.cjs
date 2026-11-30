@@ -61,12 +61,24 @@ function assert(cond, message) {
   });
 
   const results = [];
+  /** The suite signs in as one user and is fast enough to hit the API's per-user rate limit (600/min). */
+  const rateLimited = async () => /Too many requests|Slow down a little/.test(await page.locator("body").innerText().catch(() => ""));
   const check = async (name, fn) => {
     if (ONLY && !ONLY.test(name)) return;
     const errorsBefore = pageErrors.length;
     try {
       await page.setViewportSize(DESKTOP);
-      await fn();
+      try {
+        await fn();
+      } catch (e) {
+        if (!(await rateLimited())) throw e;
+        // Not this check's fault: wait for the rate-limit window to pass, then run it once more.
+        console.log(`  (rate-limited during "${name}"; waiting 60s and retrying)`);
+        await page.unrouteAll({ behavior: "ignoreErrors" }).catch(() => {});
+        for (let i = 0; i < 3 && (await page.locator("dialog[open]").count()); i++) await page.keyboard.press("Escape");
+        await sleep(61_000);
+        await fn();
+      }
       // An uncaught exception or unhandled promise rejection fails whichever check caused it.
       assert(pageErrors.length === errorsBefore, `uncaught page error: ${pageErrors.slice(errorsBefore).join(" | ")}`);
       results.push({ name, ok: true });
@@ -1434,6 +1446,111 @@ function assert(cond, message) {
     await page.locator("section", { has: page.getByRole("heading", { name: /^Quotes \(/ }) }).getByRole("button", { name: "New quote" }).click();
     await page.getByRole("alert").filter({ hasText: "Quote exploded" }).first().waitFor();
     assert(page.url().includes(`/deals/${ids.deal}`), "left the deal page although no quote was made");
+  });
+
+  // ---- 10. Money inputs
+  /** The currency prefix shown inside a money input. */
+  const prefixOf = (input) => input.evaluate((el) => el.parentElement.querySelector("span[aria-hidden]")?.textContent);
+  const describedText = (input) =>
+    input.evaluate((el) => (el.getAttribute("aria-describedby") ?? "").split(" ").map((id) => document.getElementById(id)?.textContent ?? "").join(" "));
+
+  await check("money: the New deal amount shows $ and formats on blur (12500 → $12,500.00, saved as 1250000)", async () => {
+    await go("/deals");
+    await page.getByRole("button", { name: "New deal" }).click();
+    const dialog = page.getByRole("dialog", { name: "New deal" });
+    await dialog.getByLabel("Deal name").fill("Money deal");
+    const amount = dialog.getByLabel("Amount");
+    assert((await amount.getAttribute("type")) === "text" && (await amount.getAttribute("inputmode")) === "decimal", "amount isn't a decimal text input");
+    assert((await prefixOf(amount)) === "$", `prefix is ${await prefixOf(amount)}`);
+    assert(/US dollar/i.test(await describedText(amount)), `screen readers aren't told the currency: ${await describedText(amount)}`);
+    await amount.pressSequentially("12500");
+    await amount.press("Tab");
+    assert((await amount.inputValue()) === "12,500.00", `shows ${await amount.inputValue()}`);
+    const height = (await box(amount)).height;
+    assert(Math.abs(height - 36) <= 1, `amount input is ${height}px tall`);
+    // A minus sign is refused (amounts can't be negative).
+    await amount.fill("-50");
+    assert((await amount.inputValue()) === "50", `negative typed as ${await amount.inputValue()}`);
+    await amount.fill("12500");
+    const [req] = await Promise.all([page.waitForRequest((r) => r.method() === "POST" && /\/api\/w\/[^/]+\/deals$/.test(r.url())), dialog.getByRole("button", { name: "Create" }).click()]);
+    const body = JSON.parse(req.postData());
+    assert(body.amount_minor === 1250000, `sent amount_minor ${body.amount_minor}`);
+    await page.getByRole("heading", { name: "Money deal" }).waitFor();
+    ids.moneyDeal = new URL(page.url()).pathname.split("/").pop();
+  });
+
+  await check("money: inline amount accepts a pasted '$1,234.5' (saves 123450), clearing saves null, EUR deals show €", async () => {
+    await go(`/deals/${ids.moneyDeal}`);
+    const patches = [];
+    const onRequest = (r) => r.method() === "PATCH" && r.url().includes(`/deals/${ids.moneyDeal}`) && patches.push(JSON.parse(r.postData()));
+    page.on("request", onRequest);
+    try {
+      await page.getByRole("button", { name: /^Edit Amount: \$12,500\.00/ }).click();
+      const amount = page.getByLabel("Amount", { exact: true });
+      assert((await prefixOf(amount)) === "$", "no $ prefix in the inline editor");
+      await amount.fill("$1,234.5");
+      await amount.press("Enter");
+      await page.getByRole("button", { name: /^Edit Amount: \$1,234\.50/ }).waitFor();
+      assert(patches.at(-1)?.amount_minor === 123450, `saves: ${JSON.stringify(patches)}`);
+      await page.getByRole("button", { name: /^Edit Amount/ }).click();
+      assert((await amount.inputValue()) === "1,234.50", `editor opened with ${await amount.inputValue()}`);
+      await amount.fill("");
+      await amount.press("Enter");
+      await page.getByRole("button", { name: /^Edit Amount: Add/ }).waitFor();
+      assert(patches.at(-1)?.amount_minor === null, `clearing sent ${JSON.stringify(patches.at(-1))}`);
+      assert(patches.length === 2, `${patches.length} saves`);
+    } finally {
+      page.off("request", onRequest);
+    }
+    const eur = await apiCall("POST", "/deals", { name: "Euro deal", amount_minor: 990000, currency: "EUR" });
+    await go(`/deals/${eur.id}`);
+    await page.getByRole("button", { name: /^Edit Amount: €9,900\.00/ }).click();
+    const amount = page.getByLabel("Amount", { exact: true });
+    assert((await prefixOf(amount)) === "€", `EUR prefix is ${await prefixOf(amount)}`);
+    assert(/euro/i.test(await describedText(amount)), "screen readers aren't told it's euros");
+    assert((await amount.inputValue()) === "9,900.00", `shows ${await amount.inputValue()}`);
+    await page.keyboard.press("Escape");
+  });
+
+  await check("money: product prices and quote line prices format the same way, in their currency", async () => {
+    await settings("customise");
+    const pb = card("Price book");
+    const price = pb.getByLabel("Unit price");
+    assert((await prefixOf(price)) === "$", "no $ on the product price");
+    await price.pressSequentially("1999.5");
+    await price.press("Tab");
+    assert((await price.inputValue()) === "1,999.50", `product price shows ${await price.inputValue()}`);
+    await pb.getByLabel("Currency").selectOption("GBP");
+    assert((await prefixOf(price)) === "£", `GBP prefix is ${await prefixOf(price)}`);
+    await pb.getByLabel("Product").fill("Formatted widget");
+    const [req] = await Promise.all([page.waitForRequest((r) => r.method() === "POST" && /\/products$/.test(r.url())), pb.getByRole("button", { name: "Add product" }).click()]);
+    assert(JSON.parse(req.postData()).unit_price_minor === 199950, `sent ${req.postData()}`);
+    await pb.getByRole("listitem").filter({ hasText: "Formatted widget" }).getByRole("button", { name: "Edit" }).click();
+    const edit = page.getByRole("dialog").getByLabel("Unit price");
+    assert((await edit.inputValue()) === "1,999.50" && (await prefixOf(edit)) === "£", `edit dialog shows ${await prefixOf(edit)}${await edit.inputValue()}`);
+    await page.keyboard.press("Escape");
+
+    const quote = await apiCall("POST", "/quotes", { deal_id: ids.deal });
+    await go(`/quotes/${quote.id}`);
+    await page.getByRole("button", { name: "+ Custom line" }).click();
+    const line = page.getByLabel(/^Item \d+ unit price$/).last();
+    assert((await prefixOf(line)) === "$", "no $ on the quote line price");
+    await line.fill("2500");
+    await line.press("Tab");
+    assert((await line.inputValue()) === "2,500.00", `line price shows ${await line.inputValue()}`);
+  });
+
+  await check("money: a report's money filter accepts '$10,000' and sends 10000 (whole currency units)", async () => {
+    await go("/reports");
+    await page.getByRole("button", { name: "+ Add filter" }).click();
+    await page.getByLabel("Filter field").selectOption({ label: "Amount" });
+    const value = page.getByLabel("Value");
+    assert((await prefixOf(value)) === "$", "no $ on the money filter");
+    const run = page.waitForRequest((r) => /reports\/run/.test(r.url()) && JSON.parse(r.postData()).spec.filters.some((f) => f.value === 10000), { timeout: 5000 });
+    await value.fill("$10,000");
+    await run;
+    await value.press("Tab");
+    assert((await value.inputValue()) === "10,000.00", `filter shows ${await value.inputValue()}`);
   });
 
   // ---------------------------------------------------------------- summary

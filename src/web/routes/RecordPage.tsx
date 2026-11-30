@@ -291,7 +291,7 @@ function DealFields({ r, wid, canEdit, set }: { r: Rec; wid: string; canEdit: bo
         disabled={!canEdit}
         onSave={(v) => (v ? set("stage_id")(v) : Promise.resolve())}
       />
-      <EditableField label="Amount" kind="money" value={r.amount_minor as number} display={money(r.amount_minor as number, r.currency as string)} disabled={!canEdit} onSave={set("amount_minor")} />
+      <EditableField label="Amount" kind="money" currency={(r.currency as string) || "USD"} value={r.amount_minor as number} display={money(r.amount_minor as number, r.currency as string)} disabled={!canEdit} onSave={set("amount_minor")} />
       <EditableField
         label="Currency"
         kind="select"

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { MoneyInput } from "./MoneyInput";
 import { Input, Select, cx } from "./ui";
 
 export type FieldKind = "text" | "email" | "tel" | "url" | "number" | "money" | "date" | "select" | "checkbox" | "textarea";
@@ -15,6 +16,7 @@ export function EditableField({
   options,
   disabled,
   action,
+  currency,
   onSave,
 }: {
   label: string;
@@ -25,6 +27,8 @@ export function EditableField({
   disabled?: boolean;
   /** A link or button shown beside the value (e.g. "send email"): kept outside the edit button, since interactive elements can't nest. */
   action?: React.ReactNode;
+  /** For kind "money": the currency whose symbol the editor shows (default USD). */
+  currency?: string;
   onSave: (v: string | number | boolean | null) => Promise<unknown>;
 }) {
   const [editing, setEditing] = useState(false);
@@ -163,7 +167,22 @@ export function EditableField({
               </option>
             ))}
           </Select>
-        ) : kind === "textarea" ? (
+        ) : kind === "money" ? (
+          <MoneyInput
+            ref={ref}
+            aria-label={label}
+            className="h-8"
+            currency={currency}
+            value={draft}
+            disabled={saving}
+            onValueChange={setDraft}
+            onBlur={commit}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") e.currentTarget.blur();
+              if (e.key === "Escape") cancel();
+            }}
+          />
+                ) : kind === "textarea" ? (
           <textarea
             ref={ref}
             aria-label={label}
@@ -181,12 +200,11 @@ export function EditableField({
             ref={ref}
             aria-label={label}
             className="h-8"
-            type={kind === "money" ? "number" : kind === "date" ? "date" : kind === "number" ? "number" : kind === "email" ? "email" : kind === "tel" ? "tel" : kind === "url" ? "url" : "text"}
-            inputMode={kind === "money" ? "decimal" : kind === "number" ? "decimal" : kind === "email" ? "email" : kind === "tel" ? "tel" : kind === "url" ? "url" : undefined}
+            type={kind === "date" ? "date" : kind === "number" ? "number" : kind === "email" ? "email" : kind === "tel" ? "tel" : kind === "url" ? "url" : "text"}
+            inputMode={kind === "number" ? "decimal" : kind === "email" ? "email" : kind === "tel" ? "tel" : kind === "url" ? "url" : undefined}
             autoComplete="off"
             autoCapitalize={kind === "email" || kind === "url" ? "none" : undefined}
             spellCheck={kind === "email" || kind === "url" || kind === "tel" ? false : undefined}
-            step={kind === "money" ? "0.01" : undefined}
             value={draft}
             disabled={saving}
             onChange={(e) => setDraft(e.target.value)}

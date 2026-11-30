@@ -13,7 +13,8 @@
     "db:migrate:remote": "wrangler d1 migrations apply crm-control --remote --env production && wrangler d1 migrations apply crm-directory --remote --env production",
     "cf-typegen": "wrangler types src/worker/worker-configuration.d.ts",
     "e2e": "node e2e/smoke.cjs",
-    "e2e:regressions": "node e2e/regressions.cjs"
+    "e2e:regressions": "node e2e/regressions.cjs",
+    "db:seed:directory": "wrangler d1 execute crm-directory --local --file e2e/directory-fixture.sql"
   },
   "dependencies": {
     "@cloudflare/puppeteer": "^2.0.1",

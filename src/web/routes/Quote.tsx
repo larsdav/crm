@@ -9,6 +9,7 @@ import { Badge, Button, Card, Dialog, EmptyState, Field, Input, QueryError, Sele
 import { api, ApiError } from "../lib/api";
 import { STATUS_LABEL, STATUS_TONE } from "./DealQuotes";
 import { date, money } from "../lib/format";
+import { MoneyInput } from "../components/MoneyInput";
 
 export interface Product {
   id: string;
@@ -260,7 +261,7 @@ export function QuotePage() {
                   <div className="grid gap-2 sm:grid-cols-[1fr_80px_110px_80px]">
                     <Input aria-label={`Item ${i + 1} name`} value={l.name} onChange={(e) => updateLine(i, { name: e.target.value })} placeholder="Item" />
                     <Input aria-label={`Item ${i + 1} quantity`} inputMode="decimal" type="number" min="0" step="any" value={l.qty} onChange={(e) => updateLine(i, { qty: e.target.value })} />
-                    <Input aria-label={`Item ${i + 1} unit price`} inputMode="decimal" type="number" min="0" step="0.01" value={l.price} onChange={(e) => updateLine(i, { price: e.target.value })} />
+                    <MoneyInput aria-label={`Item ${i + 1} unit price`} currency={quote.currency} value={l.price} onValueChange={(price) => updateLine(i, { price })} />
                     <Input aria-label={`Item ${i + 1} discount %`} inputMode="decimal" type="number" min="0" max="100" step="any" placeholder="0%" value={l.discount} onChange={(e) => updateLine(i, { discount: e.target.value })} />
                     <Textarea
                       aria-label={`Item ${i + 1} description`}

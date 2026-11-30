@@ -5,6 +5,7 @@ import { useWorkspace } from "../components/Shell";
 import { Badge, Button, Card, Dialog, Field, FieldAction, Input, QueryError, Select, Skeleton, SkeletonList, Textarea, useConfirm, useToast } from "../components/ui";
 import { api } from "../lib/api";
 import { money } from "../lib/format";
+import { MoneyInput } from "../components/MoneyInput";
 import type { Product } from "./Quote";
 
 const CURRENCIES = ["USD", "EUR", "GBP", "CAD", "AUD", "JPY", "INR", "BRL", "CHF", "SEK"];
@@ -95,7 +96,7 @@ export function ProductsCard() {
           {(p) => <Input {...p} value={name} onChange={(e) => setName(e.target.value)} placeholder="Seat licence" />}
         </Field>
         <Field label="SKU">{(p) => <Input {...p} value={sku} onChange={(e) => setSku(e.target.value)} />}</Field>
-        <Field label="Unit price">{(p) => <Input {...p} type="number" min="0" step="0.01" inputMode="decimal" value={price} onChange={(e) => setPrice(e.target.value)} />}</Field>
+        <Field label="Unit price">{(p) => <MoneyInput {...p} currency={currency} value={price} onValueChange={setPrice} />}</Field>
         <Field label="Currency">
           {(p) => (
             <Select {...p} value={currency} onChange={(e) => setCurrency(e.target.value)}>
@@ -233,7 +234,7 @@ function EditProduct({
         <Field label="Product">{(p) => <Input {...p} autoFocus value={name} onChange={(e) => setName(e.target.value)} />}</Field>
         <div className="grid grid-cols-3 gap-3">
           <Field label="SKU">{(p) => <Input {...p} value={sku} onChange={(e) => setSku(e.target.value)} />}</Field>
-          <Field label="Unit price">{(p) => <Input {...p} type="number" min="0" step="0.01" inputMode="decimal" value={price} onChange={(e) => setPrice(e.target.value)} />}</Field>
+          <Field label="Unit price">{(p) => <MoneyInput {...p} currency={currency} value={price} onValueChange={setPrice} />}</Field>
           <Field label="Currency">
             {(p) => (
               <Select {...p} value={currency} onChange={(e) => setCurrency(e.target.value)}>
