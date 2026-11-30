@@ -8,6 +8,7 @@ import { isSafeOutboundUrl, signPayload } from "./lib/net";
 import { lookupCompany } from "./enrich";
 import { deletePrefix } from "./jobs";
 import { batchesBySize } from "./lib/batch";
+import { sendDigest } from "./digest";
 
 export interface WebhookEvent {
   id: string;
@@ -34,7 +35,8 @@ export type QueueMessage =
   /** Delete stored files and search vectors left behind by an erasure (retried until it works). */
   | { kind: "purge"; workspace_id: string; r2_keys: string[]; vector_ids: string[] }
   /** Nightly backup and housekeeping for one workspace. */
-  | { kind: "backup"; workspace_id: string; date: string };
+  | { kind: "backup"; workspace_id: string; date: string }
+  | { kind: "digest"; user_id: string; date: string };
 
 const MAX_CHUNKS = 4;
 
@@ -57,6 +59,8 @@ export async function handleQueue(batch: MessageBatch<QueueMessage>, env: Env): 
           return deliver(msg as Message<Extract<QueueMessage, { kind: "webhook" }>>, env);
         case "enrich":
           return enrichJob(msg as Message<Extract<QueueMessage, { kind: "enrich" }>>, env);
+        case "digest":
+          return digestJob(msg as Message<Extract<QueueMessage, { kind: "digest" }>>, env);
         case "purge":
         case "backup":
           return maintenanceJob(msg, env);
@@ -73,6 +77,7 @@ export async function handleQueue(batch: MessageBatch<QueueMessage>, env: Env): 
  * get identifiers.
  */
 export function describeForLog(m: QueueMessage): Record<string, unknown> {
+  if (m.kind === "digest") return { kind: m.kind, user_id: m.user_id, date: m.date };
   const base = { kind: m.kind, workspace_id: m.workspace_id };
   switch (m.kind) {
     case "webhook":
@@ -142,6 +147,17 @@ export async function backupWorkspace(env: Env, workspaceId: string, date: strin
   }
   await stub.prune(now);
   return started;
+}
+
+/** One user's daily summary. The day is claimed before sending, so a retry can't send twice. */
+async function digestJob(msg: Message<Extract<QueueMessage, { kind: "digest" }>>, env: Env): Promise<void> {
+  try {
+    await sendDigest(env, msg.body.user_id, msg.body.date);
+    msg.ack();
+  } catch (err) {
+    console.error(JSON.stringify({ level: "error", where: "digest", user: msg.body.user_id, error: String(err).slice(0, 300) }));
+    msg.ack(); // a missed digest isn't worth retrying into a duplicate
+  }
 }
 
 /** Website lookup for a company. A failed lookup is stored (and shown) rather than retried forever. */

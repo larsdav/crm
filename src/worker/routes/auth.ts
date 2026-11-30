@@ -1,11 +1,13 @@
 import { Hono } from "hono";
+import { z } from "zod";
+import { validTimeZone } from "../digest";
 import { magicLinkInput, profileInput, tokenInput } from "../../shared/schema";
-import { type AppEnv, exposeDevLinks, clientIp, jsonBody, parse } from "../lib/context";
+import { type AppEnv, type Ctx, exposeDevLinks, clientIp, jsonBody, parse } from "../lib/context";
 import { AppError } from "../lib/errors";
 import { sendActionEmail } from "../lib/mail";
 import { enabledProviders } from "./auth-methods";
 import { createSession, destroySession } from "../lib/session";
-import { randomToken, sha256, ulid } from "../lib/util";
+import { escapeHtml, randomToken, sha256, ulid } from "../lib/util";
 
 const LINK_TTL = 15 * 60 * 1000;
 
@@ -100,8 +102,9 @@ auth.get("/me", async (c) => {
   )
     .bind(user.id)
     .all<{ id: string; name: string; inbound_alias: string; role: string }>();
+  const prefs = await c.env.DB.prepare(`SELECT timezone, digest FROM users WHERE id = ?`).bind(user.id).first<{ timezone: string | null; digest: number }>();
   return c.json({
-    user,
+    user: { ...user, timezone: prefs?.timezone ?? null, digest: !!prefs?.digest },
     workspaces: results.map((w) => ({
       id: w.id,
       name: w.name,
@@ -116,6 +119,57 @@ auth.patch("/me", async (c) => {
   await c.env.DB.prepare(`UPDATE users SET name = ? WHERE id = ?`).bind(name, c.get("user").id).run();
   return c.json({ ok: true });
 });
+
+/** Timezone (set automatically from the browser) and the daily summary email on/off. */
+auth.patch("/me/preferences", async (c) => {
+  const input = parse(z.object({ timezone: z.string().max(64).optional(), digest: z.boolean().optional() }), await jsonBody(c, 2_000));
+  if (input.timezone !== undefined && !validTimeZone(input.timezone)) throw new AppError("validation", "Unknown timezone");
+  if (input.timezone !== undefined) await c.env.DB.prepare(`UPDATE users SET timezone = ? WHERE id = ?`).bind(input.timezone, c.get("user").id).run();
+  if (input.digest !== undefined) await c.env.DB.prepare(`UPDATE users SET digest = ? WHERE id = ?`).bind(+input.digest, c.get("user").id).run();
+  return c.json({ ok: true });
+});
+
+const unsubscribePage = (title: string, body: string) =>
+  `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title>
+<style>body{font-family:system-ui,sans-serif;max-width:480px;margin:15vh auto;padding:0 16px;color:#111;line-height:1.5}button{font:inherit;background:#4f46e5;color:#fff;border:0;border-radius:6px;padding:10px 18px;cursor:pointer}</style></head><body>${body}</body></html>`;
+const unsubscribeHeaders = { "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'" };
+async function unsubscribeUser(c: Ctx): Promise<boolean> {
+  const u = c.req.query("u") ?? "";
+  const t = c.req.query("t") ?? "";
+  if (!/^[0-9A-HJKMNP-TV-Z]{26}$/.test(u) || t.length < 20 || t.length > 100) return false;
+  const row = await c.env.DB.prepare(`SELECT unsubscribe_token FROM users WHERE id = ?`).bind(u).first<{ unsubscribe_token: string | null }>();
+  if (!row?.unsubscribe_token || !timingSafeEqual(row.unsubscribe_token, t)) return false;
+  await c.env.DB.prepare(`UPDATE users SET digest = 0 WHERE id = ?`).bind(u).run();
+  return true;
+}
+/** Link from the email body: a confirm button (GETs must not change anything, so link scanners can't unsubscribe people). */
+auth.get("/digest/unsubscribe", (c) => {
+  const qs = new URL(c.req.url).search;
+  return c.html(
+    unsubscribePage(
+      "Unsubscribe",
+      `<h1>Stop the daily summary?</h1><p>You won't get the 7am summary email any more. You can turn it back on in Settings.</p><form method="post" action="/api/digest/unsubscribe${escapeHtml(qs)}"><button type="submit">Unsubscribe</button></form>`,
+    ),
+    200,
+    unsubscribeHeaders,
+  );
+});
+/** Form submit, and mail apps' one-click unsubscribe (RFC 8058 POST). */
+auth.post("/digest/unsubscribe", async (c) => {
+  const ok = await unsubscribeUser(c);
+  return c.html(
+    unsubscribePage(ok ? "Unsubscribed" : "Link not valid", ok ? "<h1>You're unsubscribed</h1><p>No more daily summaries. You can turn them back on in Settings.</p>" : "<h1>That link isn't valid</h1><p>Turn the summary off in Settings instead.</p>"),
+    ok ? 200 : 400,
+    unsubscribeHeaders,
+  );
+});
+
+function timingSafeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
 
 async function verifyTurnstile(env: Env, token: string | undefined, ip: string) {
   if (!env.TURNSTILE_SECRET) {

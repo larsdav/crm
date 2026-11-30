@@ -42,7 +42,18 @@ export function SettingsPage() {
 }
 
 function EmailCapture() {
-  const { inboundAddress } = useWorkspace();
+  const { inboundAddress, wid, isAdmin } = useWorkspace();
+  const toast = useToast();
+  const qc = useQueryClient();
+  const settings = useQuery({ queryKey: ["w", wid, "email-settings"], queryFn: () => api<{ capture_replies: boolean }>(`/w/${wid}/email-settings`) });
+  const toggle = useMutation({
+    mutationFn: (on: boolean) => api(`/w/${wid}/email-settings`, { method: "PUT", body: { capture_replies: on } }),
+    onSuccess: (_d, on) => {
+      qc.invalidateQueries({ queryKey: ["w", wid, "email-settings"] });
+      toast({ message: on ? "Replies will be captured" : "Reply capture off", tone: "info" });
+    },
+    onError: (e) => toast({ message: e.message, tone: "error" }),
+  });
   const copy = useCopy();
   return (
     <Card title="Email capture">
@@ -54,6 +65,22 @@ function EmailCapture() {
         <Input readOnly value={inboundAddress} aria-label="Forwarding address" onFocus={(e) => e.target.select()} />
         <Button onClick={() => copy(inboundAddress, "Address copied")}>Copy</Button>
       </div>
+      <label className="mt-4 flex items-start gap-2 text-sm">
+        <input
+          type="checkbox"
+          className="mt-0.5"
+          checked={!!settings.data?.capture_replies}
+          disabled={!isAdmin || toggle.isPending || settings.isLoading}
+          onChange={(e) => toggle.mutate(e.target.checked)}
+        />
+        <span>
+          Capture replies to emails sent from the CRM
+          <span className="block text-xs text-muted">
+            Replies come back through the CRM, are logged on the person's timeline, and are passed on to the rep's inbox with attachments. Replying
+            to them goes straight to the customer. Only replies from verified senders are logged.{!isAdmin && " Only admins can change this."}
+          </span>
+        </span>
+      </label>
     </Card>
   );
 }
@@ -1018,6 +1045,13 @@ function Account() {
       toast({ message: "Saved", tone: "info" });
     },
   });
+  const digest = useMutation({
+    mutationFn: (on: boolean) => api("/me/preferences", { method: "PATCH", body: { digest: on } }),
+    onSuccess: (_d, on) => {
+      qc.invalidateQueries({ queryKey: ["me"] });
+      toast({ message: on ? "Daily summary on" : "Daily summary off", tone: "info" });
+    },
+  });
   const [deleting, setDeleting] = useState(false);
   const delAccount = useMutation({
     mutationFn: () => api("/me", { method: "DELETE", body: { confirm_email: me.data?.user.email } }),
@@ -1046,6 +1080,20 @@ function Account() {
           <Button type="submit" loading={save.isPending} disabled={!name.trim() || name.trim() === current}>Save</Button>
         </FieldAction>
       </form>
+      <label className="mt-4 flex items-start gap-2 text-sm">
+        <input
+          type="checkbox"
+          className="mt-0.5"
+          checked={!!me.data?.user.digest}
+          onChange={(e) => digest.mutate(e.target.checked)}
+          disabled={digest.isPending}
+        />
+        <span>
+          Email me a daily summary at 7am
+          {me.data?.user.timezone && <span className="text-muted"> ({me.data.user.timezone.replace(/_/g, " ")})</span>}
+          <span className="block text-xs text-muted">Overdue and due tasks, deals closing soon and deals gone quiet. Only sent when there's something to do.</span>
+        </span>
+      </label>
       <div className="mt-4 flex flex-wrap gap-2">
         <Button variant="ghost" onClick={() => logoutAll.mutate()} loading={logoutAll.isPending}>
           Sign out of all devices

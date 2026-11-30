@@ -4,6 +4,7 @@ import { productInput, quoteInput, quotePatch, quoteSettingsInput } from "../../
 import { type AppEnv, type Ctx, jsonBody, parse, requireRole, workspaceStub } from "../lib/context";
 import { AppError } from "../lib/errors";
 import { ensureQuotePdf, PdfUnavailable, quoteHtml } from "../quote-pdf";
+import { replyAddress } from "../lib/mail";
 
 /** Price book and quotes, mounted at /api/w/:wid. */
 export const quotes = new Hono<AppEnv>();
@@ -136,9 +137,10 @@ quotes.post("/quotes/:id/send", async (c) => {
 
   const fromAddress = `${m.inbound_alias}@${c.env.INBOUND_DOMAIN}`;
   const fromName = user.name ?? user.email;
+  const replyTo = await replyAddress(c.env, m.workspace_id, m.inbound_alias, personId, user);
   const sent = await c.env.EMAIL.send({
     from: { email: fromAddress, name: fromName },
-    replyTo: user.email,
+    replyTo,
     to: person.email,
     subject: input.subject,
     text: input.message,
@@ -146,7 +148,7 @@ quotes.post("/quotes/:id/send", async (c) => {
   });
   const messageId = (sent as { messageId?: string } | undefined)?.messageId?.replace(/^<|>$/g, "") ?? null;
   await stub(c).logOutboundEmail(
-    { person_id: personId, subject: input.subject, body: `${input.message}\n\n[Attached: ${pdf.filename}]`, message_id: messageId, from: { email: fromAddress, name: fromName }, to: person.email },
+    { person_id: personId, subject: input.subject, body: `${input.message}\n\n[Attached: ${pdf.filename}]`, message_id: messageId, from: { email: fromAddress, name: fromName }, to: person.email, reply_to: typeof replyTo === "string" ? replyTo : replyTo.email },
     actor(c),
   );
   return c.json(await stub(c).getQuote(id));

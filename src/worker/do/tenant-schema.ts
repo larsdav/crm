@@ -390,7 +390,16 @@ export const TENANT_MIGRATIONS: string[] = [
   ALTER TABLE companies ADD COLUMN state TEXT;
   ALTER TABLE companies ADD COLUMN postal_code TEXT;
   `,
-  /* 11: indexes for lookups by activity and by time */ `
+  /* 11: reply capture for email sent from the CRM */ `
+  CREATE TABLE reply_tokens (
+    token TEXT PRIMARY KEY,
+    person_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX reply_tokens_age ON reply_tokens(created_at);
+  `,
+  /* 12: indexes for lookups by activity and by time */ `
   -- "Which records does this activity belong to?" (deal contact counts, search targets, erasure, webhooks).
   -- The primary key leads with (object_type, object_id), so without this every such lookup scanned.
   CREATE INDEX activity_links_activity ON activity_links(activity_id, object_type);

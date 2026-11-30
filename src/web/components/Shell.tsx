@@ -67,6 +67,15 @@ export function Shell() {
   const drawerHidden = !isDesktop && !navOpen;
   const navRef = useRef<HTMLElement>(null);
   const menuButton = useRef<HTMLButtonElement>(null);
+  // Keep the user's timezone current so the daily summary arrives at 7am their time.
+  const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  useEffect(() => {
+    if (me.data && browserTz && me.data.user.timezone !== browserTz) {
+      api("/me/preferences", { method: "PATCH", body: { timezone: browserTz } })
+        .then(() => qc.invalidateQueries({ queryKey: ["me"] }))
+        .catch(() => undefined);
+    }
+  }, [me.data, browserTz, qc]);
 
   const ws = me.data?.workspaces.find((w) => w.id === wid);
   useLiveUpdates(wid, me.data?.user.id);

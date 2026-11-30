@@ -32,7 +32,7 @@ export async function api<T = unknown>(
 }
 
 export interface Me {
-  user: { id: string; email: string; name: string | null };
+  user: { id: string; email: string; name: string | null; timezone: string | null; digest: boolean };
   workspaces: { id: string; name: string; role: Role; inbound_address: string }[];
 }
 export type Role = "owner" | "admin" | "member" | "viewer";

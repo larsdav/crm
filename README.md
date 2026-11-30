@@ -180,6 +180,15 @@ npm run deploy
 
     It upserts in batches, prunes listings the new release dropped, and rebuilds the filter counts. Use `--sql out.sql` with `wrangler d1 execute crm-directory --local --file out.sql` for local development.
 
+- **Daily summary email**: at 7am in each user's own timezone (taken from their browser), one email covers overdue and due-today tasks, deals closing in the next two weeks, and deals gone quiet, across all their workspaces.
+  - Only sent on days with something to do, and never twice for the same day.
+  - Turn it off in Settings → Your account, or with the one-click unsubscribe link (`List-Unsubscribe`, RFC 8058). Visiting the link only shows a confirm button, so mail scanners can't unsubscribe anyone.
+  - An hourly cron (`7 * * * *`) queues the users who are due.
+
+- **Reply capture** (opt-in, Settings → Email capture, admins).
+  - **How it works:** emails sent from the CRM (including quotes) get a per-message Reply-To (`<alias>+r<token>@INBOUND_DOMAIN`). Replies are logged on the person, their company and open deals, and passed on to the rep's inbox with attachments. Replying to the passed-on copy goes straight to the customer.
+  - **Safety:** only replies whose sender domain passes SPF, DKIM or DMARC are logged; others are still passed on, with a note. Unknown tokens are rejected, and duplicate deliveries are logged once.
+
 ## Platform features added after the November 2026 review
 
 - **Two queues.** `crm-events` carries webhook deliveries; `crm-jobs` carries slower background work (website lookups, AI jobs, nightly backups, erasure clean-up). Each has a dead-letter queue. Both must exist before deploying: `npx wrangler queues create crm-jobs` and `crm-jobs-dlq` (already created in production).

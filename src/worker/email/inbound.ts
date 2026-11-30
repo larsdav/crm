@@ -21,6 +21,10 @@ export async function handleInboundEmail(message: ForwardableEmailMessage, env: 
   const workspace = await env.DB.prepare(`SELECT id FROM workspaces WHERE inbound_alias = ?`).bind(alias).first<{ id: string }>();
   if (!workspace) return message.setReject("Unknown address");
 
+  // A customer replying to an email sent from the CRM (alias+r<token>@...).
+  const token = replyTokenFromAddress(message.to);
+  if (token) return handleReply(message, env, workspace.id, alias, token);
+
   const sender = message.from.toLowerCase();
   const { results: members } = await env.DB.prepare(
     `SELECT u.id, u.email, m.role FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.workspace_id = ?`,
@@ -95,6 +99,76 @@ export function senderAuthenticated(headers: Headers | string, sender: string): 
 export function trustedAuthResults(parsed: { key: string; value: string }[] | undefined, fallback: Headers): string {
   const own = (parsed ?? []).filter((h) => h.key.toLowerCase() === "authentication-results");
   return own.length ? own[0].value : (fallback.get("authentication-results") ?? "");
+}
+
+/** "abc123+r0f3a…@domain" -> "0f3a…" (the reply token), else null. */
+export function replyTokenFromAddress(to: string): string | null {
+  const m = /^[^@+]+\+r([0-9a-f]{20})@/i.exec(to.trim());
+  return m ? m[1].toLowerCase() : null;
+}
+
+/**
+ * Reply capture: always pass the reply on to the rep (so nothing is lost), and
+ * log it on the person's timeline only when the sender's own domain
+ * authenticated the message, so nobody can plant fake replies.
+ */
+async function handleReply(message: ForwardableEmailMessage, env: Env, workspaceId: string, alias: string, token: string): Promise<void> {
+  const stub = env.WORKSPACE.getByName(workspaceId);
+  const target = await stub.replyTarget(token);
+  if (!target) return message.setReject("Unknown address");
+  const rep = await env.DB.prepare(
+    `SELECT u.email, u.name FROM users u JOIN memberships m ON m.user_id = u.id WHERE u.id = ? AND m.workspace_id = ?`,
+  )
+    .bind(target.user_id, workspaceId)
+    .first<{ email: string; name: string | null }>();
+
+  const raw = await new Response(message.raw).arrayBuffer();
+  const parsed = await PostalMime.parse(raw);
+  const sender = message.from.toLowerCase();
+  const from = flatten(parsed.from ? [parsed.from] : [])[0] ?? { email: sender, name: null };
+  const subject = parsed.subject ?? "(no subject)";
+  const text = parsed.text ?? stripHtml(parsed.html ?? "");
+  // Believe only our own mail server's verdict (the topmost header), never one forged inside the message.
+  const verified = senderAuthenticated(trustedAuthResults(parsed.headers, message.headers), sender);
+
+  let logged = false;
+  if (verified) {
+    const rawKey = `emails/${workspaceId}/${ulid()}.eml`;
+    await env.FILES.put(rawKey, raw, { httpMetadata: { contentType: "message/rfc822" } });
+    const id = await stub.logReply({
+      person_id: target.person_id,
+      user_id: target.user_id,
+      message_id: (parsed.messageId ?? `<${ulid()}@generated>`).slice(0, 500),
+      subject,
+      text,
+      from,
+      occurred_at: parsed.date ? Date.parse(parsed.date) || Date.now() : Date.now(),
+      raw_key: rawKey,
+    });
+    logged = !!id;
+  }
+  if (!rep) return; // The rep left the workspace: the reply is logged, there's no one to pass it to.
+
+  const note = logged
+    ? "Logged to their timeline in the CRM."
+    : "Not logged to the CRM: the sender's email could not be verified.";
+  const attachments = (parsed.attachments ?? [])
+    .filter((a) => a.content && a.filename)
+    .slice(0, 10)
+    .map((a) => ({
+      disposition: "attachment" as const,
+      filename: String(a.filename).slice(0, 200),
+      type: a.mimeType || "application/octet-stream",
+      content: a.content as ArrayBuffer,
+    }));
+  await env.EMAIL.send({
+    from: { email: `${alias}@${env.INBOUND_DOMAIN}`, name: `${from.name || from.email} via CRM` },
+    to: rep.email,
+    replyTo: from.name ? { email: from.email, name: from.name } : from.email,
+    subject,
+    text: `${text}\n\n—\nReply from ${from.name ? `${from.name} <${from.email}>` : from.email} to an email you sent from the CRM. ${note} Replying to this email goes straight to them.`,
+    ...(attachments.length ? { attachments } : {}),
+  });
 }
 
 export function aliasFromAddress(to: string, domain: string): string | null {

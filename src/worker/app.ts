@@ -21,7 +21,12 @@ import { workspaceAdmin, workspaces } from "./routes/workspaces";
 
 export const app = new Hono<AppEnv>().basePath("/api");
 
-const PUBLIC = new Set(["/api/config", "/api/auth/magic-link", "/api/auth/verify", "/api/health", "/api/openapi.json", "/api/auth/passkeys/login/options", "/api/auth/passkeys/login/verify"]);
+const PUBLIC = new Set([
+  "/api/config", "/api/auth/magic-link", "/api/auth/verify", "/api/health", "/api/openapi.json",
+  "/api/auth/passkeys/login/options", "/api/auth/passkeys/login/verify", "/api/digest/unsubscribe",
+]);
+/** Token-authenticated endpoints that mail providers POST to (RFC 8058): no cookies involved, so no CSRF risk. */
+const CSRF_EXEMPT = new Set(["/api/digest/unsubscribe"]);
 const isPublic = (path: string) => PUBLIC.has(path) || /^\/api\/auth\/oauth\/[a-z]+\/(start|callback)$/.test(path);
 const WORKSPACE_PATH = /^\/api\/w\/([0-9A-HJKMNP-TV-Z]{26})(?:\/|$)/;
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
@@ -70,7 +75,7 @@ app.use("*", (c, next) => withDbSession(c, next, !c.req.header("authorization")?
 // CSRF: state-changing requests must come from our own origin.
 app.use("*", async (c, next) => {
   // Bearer-token requests carry no ambient credentials, so CSRF doesn't apply.
-  if (!SAFE_METHODS.has(c.req.method) && !c.req.header("authorization")?.startsWith("Bearer ")) {
+  if (!SAFE_METHODS.has(c.req.method) && !c.req.header("authorization")?.startsWith("Bearer ") && !CSRF_EXEMPT.has(c.req.path)) {
     const allowed = new Set([new URL(c.env.APP_URL).origin, new URL(c.req.url).origin]);
     const origin = c.req.header("origin");
     const site = c.req.header("sec-fetch-site");
