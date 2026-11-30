@@ -5,6 +5,7 @@
  */
 import { chunk, embed, extractFromEmail, vectorsEnabled, aiEnabled } from "./ai";
 import { isSafeOutboundUrl, signPayload } from "./lib/net";
+import { lookupCompany } from "./enrich";
 
 export interface WebhookEvent {
   id: string;
@@ -26,7 +27,8 @@ export type QueueMessage =
       secret: string;
       event: WebhookEvent;
     }
-  | { kind: "embed" | "unembed" | "extract"; workspace_id: string; activity_id: string };
+  | { kind: "embed" | "unembed" | "extract"; workspace_id: string; activity_id: string }
+  | { kind: "enrich"; workspace_id: string; company_id: string };
 
 const MAX_CHUNKS = 4;
 
@@ -44,9 +46,33 @@ export async function handleQueue(batch: MessageBatch<QueueMessage>, env: Env): 
   }
   await Promise.all(
     batch.messages.map((msg) =>
-      msg.body.kind === "webhook" ? deliver(msg as Message<Extract<QueueMessage, { kind: "webhook" }>>, env) : aiJob(msg, env),
+      msg.body.kind === "webhook"
+        ? deliver(msg as Message<Extract<QueueMessage, { kind: "webhook" }>>, env)
+        : msg.body.kind === "enrich"
+          ? enrichJob(msg as Message<Extract<QueueMessage, { kind: "enrich" }>>, env)
+          : aiJob(msg, env),
     ),
   );
+}
+
+/** Website lookup for a company. A failed lookup is stored (and shown) rather than retried forever. */
+async function enrichJob(msg: Message<Extract<QueueMessage, { kind: "enrich" }>>, env: Env): Promise<void> {
+  try {
+    await runEnrichment(env, msg.body.workspace_id, msg.body.company_id);
+    msg.ack();
+  } catch (err) {
+    console.error(JSON.stringify({ level: "error", where: "enrich", company: msg.body.company_id, attempt: msg.attempts, error: String(err).slice(0, 300) }));
+    if (msg.attempts >= 3) msg.ack();
+    else msg.retry({ delaySeconds: 60 * msg.attempts });
+  }
+}
+
+export async function runEnrichment(env: Env, workspaceId: string, companyId: string, fetcher?: typeof fetch): Promise<number> {
+  const stub = env.WORKSPACE.getByName(workspaceId);
+  const domain = await stub.companyDomain(companyId);
+  if (!domain) return 0;
+  const result = await lookupCompany(env, domain, fetcher);
+  return stub.applyEnrichment(companyId, result as never, domain);
 }
 
 /**

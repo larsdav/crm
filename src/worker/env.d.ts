@@ -7,4 +7,8 @@ interface Env {
   /** Microsoft sign-in: app registration (Microsoft Entra). Enabled when both are set. */
   MICROSOFT_CLIENT_ID?: string;
   MICROSOFT_CLIENT_SECRET?: string;
+  /** Browser Run, used to render JavaScript-only company websites during enrichment. */
+  BROWSER?: Fetcher;
+  /** "off" disables automatic website lookups (the test runner sets this). */
+  ENRICHMENT?: string;
 }

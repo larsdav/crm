@@ -11,7 +11,7 @@ import { defineConfig } from "vitest/config";
  */
 function testWranglerConfig(): string {
   const { rawConfig } = experimental_readRawConfig({ config: path.join(import.meta.dirname, "wrangler.jsonc") });
-  const { ai: _ai, vectorize: _vectorize, env: _env, ...rest } = rawConfig as Record<string, unknown>;
+  const { ai: _ai, vectorize: _vectorize, browser: _browser, env: _env, ...rest } = rawConfig as Record<string, unknown>;
   const out = path.join(import.meta.dirname, ".wrangler.test.json");
   writeFileSync(out, JSON.stringify(rest, null, 2));
   return out;
@@ -30,6 +30,8 @@ export default defineConfig(async () => {
             // Google sign-in enabled in tests (token + JWKS endpoints are faked); Microsoft left off.
             GOOGLE_CLIENT_ID: "test-google-client",
             GOOGLE_CLIENT_SECRET: "test-google-secret",
+            // Never fetch real company websites from tests; the enrichment tests inject a fake site.
+            ENRICHMENT: "off",
           },
         },
       }),

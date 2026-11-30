@@ -5,7 +5,7 @@ import { EditableField } from "../components/EditableField";
 import { RecordPicker } from "../components/RecordForms";
 import { useWorkspace } from "../components/Shell";
 import { Timeline } from "../components/Timeline";
-import { CatchMeUp, DealHealth, Suggestions } from "../components/Intel";
+import { CatchMeUp, CompanyWebsite, DealHealth, Suggestions } from "../components/Intel";
 import { Button, Card, Dialog, EmptyState, Field, Input, Skeleton, Textarea, TypeToConfirm, useToast } from "../components/ui";
 import { api, ApiError, type FieldDef, type Rec } from "../lib/api";
 import { date, initials, money, personName, recordTitle, relative, TYPE_LABEL } from "../lib/format";
@@ -159,6 +159,8 @@ export function RecordPage() {
             Created {relative(r.created_at)} · Updated {relative(r.updated_at)}
           </p>
         </Card>
+
+        {type === "companies" && <CompanyWebsite company={r} />}
 
         {r.related.people && (
           <RelatedList title="People" wid={wid} type="people" items={r.related.people} label={(p) => personName(p)} sub={(p) => (p.title as string) ?? ""}

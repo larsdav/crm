@@ -323,4 +323,8 @@ export const TENANT_MIGRATIONS: string[] = [
     updated_at INTEGER NOT NULL
   );
   `,
+  /* 8: website enrichment */ `
+  ALTER TABLE companies ADD COLUMN enrichment TEXT;
+  ALTER TABLE companies ADD COLUMN enriched_at INTEGER;
+  `,
 ];

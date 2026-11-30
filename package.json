@@ -33,6 +33,7 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@cloudflare/puppeteer": "^2.0.1",
     "@cloudflare/vite-plugin": "^1.70.2",
     "@cloudflare/vitest-pool-workers": "^0.23.0",
     "@tailwindcss/vite": "^4.3.5",

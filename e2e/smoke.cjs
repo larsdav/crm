@@ -280,6 +280,17 @@ const BASE = process.env.E2E_BASE || "http://localhost:5173";
     await page.getByText("Build").first().waitFor();
     await page.screenshot({ path: `${OUT}/09-projects-list.png` });
   });
+  await step("company website card: look up on demand", async () => {
+    await page.getByRole("link", { name: "Companies" }).click();
+    await page.getByRole("link", { name: "Globex Corporation" }).click();
+    const card = page.locator("section", { has: page.getByRole("heading", { name: "From their website" }) });
+    await card.getByText("Not looked up yet").waitFor();
+    await card.getByRole("button", { name: "Look up" }).click();
+    // globex.test is a reserved name with no real website: the card says so instead of failing silently.
+    await card.getByText(/reserved example domain/).waitFor();
+    await card.getByRole("button", { name: "Check again" }).waitFor();
+    await page.screenshot({ path: `${OUT}/11-company-website.png` });
+  });
   await step("reports: build, filter, save and reopen", async () => {
     await page.getByRole("link", { name: "Reports" }).click();
     await page.getByText("Number of deals, by stage.").waitFor();

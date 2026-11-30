@@ -28,6 +28,7 @@ import { aiEnabled } from "../ai";
 import { TENANT_MIGRATIONS } from "./tenant-schema";
 import { buildCatalog, type ReportObjectInfo, type ReportSpec } from "../../shared/reports";
 import { compileReport } from "../reports";
+import { isReservedDomain } from "../enrich";
 import { MAX_OBJECT_DEFS, type objectDefPatch } from "../../shared/schema";
 import type { z } from "zod";
 
@@ -1105,6 +1106,11 @@ export class WorkspaceDO extends DurableObject<Env> {
           messages.push({ body: { kind: "webhook", workspace_id: wid, webhook_id: h.id as string, url: h.url as string, secret: h.secret as string, event } });
         }
       }
+      // Look up a company's website when it gets (or changes) its domain.
+      if (this.env.ENRICHMENT !== "off" && e.object_type === "companies" && (e.type === "created" || (e.type === "updated" && "domain" in JSON.parse(e.data as string)))) {
+        const co = this.sql.exec(`SELECT domain, enriched_at FROM companies WHERE id = ? AND deleted_at IS NULL`, e.object_id).toArray()[0];
+        if (co?.domain && !isReservedDomain(co.domain as string) && (e.type === "updated" || !co.enriched_at)) messages.push({ body: { kind: "enrich", workspace_id: wid, company_id: e.object_id as string } });
+      }
       if (e.object_type === "activities" && aiJobs) {
         if (e.type === "created" && JSON.parse(e.data as string).type !== "system") {
           messages.push({ body: { kind: "embed", workspace_id: wid, activity_id: e.object_id as string } });
@@ -1488,6 +1494,59 @@ export class WorkspaceDO extends DurableObject<Env> {
     });
     this.broadcast({ type: "change", object_type: "activities", id, op: "create", actor_id: actor.id });
     return parseRow(this.sql.exec(`SELECT * FROM activities WHERE id = ?`, id).one());
+  }
+
+  // ---------------------------------------------------------------- enrichment
+
+  async companyDomain(id: string): Promise<string | null> {
+    return (this.sql.exec(`SELECT domain FROM companies WHERE id = ? AND deleted_at IS NULL`, id).toArray()[0]?.domain as string) ?? null;
+  }
+
+  /**
+   * Store what the website says about a company, and suggest it for fields
+   * that are still empty. Never overwrites anything a person entered.
+   */
+  async applyEnrichment(id: string, result: { ok: true; profile: Values } | { ok: false; reason: string }, expectedDomain: string): Promise<number> {
+    let added = 0;
+    this.ctx.storage.transactionSync(() => {
+      const co = this.sql.exec(`SELECT * FROM companies WHERE id = ? AND deleted_at IS NULL`, id).toArray()[0];
+      // The domain changed while we were fetching: that lookup is stale.
+      if (!co || co.domain !== expectedDomain) return;
+      const now = Date.now();
+      const stored = result.ok ? result.profile : { error: result.reason, fetched_at: now };
+      this.sql.exec(`UPDATE companies SET enrichment = ?, enriched_at = ? WHERE id = ?`, JSON.stringify(stored), now, id);
+      // Replace earlier website suggestions rather than piling them up.
+      this.sql.exec(
+        `DELETE FROM suggestions WHERE object_type = 'companies' AND object_id = ? AND status = 'open' AND json_extract(payload, '$.source') = 'website'`,
+        id,
+      );
+      if (!result.ok) return;
+      const p = result.profile;
+      const suggest = (field: string, value: unknown) => {
+        if (typeof value !== "string" || !value.trim() || (co[field] !== null && co[field] !== "")) return;
+        this.sql.exec(
+          `INSERT INTO suggestions (id, activity_id, object_type, object_id, kind, payload, created_at) VALUES (?, NULL, 'companies', ?, 'update_field', ?, ?)`,
+          ulid(), id, JSON.stringify({ field, value: value.trim(), source: "website" }), now,
+        );
+        added++;
+      };
+      suggest("description", p.description);
+      suggest("industry", p.industry);
+      suggest("size", p.size);
+      // Names made up from an email domain ("Globex" for globex.com) can be replaced by the real one.
+      const label = String(co.domain).split(".").slice(-2, -1)[0] ?? "";
+      const autoName = label.charAt(0).toUpperCase() + label.slice(1);
+      const realName = typeof p.name === "string" ? p.name.trim() : "";
+      if (co.name === autoName && realName && realName !== co.name && realName.length <= 80 && realName.toLowerCase().includes(label.toLowerCase())) {
+        this.sql.exec(
+          `INSERT INTO suggestions (id, activity_id, object_type, object_id, kind, payload, created_at) VALUES (?, NULL, 'companies', ?, 'update_field', ?, ?)`,
+          ulid(), id, JSON.stringify({ field: "name", value: realName, source: "website" }), now,
+        );
+        added++;
+      }
+    });
+    this.broadcast({ type: "change", object_type: "companies", id, op: "update", actor_id: null });
+    return added;
   }
 
   // ---------------------------------------------------------------- reports
@@ -2159,7 +2218,7 @@ export function ftsQuery(text: string): string | null {
 
 function parseRow(row: Row): Values {
   const out: Values = { ...row };
-  for (const k of ["custom", "metadata", "options", "data", "events", "trigger", "actions"]) {
+  for (const k of ["custom", "metadata", "options", "data", "events", "trigger", "actions", "enrichment"]) {
     if (typeof out[k] === "string") {
       try {
         out[k] = JSON.parse(out[k] as string);

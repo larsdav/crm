@@ -106,14 +106,16 @@ function List({ title, items }: { title: string; items: string[] }) {
   );
 }
 
+const FIELD_LABEL: Record<string, string> = { description: "About", title: "Title", phone: "Phone", industry: "Industry", size: "Size", name: "Name" };
+
 interface Suggestion {
   id: string;
   kind: "update_field" | "create_task";
-  payload: { field?: string; value?: string; title?: string; due_in_days?: number | null };
+  payload: { field?: string; value?: string; title?: string; due_in_days?: number | null; source?: "website" };
   created_at: number;
 }
 
-/** AI suggestions from captured emails. Nothing changes until someone accepts. */
+/** Suggestions from captured emails and the company's website. Nothing changes until someone accepts. */
 export function Suggestions({ type, id }: { type: RecordType; id: string }) {
   const { wid, canEdit } = useWorkspace();
   const qc = useQueryClient();
@@ -129,14 +131,16 @@ export function Suggestions({ type, id }: { type: RecordType; id: string }) {
   });
   if (!q.data?.items.length) return null;
   return (
-    <Card title={<span className="flex items-center gap-2">✨ Suggestions from email <Badge tone="accent">{q.data.items.length}</Badge></span>}>
+    <Card title={<span className="flex items-center gap-2">✨ Suggestions <Badge tone="accent">{q.data.items.length}</Badge></span>}>
       <ul className="space-y-2">
         {q.data.items.map((s) => (
           <li key={s.id} className="flex flex-wrap items-center gap-2 text-sm">
             <span className="min-w-0 flex-1">
               {s.kind === "update_field" ? (
                 <>
-                  Set <strong>{s.payload.field}</strong> to “{s.payload.value}”
+                  Set <strong>{FIELD_LABEL[s.payload.field ?? ""] ?? s.payload.field}</strong> to “
+                  <span title={s.payload.value}>{(s.payload.value ?? "").length > 220 ? `${s.payload.value!.slice(0, 220)}…` : s.payload.value}</span>”
+                  <span className="text-xs text-muted"> · from {s.payload.source === "website" ? "their website" : "an email"}</span>
                 </>
               ) : (
                 <>
@@ -157,6 +161,114 @@ export function Suggestions({ type, id }: { type: RecordType; id: string }) {
           </li>
         ))}
       </ul>
+    </Card>
+  );
+}
+
+interface Enrichment {
+  error?: string;
+  url?: string;
+  name?: string | null;
+  size?: string | null;
+  founded?: string | null;
+  phone?: string | null;
+  email?: string | null;
+  address?: string | null;
+  industry?: string | null;
+  links?: Record<string, string>;
+  rendered?: "fetch" | "browser";
+  fetched_at: number;
+}
+
+const LINK_LABEL: Record<string, string> = {
+  linkedin: "LinkedIn", twitter: "X / Twitter", facebook: "Facebook", instagram: "Instagram", youtube: "YouTube", github: "GitHub", crunchbase: "Crunchbase",
+};
+const httpsOnly = (u: string | undefined | null) => (u && /^https:\/\/[^\s"'<>]+$/i.test(u) ? u : null);
+
+/** What the company's own website says: looked up automatically when a domain is added, or on demand. */
+export function CompanyWebsite({ company }: { company: Rec }) {
+  const { wid, canEdit } = useWorkspace();
+  const qc = useQueryClient();
+  const toast = useToast();
+  const e = company.enrichment as Enrichment | null;
+  const lookup = useMutation({
+    mutationFn: () => api<{ suggestions: number; company: Rec }>(`/w/${wid}/companies/${company.id}/enrich`, { method: "POST" }),
+    onSuccess: (r) => {
+      qc.invalidateQueries({ queryKey: ["w", wid] });
+      const failed = (r.company.enrichment as Enrichment | null)?.error;
+      toast({
+        message: failed ? "Couldn't read their website" : r.suggestions ? `${r.suggestions} suggestion${r.suggestions === 1 ? "" : "s"} from their website` : "Website checked: nothing new to suggest",
+        tone: "info",
+      });
+    },
+    onError: (err) => toast({ message: err.message, tone: "error" }),
+  });
+  if (!company.domain) return null;
+  const links = Object.entries(e?.links ?? {}).filter(([, u]) => httpsOnly(u));
+  const facts = e && !e.error ? ([
+    ["Employees", e.size],
+    ["Founded", e.founded],
+    ["Phone", e.phone],
+    ["Email", e.email],
+    ["Address", e.address],
+  ] as const).filter(([, v]) => v) : [];
+  return (
+    <Card
+      title="From their website"
+      actions={
+        canEdit && (
+          <Button size="sm" onClick={() => lookup.mutate()} loading={lookup.isPending}>
+            {e ? "Check again" : "Look up"}
+          </Button>
+        )
+      }
+    >
+      {!e ? (
+        <p className="text-sm text-muted">Not looked up yet. This happens automatically a few seconds after a domain is added.</p>
+      ) : e.error ? (
+        <p className="text-sm text-muted">{e.error}.</p>
+      ) : (
+        <div className="space-y-2 text-sm">
+          {facts.length > 0 && (
+            <dl className="grid grid-cols-[90px_1fr] gap-x-2 gap-y-1">
+              {facts.map(([k, v]) => (
+                <div key={k} className="contents">
+                  <dt className="text-muted">{k}</dt>
+                  <dd className="min-w-0 break-words">
+                    {k === "Phone" ? <a className="text-accent hover:underline" href={`tel:${v}`}>{v}</a> : k === "Email" ? <a className="text-accent hover:underline" href={`mailto:${v}`}>{v}</a> : v}
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          )}
+          {links.length > 0 && (
+            <ul className="flex flex-wrap gap-x-3 gap-y-1">
+              {links.map(([k, u]) => (
+                <li key={k}>
+                  <a className="text-accent hover:underline" href={httpsOnly(u)!} target="_blank" rel="noopener noreferrer nofollow">
+                    {LINK_LABEL[k] ?? k} ↗
+                  </a>
+                </li>
+              ))}
+            </ul>
+          )}
+          {!facts.length && !links.length && <p className="text-muted">The website didn't list any details we could use.</p>}
+        </div>
+      )}
+      {e && (
+        <p className="mt-3 text-xs text-muted">
+          Checked {relative(e.fetched_at)}
+          {e.rendered === "browser" && " · rendered in a browser"}
+          {httpsOnly(e.url) && (
+            <>
+              {" · "}
+              <a className="hover:underline" href={httpsOnly(e.url)!} target="_blank" rel="noopener noreferrer nofollow">
+                {new URL(e.url!).hostname}
+              </a>
+            </>
+          )}
+        </p>
+      )}
     </Card>
   );
 }

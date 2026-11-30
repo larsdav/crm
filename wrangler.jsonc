@@ -64,6 +64,8 @@
 
   // Phase 3: Workers AI (through AI Gateway) and a Vectorize index for semantic search.
   "ai": { "binding": "AI" },
+  // Browser Run: renders JavaScript-only company websites for enrichment (fallback only).
+  "browser": { "binding": "BROWSER" },
   "vectorize": [{ "binding": "VECTORS", "index_name": "crm-activities" }],
 
   // Webhook deliveries (outbox -> queue -> consumer), with a dead-letter queue.
@@ -120,6 +122,7 @@
         { "name": "RL_AI", "namespace_id": "730105", "simple": { "limit": 30, "period": 60 } }
       ],
       "ai": { "binding": "AI" },
+      "browser": { "binding": "BROWSER" },
       "vectorize": [{ "binding": "VECTORS", "index_name": "crm-activities" }],
       "queues": {
         "producers": [{ "binding": "EVENTS", "queue": "crm-events" }],

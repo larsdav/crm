@@ -21,6 +21,9 @@ export function vectorsEnabled(env: Env): boolean {
 
 const gateway = (env: Env) => (env.AI_GATEWAY ? { gateway: { id: env.AI_GATEWAY, skipCache: false } } : undefined);
 
+/** Structured JSON output from the text model (exported for other AI features). */
+export const aiJson = <T,>(env: Env, system: string, user: string, schema: object, maxTokens = 700) => json<T>(env, system, user, schema, maxTokens);
+
 async function json<T>(env: Env, system: string, user: string, schema: object, maxTokens = 700): Promise<T> {
   const res = (await env.AI.run(
     TEXT_MODEL as keyof AiModels,

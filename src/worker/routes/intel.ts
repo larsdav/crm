@@ -3,6 +3,7 @@ import { z } from "zod";
 import { aiEnabled, summarize, vectorsEnabled } from "../ai";
 import { type AppEnv, type Ctx, jsonBody, parse, requireRole, workspaceStub } from "../lib/context";
 import { AppError } from "../lib/errors";
+import { runEnrichment } from "../queue";
 
 /** Phase 3 routes, mounted at /api/w/:wid before the generic record routes. */
 export const intel = new Hono<AppEnv>();
@@ -43,6 +44,17 @@ intel.post("/suggestions/:id/:action{accept|dismiss}", async (c) => {
   requireRole(c, "member");
   await stub(c).resolveSuggestion(recordId(c), c.req.param("action") === "accept", { id: c.get("user").id });
   return c.json({ ok: true });
+});
+
+/** Look the company's website up now (also happens automatically when a domain is added). */
+intel.post("/companies/:id/enrich", async (c) => {
+  requireRole(c, "member");
+  const id = recordId(c);
+  const rl = await c.env.RL_AI.limit({ key: `enrich:${c.get("user").id}` });
+  if (!rl.success) throw new AppError("rate_limited", "Too many lookups. Try again in a minute.");
+  if (!(await stub(c).companyDomain(id))) throw new AppError("validation", "Add the company's website domain first");
+  const suggestions = await runEnrichment(c.env, c.get("membership").workspace_id, id);
+  return c.json({ suggestions, company: await stub(c).get("companies", id) });
 });
 
 intel.get("/dashboard", async (c) => {

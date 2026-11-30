@@ -132,7 +132,7 @@ npm run deploy
 - **Alerts** (Cloudflare Notifications, emailed to the account address): new Worker error types, and major or critical Cloudflare incidents. The existing billing budget alert is unchanged.
 - **Switch from another CRM:** import HubSpot, Pipedrive or Salesforce exports with their relationships kept (companies ↔ contacts ↔ deals ↔ notes and tasks). Stages are matched by name or created, won/lost status is kept, re-imports are idempotent, and existing edits are never overwritten.
 
-## Phase 4 (in progress)
+## Phase 4
 
 - **Custom objects**: admins add record types beyond people, companies and deals (Projects, Contracts, Properties…) in Settings → Custom objects. Each one gets:
   - its own page in the sidebar, custom fields, inline editing with conflict checks, undo, timeline, notes and tasks;
@@ -147,6 +147,12 @@ npm run deploy
   - Every report is shown as a sentence, so you can check exactly what was counted. Reports can be saved and shared with the workspace.
   - **Safety:** the AI only fills in a report description. The server checks it against a fixed list of fields and builds parameterized SQL, so neither the AI nor the user ever writes SQL. Money is never added across currencies. Agents can run the same reports over MCP (`report_fields`, `run_report`).
   - Tested against the real model: revenue questions always get a "won" filter, and a time bucket on a non-date field is dropped.
+- **Company enrichment**: when a company gets a domain (or you click "Look up"), the CRM reads its homepage.
+  - **What it picks up:** description, employee count, founding year, a shared contact inbox (never a named person's address), phone, address, and LinkedIn/X/GitHub/etc. links, from meta tags, Open Graph and schema.org data. With AI on, it also suggests an industry label.
+  - **Nothing is overwritten:** empty fields become suggestions you accept or dismiss, and a name guessed from an email domain ("Globex") can be replaced by the real one.
+  - **Fetching rules:** plain fetch first. Browser Run renders a page only if it comes back as an empty JavaScript shell.
+  - **Safety:** robots.txt is respected, and every redirect is re-checked against the outbound-URL guard (public https hosts only). Pages are capped at 1.5 MB and 8 seconds, and the page text is treated as untrusted data in the AI prompt.
+  - **Tested** on real homepages (Basecamp, Shopify, Linear), including a prompt-injection attempt in the page text.
 
 ## Sign-in methods
 
