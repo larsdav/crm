@@ -390,4 +390,13 @@ export const TENANT_MIGRATIONS: string[] = [
   ALTER TABLE companies ADD COLUMN state TEXT;
   ALTER TABLE companies ADD COLUMN postal_code TEXT;
   `,
+  /* 11: reply capture for email sent from the CRM */ `
+  CREATE TABLE reply_tokens (
+    token TEXT PRIMARY KEY,
+    person_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX reply_tokens_age ON reply_tokens(created_at);
+  `,
 ];

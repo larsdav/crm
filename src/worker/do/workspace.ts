@@ -1499,8 +1499,73 @@ export class WorkspaceDO extends DurableObject<Env> {
   // ---------------------------------------------------------------- outbound email
 
   /** Log an email sent from the CRM to a person (and their company and open deals). */
+  // ---------------------------------------------------------------- reply capture
+
+  async emailSettings(): Promise<{ capture_replies: boolean }> {
+    const v = this.sql.exec(`SELECT value FROM meta WHERE key = 'capture_replies'`).toArray()[0]?.value;
+    return { capture_replies: v === "1" };
+  }
+
+  async saveEmailSettings(input: { capture_replies: boolean }): Promise<{ capture_replies: boolean }> {
+    this.sql.exec(`INSERT OR REPLACE INTO meta (key, value) VALUES ('capture_replies', ?)`, input.capture_replies ? "1" : "0");
+    return input;
+  }
+
+  /**
+   * A token for the Reply-To address of an email sent from the CRM, when reply
+   * capture is on. Tokens are random and single-purpose: they only identify
+   * which person and rep a reply belongs to.
+   */
+  async createReplyToken(personId: string, userId: string): Promise<string | null> {
+    if (!(await this.emailSettings()).capture_replies) return null;
+    // 80 random bits as hex: safe in an email address and case-insensitive.
+    const token = [...crypto.getRandomValues(new Uint8Array(10))].map((b) => b.toString(16).padStart(2, "0")).join("");
+    this.sql.exec(`INSERT INTO reply_tokens (token, person_id, user_id, created_at) VALUES (?, ?, ?, ?)`, token, personId, userId, Date.now());
+    // Replies after a year are rare; forget old tokens.
+    this.sql.exec(`DELETE FROM reply_tokens WHERE created_at < ?`, Date.now() - 365 * DAY);
+    return token;
+  }
+
+  async replyTarget(token: string): Promise<{ person_id: string; user_id: string } | null> {
+    const r = this.sql.exec(`SELECT person_id, user_id FROM reply_tokens WHERE token = ?`, token).toArray()[0];
+    return r ? { person_id: r.person_id as string, user_id: r.user_id as string } : null;
+  }
+
+  /** Log a customer's reply on the person, their company and open deals. Deduped by Message-ID. */
+  async logReply(input: { person_id: string; user_id: string; message_id: string; subject: string; text: string; from: EmailAddress; occurred_at: number; raw_key: string | null }): Promise<string | null> {
+    const existing = this.sql.exec(`SELECT id FROM activities WHERE source = 'email' AND external_id = ?`, input.message_id).toArray()[0];
+    if (existing) return existing.id as string;
+    const id = this.ctx.storage.transactionSync(() => {
+      const person = this.sql.exec(`SELECT id, company_id FROM people WHERE id = ? AND deleted_at IS NULL`, input.person_id).toArray()[0];
+      if (!person) return null;
+      const links: [string, string][] = [["people", input.person_id]];
+      if (person.company_id) links.push(["companies", person.company_id as string]);
+      for (const d of this.sql
+        .exec(`SELECT d.id FROM deals d JOIN stages s ON s.id = d.stage_id WHERE d.person_id = ? AND d.deleted_at IS NULL AND s.kind = 'open'`, input.person_id)
+        .toArray()) {
+        links.push(["deals", d.id as string]);
+      }
+      return this.insertActivity(
+        {
+          type: "email",
+          subject: input.subject,
+          body: input.text.slice(0, 100_000),
+          direction: "inbound",
+          occurred_at: input.occurred_at,
+          actor_id: input.user_id,
+          source: "email",
+          external_id: input.message_id,
+          metadata: { from: input.from, raw_key: input.raw_key, captured_reply: true },
+        },
+        links,
+      );
+    });
+    if (id) this.broadcast({ type: "change", object_type: "activities", id, op: "create", actor_id: null });
+    return id;
+  }
+
   async logOutboundEmail(
-    input: { person_id: string; subject: string; body: string; message_id: string | null; from: { email: string; name: string | null }; to: string },
+    input: { person_id: string; subject: string; body: string; message_id: string | null; from: { email: string; name: string | null }; to: string; reply_to?: string },
     actor: Actor,
   ): Promise<Values> {
     const id = this.ctx.storage.transactionSync(() => {
@@ -1522,7 +1587,7 @@ export class WorkspaceDO extends DurableObject<Env> {
           actor_id: actor.id,
           source: input.message_id ? "email" : "app",
           external_id: input.message_id,
-          metadata: { from: input.from, to: [{ email: input.to }], sent_from_crm: true },
+          metadata: { from: input.from, to: [{ email: input.to }], sent_from_crm: true, ...(input.reply_to ? { reply_to: input.reply_to } : {}) },
         },
         links,
       );

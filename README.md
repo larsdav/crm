@@ -185,6 +185,10 @@ npm run deploy
   - Turn it off in Settings → Your account, or with the one-click unsubscribe link (`List-Unsubscribe`, RFC 8058). Visiting the link only shows a confirm button, so mail scanners can't unsubscribe anyone.
   - An hourly cron (`7 * * * *`) queues the users who are due.
 
+- **Reply capture** (opt-in, Settings → Email capture, admins).
+  - **How it works:** emails sent from the CRM (including quotes) get a per-message Reply-To (`<alias>+r<token>@INBOUND_DOMAIN`). Replies are logged on the person, their company and open deals, and passed on to the rep's inbox with attachments. Replying to the passed-on copy goes straight to the customer.
+  - **Safety:** only replies whose sender domain passes SPF, DKIM or DMARC are logged; others are still passed on, with a note. Unknown tokens are rejected, and duplicate deliveries are logged once.
+
 ## Sign-in methods
 
 - **Email link** (always on) with Turnstile bot protection.

@@ -13,3 +13,19 @@ export async function sendActionEmail(
   const text = `${opts.intro}\n\n${opts.cta}: ${opts.url}\n\n${opts.outro ?? "If you didn't request this, you can ignore this email."}`;
   await env.EMAIL.send({ from: { email: env.MAIL_FROM, name: "CRM" }, to: opts.to, subject: opts.subject, html, text });
 }
+
+/**
+ * Reply-To for an email a rep sends from the CRM. With reply capture on, replies
+ * come back through the CRM (alias+r<token>@domain), get logged, and are passed
+ * on to the rep; otherwise they go straight to the rep.
+ */
+export async function replyAddress(
+  env: Env,
+  workspaceId: string,
+  alias: string,
+  personId: string,
+  user: { id: string; email: string; name: string | null },
+): Promise<string | { email: string; name: string }> {
+  const token = await env.WORKSPACE.getByName(workspaceId).createReplyToken(personId, user.id);
+  return token ? { email: `${alias}+r${token}@${env.INBOUND_DOMAIN}`, name: user.name ?? user.email } : user.email;
+}

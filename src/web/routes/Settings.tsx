@@ -40,8 +40,18 @@ export function SettingsPage() {
 }
 
 function EmailCapture() {
-  const { inboundAddress } = useWorkspace();
+  const { inboundAddress, wid, isAdmin } = useWorkspace();
   const toast = useToast();
+  const qc = useQueryClient();
+  const settings = useQuery({ queryKey: ["w", wid, "email-settings"], queryFn: () => api<{ capture_replies: boolean }>(`/w/${wid}/email-settings`) });
+  const toggle = useMutation({
+    mutationFn: (on: boolean) => api(`/w/${wid}/email-settings`, { method: "PUT", body: { capture_replies: on } }),
+    onSuccess: (_d, on) => {
+      qc.invalidateQueries({ queryKey: ["w", wid, "email-settings"] });
+      toast({ message: on ? "Replies will be captured" : "Reply capture off", tone: "info" });
+    },
+    onError: (e) => toast({ message: e.message, tone: "error" }),
+  });
   return (
     <Card title="Email capture">
       <p className="mb-3 text-sm text-muted">
@@ -59,6 +69,22 @@ function EmailCapture() {
           Copy
         </Button>
       </div>
+      <label className="mt-4 flex items-start gap-2 text-sm">
+        <input
+          type="checkbox"
+          className="mt-0.5"
+          checked={!!settings.data?.capture_replies}
+          disabled={!isAdmin || toggle.isPending || settings.isLoading}
+          onChange={(e) => toggle.mutate(e.target.checked)}
+        />
+        <span>
+          Capture replies to emails sent from the CRM
+          <span className="block text-xs text-muted">
+            Replies come back through the CRM, are logged on the person's timeline, and are passed on to the rep's inbox with attachments. Replying
+            to them goes straight to the customer. Only replies from verified senders are logged.{!isAdmin && " Only admins can change this."}
+          </span>
+        </span>
+      </label>
     </Card>
   );
 }

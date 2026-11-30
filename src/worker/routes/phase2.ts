@@ -1,4 +1,5 @@
 import { reportSpec } from "../../shared/reports";
+import { replyAddress } from "../lib/mail";
 import { productInput, quoteInput, quotePatch } from "../../shared/quotes";
 import { Hono } from "hono";
 import { z } from "zod";
@@ -139,6 +140,14 @@ phase2.post("/:type{people|companies}/:id/merge", async (c) => {
   return c.json(await stub(c).merge(type, idParam(c), duplicate_id, actor(c)));
 });
 
+// ------------------------------------------------------------- email settings
+phase2.get("/email-settings", async (c) => c.json(await stub(c).emailSettings()));
+phase2.put("/email-settings", async (c) => {
+  requireRole(c, "admin");
+  const input = parse(z.object({ capture_replies: z.boolean() }), await jsonBody(c, 1000));
+  return c.json(await stub(c).saveEmailSettings(input));
+});
+
 // ------------------------------------------------------------- send email
 phase2.post("/emails", async (c) => {
   requireRole(c, "member");
@@ -153,17 +162,18 @@ phase2.post("/emails", async (c) => {
   const m = c.get("membership");
   const fromAddress = `${m.inbound_alias}@${c.env.INBOUND_DOMAIN}`;
   const fromName = user.name ?? user.email;
-  // Replies go to the rep's own inbox; the copy here is logged automatically.
+  // Replies go to the rep's own inbox, or (with reply capture on) through the CRM, which logs them and passes them on.
+  const replyTo = await replyAddress(c.env, m.workspace_id, m.inbound_alias, input.person_id, user);
   const sent = await c.env.EMAIL.send({
     from: { email: fromAddress, name: fromName },
-    replyTo: user.email,
+    replyTo,
     to: person.email,
     subject: input.subject,
     text: input.body,
   });
   const messageId = (sent as { messageId?: string } | undefined)?.messageId?.replace(/^<|>$/g, "") ?? null;
   const activity = await stub(c).logOutboundEmail(
-    { person_id: input.person_id, subject: input.subject, body: input.body, message_id: messageId, from: { email: fromAddress, name: fromName }, to: person.email },
+    { person_id: input.person_id, subject: input.subject, body: input.body, message_id: messageId, from: { email: fromAddress, name: fromName }, to: person.email, reply_to: typeof replyTo === "string" ? replyTo : replyTo.email },
     actor(c),
   );
   return c.json(activity, 201);
