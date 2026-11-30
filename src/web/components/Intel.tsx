@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { dealSignals } from "../../shared/health";
 import { api, type Rec } from "../lib/api";
 import { relative } from "../lib/format";
-import { useFeatures, invalidateWorkspace } from "../lib/hooks";
+import { invalidateRecords, useFeatures } from "../lib/hooks";
 import { useWorkspace } from "./Shell";
 import { Badge, Button, Card, Skeleton, useToast } from "./ui";
 
@@ -126,7 +126,7 @@ export function Suggestions({ type, id }: { type: RecordType; id: string }) {
   });
   const act = useMutation({
     mutationFn: ({ s, accept }: { s: Suggestion; accept: boolean }) => api(`/w/${wid}/suggestions/${s.id}/${accept ? "accept" : "dismiss"}`, { method: "POST" }),
-    onSuccess: () => invalidateWorkspace(qc, wid),
+    onSuccess: () => invalidateRecords(qc, wid),
     onError: (e) => toast({ message: e.message, tone: "error" }),
   });
   if (!q.data?.items.length) return null;
@@ -194,7 +194,7 @@ export function CompanyWebsite({ company }: { company: Rec }) {
   const lookup = useMutation({
     mutationFn: () => api<{ suggestions: number; company: Rec }>(`/w/${wid}/companies/${company.id}/enrich`, { method: "POST" }),
     onSuccess: (r) => {
-      invalidateWorkspace(qc, wid);
+      invalidateRecords(qc, wid);
       const failed = (r.company.enrichment as Enrichment | null)?.error;
       toast({
         message: failed ? "Couldn't read their website" : r.suggestions ? `${r.suggestions} suggestion${r.suggestions === 1 ? "" : "s"} from their website` : "Website checked: nothing new to suggest",

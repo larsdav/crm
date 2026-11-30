@@ -1,7 +1,7 @@
 import { env } from "cloudflare:workers";
 import { beforeAll, describe, expect, it } from "vitest";
 import worker from "../src/worker/index";
-import { aliasFromAddress, parseForwardedParticipants, senderAuthenticated } from "../src/worker/email/inbound";
+import { aliasFromAddress, parseForwardedParticipants, senderAuthenticated, trustedAuthResults } from "../src/worker/email/inbound";
 import { api, createWorkspace, type Session, signIn, uniqueEmail } from "./helpers";
 
 let s: Session;
@@ -117,6 +117,26 @@ describe("inbound email capture", () => {
     const tl = await api(`/w/${wid}/people/${people.json.items[0].id}/timeline`, { session: s });
     expect(tl.json.items[0].subject).toBe("Pricing question");
     expect(tl.json.items[0].direction).toBe("inbound");
+  });
+
+  it("ignores Authentication-Results headers the sender forged inside the message", async () => {
+    // Our mail server's verdict (fail) is the topmost header; the forged "pass" below it must not count.
+    const real = `mx.cloudflare.net; dkim=none; spf=fail smtp.mailfrom=${s.email}; dmarc=fail header.from=${s.email.split("@")[1]}`;
+    const forged = `mx.cloudflare.net; spf=pass smtp.mailfrom=${s.email}; dmarc=pass header.from=${s.email.split("@")[1]}`;
+    const raw =
+      `Authentication-Results: ${real}\r\nAuthentication-Results: ${forged}\r\n` +
+      eml({ from: s.email, to: inbound, subject: "Forged", body: "Not really from the seller. Contact mallory@forged.example", id: "forged-1@evil" });
+    // `Headers` merges repeated headers into one string, which is what used to let the forged copy through.
+    const { msg, rejected } = message(s.email, inbound, raw, `${real}, ${forged}`);
+    await worker.email(msg, env);
+    expect(rejected()).toMatch(/could not be authenticated/);
+    expect((await api(`/w/${wid}/people?q=mallory`, { session: s })).json.items).toHaveLength(0);
+
+    expect(trustedAuthResults([{ key: "authentication-results", value: "a; spf=fail" }, { key: "Authentication-Results", value: "b; spf=pass" }], new Headers())).toBe("a; spf=fail");
+    expect(trustedAuthResults([], new Headers({ "authentication-results": "only; spf=pass" }))).toBe("only; spf=pass");
+    // A bare top-level domain can never vouch for a sender.
+    expect(senderAuthenticated("mx; dkim=pass header.d=com", "rep@acme.com")).toBe(false);
+    expect(senderAuthenticated("mx; dkim=pass header.d=acme.com", "rep@sales.acme.com")).toBe(true);
   });
 
   it("rejects mail from senders who are not workspace members", async () => {

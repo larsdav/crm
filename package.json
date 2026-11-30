@@ -12,9 +12,11 @@
     "db:migrate:local": "wrangler d1 migrations apply crm-directory --local && wrangler d1 migrations apply crm-control --local",
     "db:migrate:remote": "wrangler d1 migrations apply crm-control --remote --env production && wrangler d1 migrations apply crm-directory --remote --env production",
     "cf-typegen": "wrangler types src/worker/worker-configuration.d.ts",
-    "e2e": "node e2e/smoke.cjs"
+    "e2e": "node e2e/smoke.cjs",
+    "e2e:regressions": "node e2e/regressions.cjs"
   },
   "dependencies": {
+    "@cloudflare/puppeteer": "^2.0.1",
     "@dnd-kit/core": "^6.3.1",
     "@dnd-kit/sortable": "^10.0.0",
     "@dnd-kit/utilities": "^3.2.2",
@@ -36,7 +38,6 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@cloudflare/puppeteer": "^2.0.1",
     "@cloudflare/vite-plugin": "^1.70.2",
     "@cloudflare/vitest-pool-workers": "^0.23.0",
     "@tailwindcss/vite": "^4.3.5",

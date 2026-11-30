@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Input, Select, cx } from "./ui";
 
-export type FieldKind = "text" | "email" | "url" | "number" | "money" | "date" | "select" | "checkbox" | "textarea";
+export type FieldKind = "text" | "email" | "tel" | "url" | "number" | "money" | "date" | "select" | "checkbox" | "textarea";
 
 /**
  * Click-to-edit field. Enter or blur saves, Escape cancels. Shows the
@@ -14,6 +14,7 @@ export function EditableField({
   kind = "text",
   options,
   disabled,
+  action,
   onSave,
 }: {
   label: string;
@@ -22,6 +23,8 @@ export function EditableField({
   kind?: FieldKind;
   options?: { value: string; label: string }[];
   disabled?: boolean;
+  /** A link or button shown beside the value (e.g. "send email"): kept outside the edit button, since interactive elements can't nest. */
+  action?: React.ReactNode;
   onSave: (v: string | number | boolean | null) => Promise<unknown>;
 }) {
   const [editing, setEditing] = useState(false);
@@ -78,21 +81,37 @@ export function EditableField({
 
   if (kind === "checkbox") {
     return (
-      <label className="flex items-center justify-between gap-3 py-1.5 text-sm">
+      <label className="flex min-h-8 items-center justify-between gap-3 py-1.5 text-sm">
         <span className="text-muted">{label}</span>
-        <input type="checkbox" disabled={disabled} checked={Boolean(value)} onChange={(e) => onSave(e.target.checked)} />
+        <input
+          type="checkbox"
+          className="size-4 accent-[var(--color-accent)]"
+          disabled={disabled || saving}
+          checked={Boolean(value)}
+          onChange={async (e) => {
+            setSaving(true);
+            try {
+              await onSave(e.target.checked);
+            } catch {
+              // The caller already surfaced the error (toast); the box follows the saved value.
+            } finally {
+              setSaving(false);
+            }
+          }}
+        />
       </label>
     );
   }
 
   return (
     <div className="grid grid-cols-[110px_1fr] items-start gap-2 py-1.5 text-sm">
-      <span className="pt-1 text-muted">{label}</span>
+      <span className="pt-[6px] text-muted">{label}</span>
       {editing ? (
         kind === "select" ? (
           <Select
             ref={ref}
             aria-label={label}
+            className="h-8"
             value={draft}
             onChange={async (e) => {
               setDraft(e.target.value);
@@ -120,7 +139,7 @@ export function EditableField({
           <textarea
             ref={ref}
             aria-label={label}
-            className="min-h-24 w-full rounded-md border border-accent bg-bg px-2 py-1.5 text-sm focus:outline-none"
+            className="min-h-24 w-full rounded-md border border-accent bg-bg px-2.5 py-[5px] text-sm focus:outline-none"
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             onBlur={commit}
@@ -134,7 +153,11 @@ export function EditableField({
             ref={ref}
             aria-label={label}
             className="h-8"
-            type={kind === "money" ? "number" : kind === "date" ? "date" : kind === "number" ? "number" : kind === "email" ? "email" : kind === "url" ? "url" : "text"}
+            type={kind === "money" ? "number" : kind === "date" ? "date" : kind === "number" ? "number" : kind === "email" ? "email" : kind === "tel" ? "tel" : kind === "url" ? "url" : "text"}
+            inputMode={kind === "money" ? "decimal" : kind === "number" ? "decimal" : kind === "email" ? "email" : kind === "tel" ? "tel" : kind === "url" ? "url" : undefined}
+            autoComplete="off"
+            autoCapitalize={kind === "email" || kind === "url" ? "none" : undefined}
+            spellCheck={kind === "email" || kind === "url" || kind === "tel" ? false : undefined}
             step={kind === "money" ? "0.01" : undefined}
             value={draft}
             disabled={saving}
@@ -147,24 +170,29 @@ export function EditableField({
           />
         )
       ) : (
-        <button
-          type="button"
-          disabled={disabled}
-          onClick={() => {
-            cancelled.current = false;
-            setDraft(toDraft());
-            setEditing(true);
-          }}
-          className={cx(
-            "min-h-8 w-full rounded-md px-2 py-1 text-left",
-            !disabled && "hover:bg-surface-2",
-            value == null || value === "" ? "text-muted" : "",
-            saving && "opacity-50",
-          )}
-          aria-label={`Edit ${label}`}
-        >
-          {value == null || value === "" ? (disabled ? "—" : "Add…") : (display ?? String(value))}
-        </button>
+        <div className="flex min-w-0 items-start gap-1">
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={() => {
+              cancelled.current = false;
+              setDraft(toDraft());
+              setEditing(true);
+            }}
+            // Same box as the input it turns into (1px border, 10px padding), so text doesn't move on click.
+            className={cx(
+              "min-h-8 min-w-0 flex-1 break-words rounded-md border border-transparent px-2.5 py-[5px] text-left",
+              !disabled && "hover:bg-surface-2",
+              value == null || value === "" ? "text-muted" : "",
+              saving && "opacity-50",
+            )}
+          >
+            {/* Screen readers hear the action and the current value: "Edit Title: CEO". */}
+            {!disabled && <span className="sr-only">Edit {label}: </span>}
+            {value == null || value === "" ? (disabled ? "—" : "Add…") : (display ?? String(value))}
+          </button>
+          {action}
+        </div>
       )}
     </div>
   );

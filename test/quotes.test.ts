@@ -200,8 +200,10 @@ describe("price book and settings", () => {
     expect(after.bill_to).toMatchObject({ person_id: null, person_name: "[erased]", person_email: null, company_name: "Initrode <Labs>" });
     expect(after.sent_to).toBe("[erased]");
     expect(after.pdf_key).toBeNull();
+    // Files are purged from the job queue (retried until done), so allow it a moment.
+    for (let i = 0; i < 150 && (await env.FILES.head(before.pdf_key)) !== null; i++) await new Promise((r) => setTimeout(r, 100));
     expect(await env.FILES.head(before.pdf_key)).toBeNull();
-  });
+  }, 30_000);
 });
 
 async function fetchRaw(path: string, s: Session) {

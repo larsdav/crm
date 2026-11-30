@@ -57,7 +57,12 @@ crm.get("/search", async (c) => {
   return c.json({ items: await hybridSearch(c.env, c.get("membership").workspace_id, q) });
 });
 
-crm.get("/today", async (c) => c.json(await stub(c).today(c.get("user").id)));
+crm.get("/today", async (c) => {
+  // The browser sends Date.getTimezoneOffset() so "today" and "overdue" follow the user's own day.
+  const raw = Number(c.req.query("tz_offset") ?? 0);
+  const tz = Number.isInteger(raw) && raw >= -840 && raw <= 840 ? raw : 0;
+  return c.json(await stub(c).today(c.get("user").id, Date.now(), tz));
+});
 
 crm.get("/pipelines", async (c) => c.json({ items: await stub(c).pipelines() }));
 crm.post("/pipelines", async (c) => {

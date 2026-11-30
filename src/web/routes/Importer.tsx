@@ -1,8 +1,8 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { invalidateWorkspace } from "../lib/hooks";
 import { useState } from "react";
 import { useWorkspace } from "../components/Shell";
 import { Badge, Button, Card, Field, Input, Select } from "../components/ui";
+import { invalidateConfig, invalidateRecords } from "../lib/hooks";
 import { api } from "../lib/api";
 import { parseCsv } from "../lib/csv";
 import { type Converted, convert, IMPORT_ORDER, type Kind, SOURCES, type SourceId } from "../lib/importers";
@@ -18,14 +18,26 @@ export function SwitchCrm() {
   const [files, setFiles] = useState<Partial<Record<Kind, Converted & { name: string }>>>({});
   const [progress, setProgress] = useState<{ kind: Kind; done: number; total: number } | null>(null);
   const [results, setResults] = useState<Partial<Record<Kind, Result>> | null>(null);
+  const [fileErrors, setFileErrors] = useState<Partial<Record<Kind, string>>>({});
   const def = SOURCES.find((s) => s.id === source)!;
 
   const pick = async (kind: Kind, file: File | undefined) => {
     setResults(null);
-    if (!file) return setFiles(({ [kind]: _, ...rest }) => rest);
-    if (file.size > 50_000_000) return alert("Files over 50 MB: please split the export.");
-    const converted = convert(source, kind, parseCsv(await file.text()));
-    setFiles((f) => ({ ...f, [kind]: { ...converted, name: file.name } }));
+    const drop = () => setFiles(({ [kind]: _, ...rest }) => rest);
+    const fail = (message: string) => {
+      drop();
+      setFileErrors((e) => ({ ...e, [kind]: message }));
+    };
+    setFileErrors(({ [kind]: _, ...rest }) => rest);
+    if (!file) return drop();
+    if (file.size > 50_000_000) return fail("That file is over 50 MB. Split the export into smaller files.");
+    const forSource = source;
+    try {
+      const converted = convert(forSource, kind, parseCsv(await file.text()));
+      setFiles((f) => ({ ...f, [kind]: { ...converted, name: file.name } }));
+    } catch {
+      fail("Couldn't read that file. Check that it's a CSV export and try again.");
+    }
   };
 
   const run = useMutation({
@@ -50,15 +62,22 @@ export function SwitchCrm() {
     onSuccess: (r) => {
       setResults(r);
       setProgress(null);
-      invalidateWorkspace(qc, wid, "pipelines");
+      invalidateRecords(qc, wid);
+      // Imports can add pipelines and stages.
+      invalidateConfig(qc, wid, "pipelines");
     },
-    onError: () => setProgress(null),
+    onError: () => {
+      setProgress(null);
+      // Earlier chunks did go in: show them wherever those records are listed.
+      invalidateRecords(qc, wid);
+      invalidateConfig(qc, wid, "pipelines");
+    },
   });
 
   const ready = Object.values(files).some((f) => f && f.rows.length);
   return (
     <Card title="Switch from another CRM">
-      <div className="mb-3 flex flex-wrap items-end gap-3">
+      <div className="mb-3 flex flex-wrap items-start gap-3">
         <Field label="Coming from">
           {(p) => (
             <Select
@@ -68,6 +87,7 @@ export function SwitchCrm() {
               onChange={(e) => {
                 setSource(e.target.value as SourceId);
                 setFiles({});
+                setFileErrors({});
                 setResults(null);
               }}
             >
@@ -79,15 +99,16 @@ export function SwitchCrm() {
             </Select>
           )}
         </Field>
-        <p className="min-w-60 flex-1 text-xs text-muted">{def.howTo}</p>
+        <p className="min-w-60 flex-1 pt-5 text-xs text-muted">{def.howTo}</p>
       </div>
       <div className="space-y-3">
         {def.files.map((slot) => {
           const f = files[slot.kind];
           return (
-            <div key={slot.kind} className="rounded-md border border-border p-3">
-              <Field label={`${slot.label} (${slot.hint})`}>
-                {(p) => <Input {...p} type="file" accept=".csv,text/csv" className="h-auto py-1.5" onChange={(e) => pick(slot.kind, e.target.files?.[0])} />}
+            // Keyed by source too: switching CRM gives fresh, empty file inputs.
+            <div key={`${source}:${slot.kind}`} className="rounded-md border border-border p-3">
+              <Field label={`${slot.label} (${slot.hint})`} error={fileErrors[slot.kind]}>
+                {(p) => <Input {...p} type="file" accept=".csv,text/csv" className="py-1.5" onChange={(e) => pick(slot.kind, e.target.files?.[0])} />}
               </Field>
               {f && (
                 <p className="mt-2 text-xs text-muted">
@@ -113,12 +134,12 @@ export function SwitchCrm() {
           <p className="text-xs text-muted">
             Importing {progress.kind}… {progress.done.toLocaleString()} of {progress.total.toLocaleString()}
           </p>
-          <progress className="w-full" max={progress.total} value={progress.done} />
+          <progress className="w-full" aria-label={`Importing ${progress.kind}`} max={progress.total} value={progress.done} />
         </div>
       )}
       {run.error && (
         <p role="alert" className="mt-2 text-sm text-danger">
-          {run.error.message}
+          {run.error.message} Anything imported before the failure is kept; running the import again updates it rather than duplicating.
         </p>
       )}
       {results && (

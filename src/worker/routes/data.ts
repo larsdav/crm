@@ -1,7 +1,8 @@
 import { Hono } from "hono";
 import type { Manifest } from "../jobs";
 import { streamExport } from "../jobs";
-import { type AppEnv, type Ctx, requireRole, workspaceStub } from "../lib/context";
+import { z } from "zod";
+import { type AppEnv, type Ctx, jsonBody, parse, requireRole, workspaceStub } from "../lib/context";
 import { AppError } from "../lib/errors";
 import { ulid } from "../lib/util";
 import { createWorkspaceFor } from "./workspaces";
@@ -81,4 +82,41 @@ data.post("/backups/:id/restore", async (c) => {
 
 data.get("/restore-status", async (c) => {
   return c.json({ items: await stub(c).listJobs("restore") });
+});
+
+const REWIND_WINDOW_MS = 30 * 86_400_000;
+const rewindInput = z
+  .object({
+    /** A moment in the last 30 days (ISO date-time or epoch milliseconds)... */
+    to: z.union([z.number().int(), z.iso.datetime({ offset: true })]).optional(),
+    /** ...or the undo bookmark returned by an earlier rewind. */
+    bookmark: z.string().regex(/^[0-9a-f-]{20,120}$/i, "Invalid bookmark").optional(),
+    confirm_name: z.string(),
+  })
+  .refine((v) => (v.to === undefined) !== (v.bookmark === undefined), "Give either a time or a bookmark");
+
+/**
+ * Rewind the whole workspace to an earlier moment (Durable Objects
+ * point-in-time recovery, any second in the last 30 days). Unlike restoring
+ * a nightly backup this changes the live workspace, so it is owner-only,
+ * needs the workspace name typed, and returns a bookmark that undoes it.
+ */
+data.post("/rewind", async (c) => {
+  requireRole(c, "owner");
+  humanOnly(c);
+  const input = parse(rewindInput, await jsonBody(c, 2000));
+  if (input.confirm_name.trim() !== c.get("membership").workspace_name) throw new AppError("validation", "Type the workspace name exactly to confirm");
+  let to: number | string;
+  if (input.bookmark) to = input.bookmark;
+  else {
+    to = typeof input.to === "number" ? input.to : Date.parse(input.to!);
+    const now = Date.now();
+    if (!Number.isFinite(to) || to >= now) throw new AppError("validation", "Pick a time in the past");
+    if (to < now - REWIND_WINDOW_MS) throw new AppError("validation", "Pick a time within the last 30 days");
+  }
+  const { undo_bookmark } = await stub(c).prepareRewind(to);
+  // Restarting the workspace ends this call with an error: that is the restart happening.
+  await stub(c).restart().catch(() => {});
+  await stub(c).afterRewind({ id: c.get("user").id }, to);
+  return c.json({ ok: true, undo_bookmark });
 });

@@ -1,5 +1,6 @@
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
-import type { Ctx, User } from "./context";
+import type { Role } from "../../shared/schema";
+import type { Ctx, Membership, User } from "./context";
 import { DAY, randomToken, sha256 } from "./util";
 
 export const SESSION_COOKIE = "__Host-sid";
@@ -24,17 +25,26 @@ export async function createSession(c: Ctx, userId: string): Promise<void> {
   });
 }
 
-/** Resolve the session cookie to a user, enforcing absolute and idle expiry. */
-export async function loadSession(c: Ctx): Promise<{ user: User; hash: string } | null> {
+/**
+ * Resolve the session cookie to a user, enforcing absolute and idle expiry.
+ * For workspace routes pass `workspaceId`: the user's membership of that
+ * workspace is read in the same query (`membership` is null when they have
+ * none), saving a second database round trip on every request.
+ */
+export async function loadSession(c: Ctx, workspaceId?: string): Promise<{ user: User; hash: string; membership?: Membership | null } | null> {
   const token = getCookie(c, SESSION_COOKIE);
   if (!token || token.length > 100) return null;
   const hash = await sha256(token);
   const row = await c.env.DB.prepare(
-    `SELECT s.expires_at, s.last_seen_at, u.id, u.email, u.name
-     FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id_hash = ?`,
+    `SELECT s.expires_at, s.last_seen_at, u.id, u.email, u.name,
+            w.id AS workspace_id, w.name AS workspace_name, w.inbound_alias, m.role
+     FROM sessions s JOIN users u ON u.id = s.user_id
+     LEFT JOIN memberships m ON m.user_id = u.id AND m.workspace_id = ?
+     LEFT JOIN workspaces w ON w.id = m.workspace_id
+     WHERE s.id_hash = ?`,
   )
-    .bind(hash)
-    .first<{ expires_at: number; last_seen_at: number; id: string; email: string; name: string | null }>();
+    .bind(workspaceId ?? "", hash)
+    .first<{ expires_at: number; last_seen_at: number; id: string; email: string; name: string | null; workspace_id: string | null; workspace_name: string | null; inbound_alias: string | null; role: Role | null }>();
   const now = Date.now();
   if (!row || row.expires_at < now || row.last_seen_at + IDLE_TTL < now) {
     if (row) await c.env.DB.prepare(`DELETE FROM sessions WHERE id_hash = ?`).bind(hash).run();
@@ -45,7 +55,13 @@ export async function loadSession(c: Ctx): Promise<{ user: User; hash: string } 
       c.env.DB.prepare(`UPDATE sessions SET last_seen_at = ? WHERE id_hash = ?`).bind(now, hash).run(),
     );
   }
-  return { user: { id: row.id, email: row.email, name: row.name }, hash };
+  const membership =
+    workspaceId === undefined
+      ? undefined
+      : row.workspace_id && row.role
+        ? { workspace_id: row.workspace_id, workspace_name: row.workspace_name!, inbound_alias: row.inbound_alias!, role: row.role }
+        : null;
+  return { user: { id: row.id, email: row.email, name: row.name }, hash, membership };
 }
 
 export async function destroySession(c: Ctx, hash: string | undefined) {

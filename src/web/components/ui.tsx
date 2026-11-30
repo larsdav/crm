@@ -3,6 +3,7 @@ import {
   type ComponentProps,
   createContext,
   type ReactNode,
+  type Ref,
   useCallback,
   useContext,
   useEffect,
@@ -29,7 +30,7 @@ export function Button({
   loading,
   children,
   ...rest
-}: ButtonHTMLAttributes<HTMLButtonElement> & { variant?: Variant; size?: "sm" | "md"; loading?: boolean }) {
+}: ButtonHTMLAttributes<HTMLButtonElement> & { variant?: Variant; size?: "sm" | "md"; loading?: boolean; ref?: Ref<HTMLButtonElement> }) {
   return (
     <button
       type="button"
@@ -38,7 +39,7 @@ export function Button({
       aria-busy={loading || undefined}
       className={cx(
         "inline-flex items-center justify-center gap-1.5 rounded-md font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
-        size === "sm" ? "h-7 px-2.5 text-xs" : "h-9 px-3.5 text-sm",
+        size === "sm" ? "h-8 px-2.5 text-xs" : "h-9 px-3.5 text-sm",
         VARIANTS[variant],
         className,
       )}
@@ -52,16 +53,34 @@ export function Button({
 const inputCls =
   "w-full rounded-md border border-border bg-bg px-2.5 h-9 text-sm placeholder:text-muted focus:border-accent focus:outline-none aria-[invalid=true]:border-danger";
 
-/** Full width by default; a width utility in className (w-40, w-auto…) replaces it. */
-const sized = (className?: string) => (className && /(^|\s)w-/.test(className) ? inputCls.replace("w-full ", "") : inputCls);
+/**
+ * Full width and 36px tall by default. A width (w-40…) or height (h-8, h-auto…) utility in
+ * className replaces the default instead of fighting it in the cascade.
+ */
+const sized = (className?: string) => {
+  let cls = inputCls;
+  if (className && /(^|\s)w-/.test(className)) cls = cls.replace("w-full ", "");
+  if (className && /(^|\s)h-/.test(className)) cls = cls.replace(" h-9 ", " ");
+  return cls;
+};
 export function Input(props: ComponentProps<"input">) {
   return <input {...props} className={cx(sized(props.className), props.className)} />;
 }
+/** The native arrow already reserves its own space, so the right padding stays small and labels aren't clipped. */
 export function Select(props: ComponentProps<"select">) {
-  return <select {...props} className={cx(sized(props.className), "pr-7", props.className)} />;
+  return <select {...props} className={cx(sized(props.className).replace("px-2.5", "pl-2.5 pr-1"), props.className)} />;
 }
 export function Textarea(props: ComponentProps<"textarea">) {
-  return <textarea {...props} className={cx(inputCls, "h-auto py-2 min-h-20", props.className)} />;
+  return <textarea {...props} className={cx(sized("h-auto"), "h-auto py-2 min-h-20", props.className)} />;
+}
+
+/**
+ * Puts a button (or bare control) on the same line as the input of a neighbouring <Field>:
+ * it reserves the label's height on top, so the row lines up whether or not a hint or error
+ * is showing underneath. Use in rows aligned with items-start.
+ */
+export function FieldAction({ children, className }: { children: ReactNode; className?: string }) {
+  return <div className={cx("flex items-center gap-2 pt-5", className)}>{children}</div>;
 }
 
 /** Label + control + error, wired up for screen readers. */
@@ -110,8 +129,62 @@ export function Spinner({ small }: { small?: boolean }) {
   );
 }
 
+export function FullPageSpinner() {
+  return (
+    <div className="flex h-full items-center justify-center text-muted">
+      <Spinner />
+    </div>
+  );
+}
+
 export function Skeleton({ className }: { className?: string }) {
-  return <div aria-hidden className={cx("animate-pulse rounded bg-surface-2", className)} />;
+  return <div aria-hidden data-skeleton className={cx("animate-pulse rounded bg-surface-2", className)} />;
+}
+
+/** Placeholder for a divided list (members, keys, tasks…): same row rhythm as the real rows. */
+export function SkeletonList({ rows = 3, className }: { rows?: number; className?: string }) {
+  return (
+    <div aria-hidden data-skeleton className={cx("divide-y divide-border", className)}>
+      {Array.from({ length: rows }, (_, i) => (
+        <div key={i} className="flex items-center gap-3 py-2.5">
+          <Skeleton className="h-4 flex-1" />
+          <Skeleton className="h-4 w-16" />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** Placeholder with the outline of a <Card>, so content doesn't jump when it arrives. */
+export function SkeletonCard({ lines = 3, className }: { lines?: number; className?: string }) {
+  return (
+    <div aria-hidden data-skeleton className={cx("rounded-[var(--radius-card)] border border-border", className)}>
+      <div className="border-b border-border px-4 py-3">
+        <Skeleton className="h-4 w-32" />
+      </div>
+      <div className="space-y-3 p-4">
+        {Array.from({ length: lines }, (_, i) => (
+          <Skeleton key={i} className={cx("h-4", i % 3 === 2 ? "w-1/2" : i % 3 === 1 ? "w-3/4" : "w-full")} />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** The one way a failed query is shown: what went wrong, and a way to try again. */
+export function QueryError({ error, retry, title = "Couldn't load this", className }: { error: unknown; retry?: () => void; title?: string; className?: string }) {
+  const message = error instanceof Error && error.message ? error.message : "Something went wrong.";
+  return (
+    <div role="alert" className={cx("rounded-[var(--radius-card)] border border-danger/30 bg-danger/5 px-4 py-3 text-sm", className)}>
+      <p className="font-medium text-danger">{title}</p>
+      <p className="text-muted">{message}</p>
+      {retry && (
+        <Button size="sm" className="mt-2" onClick={retry}>
+          Try again
+        </Button>
+      )}
+    </div>
+  );
 }
 
 export function Badge({ children, tone = "neutral" }: { children: ReactNode; tone?: "neutral" | "accent" | "success" | "danger" | "warning" }) {
@@ -137,10 +210,10 @@ export function EmptyState({ title, children, action }: { title: string; childre
 
 export function Card({ title, actions, children, className }: { title?: ReactNode; actions?: ReactNode; children: ReactNode; className?: string }) {
   return (
-    <section className={cx("rounded-[var(--radius-card)] border border-border bg-bg", className)}>
+    <section className={cx("min-w-0 rounded-[var(--radius-card)] border border-border bg-bg", className)}>
       {(title || actions) && (
-        <header className="flex items-center justify-between border-b border-border px-4 py-2.5">
-          <h2 className="text-sm font-semibold">{title}</h2>
+        <header className="flex items-center justify-between gap-2 border-b border-border px-4 py-2.5">
+          <h2 className="min-w-0 text-sm font-semibold">{title}</h2>
           {actions}
         </header>
       )}
@@ -149,7 +222,11 @@ export function Card({ title, actions, children, className }: { title?: ReactNod
   );
 }
 
-/** Accessible modal built on the native <dialog> element (focus trap + Esc for free). */
+/**
+ * Accessible modal built on the native <dialog> element (focus trap + Esc for free).
+ * The close button comes last in the DOM: showModal() focuses the first focusable element,
+ * which is then the first field of the content rather than the ✕.
+ */
 export function Dialog({
   open,
   onClose,
@@ -168,7 +245,11 @@ export function Dialog({
   useEffect(() => {
     const d = ref.current;
     if (!d) return;
-    if (open && !d.open) d.showModal();
+    if (open && !d.open) {
+      d.showModal();
+      // Content that asked for focus wins over the browser's "first focusable" default.
+      d.querySelector<HTMLElement>("[data-autofocus]")?.focus();
+    }
     if (!open && d.open) d.close();
   }, [open]);
   return (
@@ -183,16 +264,14 @@ export function Dialog({
       )}
     >
       {open && (
-        <div className="p-5">
-          <div className="mb-4 flex items-center justify-between">
-            <h2 id={titleId} className="text-base font-semibold">
-              {title}
-            </h2>
-            <Button variant="ghost" size="sm" onClick={onClose} aria-label="Close">
-              ✕
-            </Button>
-          </div>
+        <div className="relative p-5">
+          <h2 id={titleId} className="mb-4 pr-10 text-base font-semibold">
+            {title}
+          </h2>
           {children}
+          <Button variant="ghost" size="sm" onClick={onClose} aria-label="Close" className="absolute right-4 top-4">
+            ✕
+          </Button>
         </div>
       )}
     </dialog>
@@ -247,6 +326,58 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         ))}
       </div>
     </ToastCtx.Provider>
+  );
+}
+
+/** Copy to the clipboard and say so; clipboard access can be denied, which must not throw. */
+export function useCopy() {
+  const toast = useToast();
+  return useCallback(
+    async (text: string, done: string) => {
+      try {
+        await navigator.clipboard.writeText(text);
+        toast({ message: done, tone: "info" });
+      } catch {
+        toast({ message: "Couldn't copy automatically. Select the text and copy it yourself.", tone: "error" });
+      }
+    },
+    [toast],
+  );
+}
+
+// ---------------------------------------------------------------- confirm
+
+interface ConfirmOptions {
+  title: string;
+  body?: ReactNode;
+  /** Label of the confirming button. */
+  action: string;
+  danger?: boolean;
+}
+const ConfirmCtx = createContext<(o: ConfirmOptions) => Promise<boolean>>(async () => false);
+/** In-app replacement for window.confirm(): `if (await confirm({ title, action })) …`. */
+export const useConfirm = () => useContext(ConfirmCtx);
+
+export function ConfirmProvider({ children }: { children: ReactNode }) {
+  const [state, setState] = useState<{ opts: ConfirmOptions; resolve: (v: boolean) => void } | null>(null);
+  const confirm = useCallback((opts: ConfirmOptions) => new Promise<boolean>((resolve) => setState({ opts, resolve })), []);
+  const done = (v: boolean) => {
+    state?.resolve(v);
+    setState(null);
+  };
+  return (
+    <ConfirmCtx.Provider value={confirm}>
+      {children}
+      <Dialog open={!!state} onClose={() => done(false)} title={state?.opts.title ?? ""}>
+        {state?.opts.body && <div className="mb-4 text-sm text-muted">{state.opts.body}</div>}
+        <div className="flex justify-end gap-2">
+          <Button onClick={() => done(false)}>Cancel</Button>
+          <Button variant={state?.opts.danger ? "danger" : "primary"} onClick={() => done(true)}>
+            {state?.opts.action}
+          </Button>
+        </div>
+      </Dialog>
+    </ConfirmCtx.Provider>
   );
 }
 

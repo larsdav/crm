@@ -19,6 +19,21 @@ export function isSafeOutboundUrl(raw: string): boolean {
   return host.includes(".");
 }
 
+/**
+ * A same-site path to send the browser to after sign-in, or null. Browsers
+ * read "/\\host" and "//host" as another site, so both are refused, as is
+ * anything that doesn't resolve back onto our own origin.
+ */
+export function safeNextPath(next: string | undefined | null, origin: string): string | null {
+  if (!next || next.length > 2000 || !next.startsWith("/") || next.startsWith("//") || /[\\\u0000-\u001f]/.test(next)) return null;
+  try {
+    const url = new URL(next, origin);
+    return url.origin === new URL(origin).origin ? url.pathname + url.search + url.hash : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Stripe-style signature: HMAC-SHA256 over "<timestamp>.<body>". */
 export async function signPayload(secret: string, timestamp: number, body: string): Promise<string> {
   const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);

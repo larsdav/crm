@@ -1,10 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { invalidateWorkspace } from "../lib/hooks";
 import { Link } from "@tanstack/react-router";
 import { useWorkspace } from "../components/Shell";
-import { Badge, Button, Card, EmptyState, Skeleton } from "../components/ui";
+import { Badge, Button, Card, EmptyState, QueryError, SkeletonCard, useToast } from "../components/ui";
 import { api, type Rec } from "../lib/api";
 import { date, money, relative } from "../lib/format";
+import { invalidateRecords } from "../lib/hooks";
 
 interface TodayData {
   overdue: Rec[];
@@ -15,7 +15,12 @@ interface TodayData {
 
 export function Today() {
   const { wid, openCreate, canEdit, inboundAddress } = useWorkspace();
-  const today = useQuery({ queryKey: ["w", wid, "today"], queryFn: () => api<TodayData>(`/w/${wid}/today`) });
+  // The server works out "today" and "overdue" on the user's local day, not UTC's.
+  const tzOffset = new Date().getTimezoneOffset();
+  const today = useQuery({
+    queryKey: ["w", wid, "today", tzOffset],
+    queryFn: ({ signal }) => api<TodayData>(`/w/${wid}/today?tz_offset=${tzOffset}`, { signal }),
+  });
   const d = today.data;
   const nothing = d && !d.overdue.length && !d.due_today.length && !d.closing_soon.length && !d.gone_quiet.length;
 
@@ -37,12 +42,13 @@ export function Today() {
       </header>
 
       {today.isLoading && (
-        <div className="grid gap-4 md:grid-cols-2">
-          {[0, 1, 2, 3].map((i) => (
-            <Skeleton key={i} className="h-40" />
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+          {[2, 1, 4, 1].map((lines, i) => (
+            <SkeletonCard key={i} lines={lines} />
           ))}
         </div>
       )}
+      {today.error && !d && <QueryError error={today.error} retry={() => today.refetch()} title="Couldn't load today's list" />}
 
       {nothing && (
         <EmptyState title="You're all caught up">
@@ -52,7 +58,7 @@ export function Today() {
       )}
 
       {d && !nothing && (
-        <div className="grid gap-4 md:grid-cols-2">
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
           <TaskCard title="Overdue" tone="danger" tasks={d.overdue} wid={wid} />
           <TaskCard title="Due today" tone="accent" tasks={d.due_today} wid={wid} />
           <DealCard title="Closing in the next 14 days" deals={d.closing_soon} wid={wid} hint={(x) => `closes ${date(x.close_date as string)}`} />
@@ -71,9 +77,14 @@ export function Today() {
 function TaskCard({ title, tasks, wid, tone }: { title: string; tasks: Rec[]; wid: string; tone: "danger" | "accent" }) {
   const qc = useQueryClient();
   const { canEdit } = useWorkspace();
+  const toast = useToast();
   const done = useMutation({
-    mutationFn: (t: Rec) => api(`/w/${wid}/tasks/${t.id}`, { method: "PATCH", body: { done: true } }),
-    onSuccess: () => invalidateWorkspace(qc, wid),
+    mutationFn: ({ t, done }: { t: Rec; done: boolean }) => api(`/w/${wid}/tasks/${t.id}`, { method: "PATCH", body: { done } }),
+    onSuccess: (_r, { t, done: nowDone }) => {
+      invalidateRecords(qc, wid);
+      if (nowDone) toast({ message: "Task completed", tone: "info", action: { label: "Undo", onClick: () => done.mutate({ t, done: false }) } });
+    },
+    onError: (e) => toast({ message: e.message, tone: "error" }),
   });
   return (
     <Card title={<span className="flex items-center gap-2">{title} <Badge tone={tone}>{tasks.length}</Badge></span>}>
@@ -82,15 +93,17 @@ function TaskCard({ title, tasks, wid, tone }: { title: string; tasks: Rec[]; wi
       ) : (
         <ul className="space-y-2">
           {tasks.map((t) => (
-            <li key={t.id} className="flex items-start gap-2 text-sm">
+            <li key={t.id} className="flex min-w-0 items-start gap-2 text-sm">
               <input
                 type="checkbox"
                 aria-label={`Complete ${t.title}`}
-                className="mt-0.5 size-4 accent-[var(--color-accent)]"
+                className="mt-0.5 size-4 shrink-0 accent-[var(--color-accent)]"
                 disabled={!canEdit || done.isPending}
-                onChange={() => done.mutate(t)}
+                // Controlled: ticked only while its own save is in flight, so a failed save un-ticks it.
+                checked={done.isPending && done.variables?.t.id === t.id}
+                onChange={() => done.mutate({ t, done: true })}
               />
-              <div className="min-w-0">
+              <div className="min-w-0 flex-1">
                 <p className="truncate">{String(t.title)}</p>
                 <p className="text-xs text-muted">due {relative(t.due_at as number)}</p>
               </div>

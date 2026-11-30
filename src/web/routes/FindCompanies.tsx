@@ -1,5 +1,5 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { invalidateWorkspace } from "../lib/hooks";
+import { invalidateRecords } from "../lib/hooks";
 import { Link } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { formatPhone } from "../../shared/directory";
@@ -68,7 +68,7 @@ export function FindCompaniesPage() {
     mutationFn: (ids: string[]) => api<{ added: number; linked: number }>(`/w/${wid}/directory/add`, { body: { ids } }),
     onSuccess: (r) => {
       setSelected(new Set());
-      invalidateWorkspace(qc, wid);
+      invalidateRecords(qc, wid);
       const parts = [r.added && `${r.added} added to your CRM`, r.linked && `${r.linked} already there (details filled in)`].filter(Boolean);
       toast({ message: parts.join(", ") || "Nothing to add", tone: "info" });
     },

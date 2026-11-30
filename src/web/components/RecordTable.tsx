@@ -3,7 +3,7 @@ import { Link } from "@tanstack/react-router";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { type ReactNode, useEffect, useRef } from "react";
 import { api, type Page, type Rec } from "../lib/api";
-import { EmptyState, Skeleton, Spinner } from "./ui";
+import { Button, cx, EmptyState, QueryError, Skeleton, Spinner } from "./ui";
 
 export interface Column {
   key: string;
@@ -45,35 +45,59 @@ export function RecordTable({
   const virtual = useVirtualizer({ count: rows.length, getScrollElement: () => parentRef.current, estimateSize: () => 44, overscan: 12 });
   const items = virtual.getVirtualItems();
 
+  const lastIndex = items[items.length - 1]?.index ?? -1;
+  const { hasNextPage, isFetchingNextPage, isFetchNextPageError, fetchNextPage } = query;
   useEffect(() => {
-    const last = items[items.length - 1];
-    if (last && last.index >= rows.length - 20 && query.hasNextPage && !query.isFetchingNextPage) query.fetchNextPage();
-  }, [items, rows.length, query]);
-
-  if (query.isLoading) {
-    return (
-      <div className="space-y-2 p-4">
-        {Array.from({ length: 8 }, (_, i) => (
-          <Skeleton key={i} className="h-9" />
-        ))}
-      </div>
-    );
-  }
-  if (query.error) return <p className="p-4 text-sm text-danger">{query.error.message}</p>;
-  if (!rows.length) return <div className="p-4">{empty}</div>;
+    // Not after a failed page: that would retry in a loop. The footer offers a manual retry instead.
+    if (lastIndex >= rows.length - 20 && hasNextPage && !isFetchingNextPage && !isFetchNextPageError) fetchNextPage();
+  }, [lastIndex, rows.length, hasNextPage, isFetchingNextPage, isFetchNextPageError, fetchNextPage]);
 
   const template = columns.map((c) => c.width).join(" ");
-  return (
-    <div ref={parentRef} role="table" aria-rowcount={rows.length + 1} className="h-full overflow-auto">
-      <div role="rowgroup" className="sticky top-0 z-10 border-b border-border bg-surface">
-        <div role="row" className="grid min-w-[720px] px-4 text-xs font-medium text-muted" style={{ gridTemplateColumns: template }}>
-          {columns.map((c) => (
-            <div key={c.key} role="columnheader" className="truncate py-2 pr-3">
-              {c.label}
+  const header = (
+    <div role="rowgroup" className="sticky top-0 z-10 border-b border-border bg-surface">
+      <div role="row" className="grid min-w-[720px] px-4 text-xs font-medium text-muted" style={{ gridTemplateColumns: template }}>
+        {columns.map((c) => (
+          <div key={c.key} role="columnheader" className="truncate py-2 pr-3">
+            {c.label}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+
+  if (query.isLoading) {
+    // Same header and 44px row rhythm as the loaded table, so nothing moves when rows arrive.
+    return (
+      <div role="table" aria-busy className="h-full overflow-hidden">
+        {header}
+        <div aria-hidden data-skeleton className="min-w-[720px]">
+          {Array.from({ length: 8 }, (_, i) => (
+            <div key={i} className="grid h-11 items-center border-b border-border px-4" style={{ gridTemplateColumns: template }}>
+              {columns.map((c, j) => (
+                <div key={c.key} className="pr-3">
+                  <Skeleton className={cx("h-3.5", j === 0 ? "w-3/4" : "w-1/2")} />
+                </div>
+              ))}
             </div>
           ))}
         </div>
       </div>
+    );
+  }
+  // A failed first load (or refresh with nothing cached) replaces the table; a failed "next page" keeps the rows.
+  if (query.error && !rows.length) return <QueryError className="m-4" error={query.error} retry={() => query.refetch()} />;
+  if (!rows.length) return <div className="p-4">{empty}</div>;
+
+  return (
+    <div
+      ref={parentRef}
+      role="table"
+      aria-rowcount={rows.length + 1}
+      aria-busy={query.isPlaceholderData || undefined}
+      // Old rows stay up while a new filter or sort loads; dim them so it's clear they're stale.
+      className={cx("h-full overflow-auto transition-opacity", query.isPlaceholderData && "opacity-60")}
+    >
+      {header}
       <div role="rowgroup" className="relative min-w-[720px]" style={{ height: virtual.getTotalSize() }}>
         {items.map((vi) => {
           const r = rows[vi.index];
@@ -104,6 +128,14 @@ export function RecordTable({
       {query.isFetchingNextPage && (
         <div className="flex justify-center p-3 text-muted">
           <Spinner small />
+        </div>
+      )}
+      {query.isFetchNextPageError && !query.isFetchingNextPage && (
+        <div role="alert" className="flex items-center justify-center gap-3 p-3 text-sm text-danger">
+          Couldn't load more rows.
+          <Button size="sm" onClick={() => query.fetchNextPage()}>
+            Try again
+          </Button>
         </div>
       )}
     </div>

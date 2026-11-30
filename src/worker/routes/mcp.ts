@@ -12,7 +12,7 @@ import { Hono } from "hono";
 import { z } from "zod";
 import { companyInput, dealInput, personInput } from "../../shared/schema";
 import { dealSignals } from "../../shared/health";
-import { type AppEnv, type Ctx, workspaceStub } from "../lib/context";
+import { type AppEnv, type Ctx, jsonBody, workspaceStub } from "../lib/context";
 import { reportSpec } from "../../shared/reports";
 import { AppError, fromUnknown } from "../lib/errors";
 import { hybridSearch } from "../lib/search";
@@ -283,17 +283,25 @@ const TOOLS: Record<string, Tool> = {
   },
 };
 
+const MAX_BODY_BYTES = 200_000;
+export const MAX_BATCH = 10;
+/** Tools that search or aggregate: they share the per-key search limit with the REST API. */
+const COSTLY = new Set(["search_crm", "run_report", "pipeline_overview", "list_records"]);
+
 type RpcRequest = { jsonrpc: "2.0"; id?: string | number | null; method: string; params?: Record<string, unknown> };
 
 mcp.post("/", async (c) => {
   if (!c.get("apiKey")) throw new AppError("unauthorized", "Use an API key: Authorization: Bearer crm_...");
   let body: unknown;
   try {
-    body = await c.req.json();
-  } catch {
-    return c.json(rpcError(null, -32700, "Parse error"), 400);
+    body = await jsonBody(c, MAX_BODY_BYTES);
+  } catch (err) {
+    const tooLarge = err instanceof AppError && /too large/i.test(err.detail);
+    return c.json(rpcError(null, tooLarge ? -32600 : -32700, tooLarge ? "Request too large" : "Parse error"), tooLarge ? 413 : 400);
   }
   const requests = (Array.isArray(body) ? body : [body]) as RpcRequest[];
+  // One HTTP request is one unit for the API rate limit, so a batch can't be a way around it.
+  if (requests.length > MAX_BATCH) return c.json(rpcError(null, -32600, `Too many requests in one batch (max ${MAX_BATCH})`), 400);
   const responses = [];
   for (const r of requests) {
     const res = await handle(c, r);
@@ -340,6 +348,10 @@ async function handle(c: Ctx, r: RpcRequest) {
       if (!tool || (tool.write && !canWrite)) return rpcError(r.id, -32602, `Unknown tool: ${name}`);
       const parsed = tool.input.safeParse(r.params?.arguments ?? {});
       if (!parsed.success) return rpcResult(r.id, toolError(parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")));
+      if (COSTLY.has(name)) {
+        const rl = await c.env.RL_SEARCH.limit({ key: `user:${c.get("user").id}` });
+        if (!rl.success) return rpcResult(r.id, toolError("Rate limited: too many searches and reports. Wait a minute and try again."));
+      }
       try {
         const out = await tool.run(c, parsed.data);
         return rpcResult(r.id, { content: [{ type: "text", text: JSON.stringify(out, null, 1) }], structuredContent: Array.isArray(out) ? { items: out } : out });

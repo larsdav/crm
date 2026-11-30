@@ -14,6 +14,7 @@ import { z } from "zod";
 import { type AppEnv, type Ctx, clientIp, jsonBody, parse } from "../lib/context";
 import { AppError } from "../lib/errors";
 import { createSession } from "../lib/session";
+import { safeNextPath } from "../lib/net";
 import { base64url, randomToken, sha256, ulid } from "../lib/util";
 
 export const authMethods = new Hono<AppEnv>();
@@ -61,7 +62,7 @@ authMethods.post("/auth/passkeys/register/options", async (c) => {
     userID: new Uint8Array(new TextEncoder().encode(user.id)),
     attestationType: "none",
     excludeCredentials: existing.map((p) => ({ id: p.id, transports: JSON.parse(p.transports) })),
-    authenticatorSelection: { residentKey: "required", userVerification: "preferred" },
+    authenticatorSelection: { residentKey: "required", userVerification: "required" },
   });
   const id = ulid();
   await c.env.DB.prepare(`INSERT INTO webauthn_challenges (id, challenge, purpose, user_id, expires_at) VALUES (?, ?, 'register', ?, ?)`)
@@ -83,10 +84,10 @@ authMethods.post("/auth/passkeys/register/verify", async (c) => {
       expectedChallenge: ch.challenge,
       expectedOrigin: origin,
       expectedRPID: id,
-      requireUserVerification: false,
+      requireUserVerification: true,
     });
-  } catch (err) {
-    throw new AppError("bad_request", `Passkey could not be verified: ${(err as Error).message}`);
+  } catch {
+    throw new AppError("bad_request", "Passkey could not be verified");
   }
   if (!verified.verified || !verified.registrationInfo) throw new AppError("bad_request", "Passkey could not be verified");
   const cred = verified.registrationInfo.credential;
@@ -105,7 +106,7 @@ authMethods.delete("/auth/passkeys/:id", async (c) => {
 /** Public: start a passkey sign-in (discoverable credentials, no email needed). */
 authMethods.post("/auth/passkeys/login/options", async (c) => {
   await rateLimit(c);
-  const options = await generateAuthenticationOptions({ rpID: rp(c.env).id, userVerification: "preferred" });
+  const options = await generateAuthenticationOptions({ rpID: rp(c.env).id, userVerification: "required" });
   const id = ulid();
   await c.env.DB.prepare(`INSERT INTO webauthn_challenges (id, challenge, purpose, expires_at) VALUES (?, ?, 'login', ?)`)
     .bind(id, options.challenge, Date.now() + CHALLENGE_TTL)
@@ -131,7 +132,8 @@ authMethods.post("/auth/passkeys/login/verify", async (c) => {
       expectedOrigin: origin,
       expectedRPID: id,
       credential: { id: pk.id, publicKey: fromB64url(pk.public_key), counter: pk.counter, transports: JSON.parse(pk.transports) },
-      requireUserVerification: false,
+      // A passkey is the only factor here, so the authenticator must have checked the user (PIN/biometric).
+      requireUserVerification: true,
     });
   } catch {
     throw new AppError("unauthorized", "Passkey sign-in failed");
@@ -148,6 +150,9 @@ authMethods.post("/auth/passkeys/login/verify", async (c) => {
 
 // ------------------------------------------------------------------ Google / Microsoft (OIDC)
 
+/** Fixed error codes sent to /login?error=…; the web app maps them to text (never free text in the URL). */
+export type OAuthError = "cancelled" | "expired" | "failed" | "unverified" | "email_unverified" | "no_email" | "not_enabled";
+
 interface Provider {
   name: string;
   clientId?: string;
@@ -155,8 +160,8 @@ interface Provider {
   authorize: string;
   token: string;
   jwks: string;
-  /** Validates the issuer and that the email is verified by the provider. */
-  check: (claims: Record<string, unknown>) => string | null;
+  /** Validates the issuer and that the email is verified by the provider. Returns an error code. */
+  check: (claims: Record<string, unknown>) => OAuthError | null;
 }
 
 export function providers(env: Env): Record<string, Provider> {
@@ -169,8 +174,8 @@ export function providers(env: Env): Record<string, Provider> {
       token: "https://oauth2.googleapis.com/token",
       jwks: "https://www.googleapis.com/oauth2/v3/certs",
       check: (c) => {
-        if (c.iss !== "https://accounts.google.com" && c.iss !== "accounts.google.com") return "Unexpected issuer";
-        if (c.email_verified !== true) return "Your Google email address isn't verified";
+        if (c.iss !== "https://accounts.google.com" && c.iss !== "accounts.google.com") return "unverified";
+        if (c.email_verified !== true) return "email_unverified";
         return null;
       },
     },
@@ -182,10 +187,10 @@ export function providers(env: Env): Record<string, Provider> {
       token: "https://login.microsoftonline.com/common/oauth2/v2.0/token",
       jwks: "https://login.microsoftonline.com/common/discovery/v2.0/keys",
       check: (c) => {
-        if (typeof c.tid !== "string" || c.iss !== `https://login.microsoftonline.com/${c.tid}/v2.0`) return "Unexpected issuer";
+        if (typeof c.tid !== "string" || c.iss !== `https://login.microsoftonline.com/${c.tid}/v2.0`) return "unverified";
         // Only trust the email when Microsoft confirms the domain owner verified it
         // (optional claim xms_edov); otherwise anyone could claim any address.
-        if (c.xms_edov !== true && c.xms_edov !== "1" && c.xms_edov !== 1) return "Your Microsoft account's email couldn't be verified";
+        if (c.xms_edov !== true && c.xms_edov !== "1" && c.xms_edov !== 1) return "email_unverified";
         return null;
       },
     },
@@ -215,7 +220,7 @@ authMethods.get("/auth/oauth/:provider/start", async (c) => {
   const verifier = randomToken(48);
   const challenge = base64url(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier))));
   await c.env.DB.prepare(`INSERT INTO oauth_states (state_hash, provider, code_verifier, nonce, next, expires_at) VALUES (?, ?, ?, ?, ?, ?)`)
-    .bind(await sha256(state), provider, verifier, nonce, next && /^\/(?!\/)/.test(next) ? next : null, Date.now() + 10 * 60 * 1000)
+    .bind(await sha256(state), provider, verifier, nonce, safeNextPath(next, c.env.APP_URL), Date.now() + 10 * 60 * 1000)
     .run();
   // Binds the attempt to this browser (login CSRF protection).
   setCookie(c, OAUTH_COOKIE, state, { path: "/", secure: true, httpOnly: true, sameSite: "Lax", maxAge: 600 });
@@ -236,19 +241,19 @@ authMethods.get("/auth/oauth/:provider/start", async (c) => {
 
 authMethods.get("/auth/oauth/:provider/callback", async (c) => {
   const provider = c.req.param("provider")!;
-  const fail = (message: string) => c.redirect(`/login?error=${encodeURIComponent(message)}`, 302);
+  const fail = (code: OAuthError) => c.redirect(`/login?error=${code}`, 302);
   try {
     const p = getProvider(c);
     const state = c.req.query("state") ?? "";
     const code = c.req.query("code") ?? "";
     const cookie = getCookie(c, OAUTH_COOKIE);
     deleteCookie(c, OAUTH_COOKIE, { path: "/", secure: true });
-    if (c.req.query("error")) return fail("Sign-in was cancelled");
-    if (!state || !code || !cookie || cookie !== state) return fail("Sign-in expired. Please try again.");
+    if (c.req.query("error")) return fail("cancelled");
+    if (!state || !code || !cookie || cookie !== state) return fail("expired");
     const row = await c.env.DB.prepare(`DELETE FROM oauth_states WHERE state_hash = ? AND provider = ? RETURNING code_verifier, nonce, next, expires_at`)
       .bind(await sha256(state), provider)
       .first<{ code_verifier: string; nonce: string; next: string | null; expires_at: number }>();
-    if (!row || row.expires_at < Date.now()) return fail("Sign-in expired. Please try again.");
+    if (!row || row.expires_at < Date.now()) return fail("expired");
 
     const tokenRes = await fetch(p.token, {
       method: "POST",
@@ -263,21 +268,22 @@ authMethods.get("/auth/oauth/:provider/callback", async (c) => {
       }),
     });
     const tokens = (await tokenRes.json().catch(() => ({}))) as { id_token?: string };
-    if (!tokenRes.ok || !tokens.id_token) return fail(`${p.name} sign-in failed`);
+    if (!tokenRes.ok || !tokens.id_token) return fail("failed");
     const claims = await verifyIdToken(tokens.id_token, p.jwks, p.clientId!);
-    if (claims.nonce !== row.nonce) return fail("Sign-in could not be verified");
+    if (claims.nonce !== row.nonce) return fail("unverified");
     const problem = p.check(claims);
     if (problem) return fail(problem);
     const email = String(claims.email ?? "").toLowerCase();
-    if (!email.includes("@")) return fail(`${p.name} didn't share an email address`);
+    if (!email.includes("@")) return fail("no_email");
 
     const userId = await findOrCreateUser(c.env, provider, String(claims.sub), email, typeof claims.name === "string" ? claims.name : null);
     await createSession(c, userId);
-    return c.redirect(row.next ?? "/", 302);
+    // Re-check on the way out too: rows written before this check existed are not trusted.
+    return c.redirect(safeNextPath(row.next, c.env.APP_URL) ?? "/", 302);
   } catch (err) {
-    if (err instanceof AppError && err.code === "not_found") return fail("This sign-in method isn't enabled");
+    if (err instanceof AppError && err.code === "not_found") return fail("not_enabled");
     console.error(JSON.stringify({ level: "error", where: "oauth-callback", provider, error: String(err).slice(0, 300) }));
-    return fail("Sign-in could not be verified");
+    return fail("unverified");
   }
 });
 
