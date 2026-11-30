@@ -1,5 +1,5 @@
 import { useInfiniteQuery } from "@tanstack/react-query";
-import { Link } from "@tanstack/react-router";
+import { Link, useNavigate } from "@tanstack/react-router";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { type ReactNode, useEffect, useRef } from "react";
 import { api, type Page, type Rec } from "../lib/api";
@@ -31,6 +31,7 @@ export function RecordTable({
   linkTo?: (r: Rec) => { type: string; id: string };
   empty: ReactNode;
 }) {
+  const navigate = useNavigate();
   const qs = new URLSearchParams(Object.entries(params).filter(([, v]) => v) as [string, string][]);
   const query = useInfiniteQuery({
     queryKey: ["w", wid, type, "list", qs.toString()],
@@ -107,7 +108,15 @@ export function RecordTable({
               key={r.id}
               role="row"
               aria-rowindex={vi.index + 2}
-              className="absolute left-0 grid w-full items-center border-b border-border px-4 text-sm hover:bg-surface"
+              className={cx("absolute left-0 grid w-full items-center border-b border-border px-4 text-sm hover:bg-surface", target && "cursor-pointer")}
+              // The whole row opens the record, not just the name. Links, buttons and
+              // text selections inside the row keep their own behaviour.
+              onClick={(e) => {
+                if (!target || (e.target as HTMLElement).closest("a, button, input, select, textarea, label")) return;
+                if (window.getSelection()?.toString()) return;
+                if (e.metaKey || e.ctrlKey) window.open(`/w/${wid}/${target.type}/${target.id}`, "_blank");
+                else navigate({ to: "/w/$wid/$type/$id", params: { wid, ...target } });
+              }}
               style={{ gridTemplateColumns: template, height: vi.size, transform: `translateY(${vi.start}px)` }}
             >
               {columns.map((c, i) => (

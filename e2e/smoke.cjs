@@ -287,7 +287,9 @@ const BASE = process.env.E2E_BASE || "http://localhost:5173";
   });
   await step("company website card: look up on demand", async () => {
     await page.getByRole("link", { name: "Companies", exact: true }).click();
-    await page.getByRole("link", { name: "Globex Corporation" }).click();
+    // Anywhere on the row opens the company, not just the name.
+    await page.getByRole("row", { name: /Globex Corporation/ }).getByRole("cell").nth(1).click();
+    await page.getByRole("heading", { name: "Globex Corporation" }).waitFor();
     const card = page.locator("section", { has: page.getByRole("heading", { name: "From their website" }) });
     await card.getByText("Not looked up yet").waitFor();
     await card.getByRole("button", { name: "Look up" }).click();
