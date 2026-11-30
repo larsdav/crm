@@ -1,29 +1,12 @@
 import { type QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
-import { api, type FieldDef, type Me, type Member, type ObjectDef, type Pipeline } from "./api";
+import { api } from "./api";
+import { fieldsQuery, meQuery, membersQuery, objectsQuery, pipelinesQuery } from "./queries";
 
-export const useMe = () => useQuery({ queryKey: ["me"], queryFn: () => api<Me>("/me"), staleTime: 60_000, retry: false });
-
-export const usePipelines = (wid: string) =>
-  useQuery({
-    queryKey: ["w", wid, "pipelines"],
-    queryFn: () => api<{ items: Pipeline[] }>(`/w/${wid}/pipelines`).then((r) => r.items),
-    staleTime: 5 * 60_000,
-  });
-
-export const useFields = (wid: string) =>
-  useQuery({
-    queryKey: ["w", wid, "fields"],
-    queryFn: () => api<{ items: FieldDef[] }>(`/w/${wid}/fields`).then((r) => r.items),
-    staleTime: 5 * 60_000,
-  });
-
-export const useObjects = (wid: string) =>
-  useQuery({
-    queryKey: ["w", wid, "objects"],
-    queryFn: () => api<{ items: ObjectDef[] }>(`/w/${wid}/objects`).then((r) => r.items),
-    staleTime: 5 * 60_000,
-  });
+export const useMe = () => useQuery(meQuery());
+export const usePipelines = (wid: string) => useQuery(pipelinesQuery(wid));
+export const useFields = (wid: string) => useQuery(fieldsQuery(wid));
+export const useObjects = (wid: string) => useQuery(objectsQuery(wid));
 
 export const useFeatures = (wid: string) =>
   useQuery({
@@ -32,13 +15,7 @@ export const useFeatures = (wid: string) =>
     staleTime: Infinity,
   });
 
-export const useMembers = (wid: string) =>
-  useQuery({
-    queryKey: ["w", wid, "members"],
-    queryFn: () =>
-      api<{ members: Member[]; invites: { id: string; email: string; role: string; expires_at: number }[] }>(`/w/${wid}/members`),
-    staleTime: 5 * 60_000,
-  });
+export const useMembers = (wid: string) => useQuery(membersQuery(wid));
 
 /** Debounced copy of a value: updates `ms` after the last change. */
 export function useDebounced<T>(value: T, ms: number): T {

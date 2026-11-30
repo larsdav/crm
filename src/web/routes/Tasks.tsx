@@ -1,24 +1,21 @@
 import { keepPreviousData, useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
+import { type CSSProperties, type Ref, useLayoutEffect, useRef, useState } from "react";
 import { useWorkspace } from "../components/Shell";
 import { Button, cx, EmptyState, QueryError, Select, Skeleton, useToast } from "../components/ui";
-import { api, type Page, type Rec } from "../lib/api";
+import { api, type Rec } from "../lib/api";
 import { relative } from "../lib/format";
 import { invalidateRecords, useMembers } from "../lib/hooks";
+import { tasksQuery } from "../lib/queries";
 
 export function TasksPage() {
   const { wid, openCreate, canEdit, userId } = useWorkspace();
   const [status, setStatus] = useState<"open" | "done">("open");
   const [owner, setOwner] = useState<string>(userId);
   const members = useMembers(wid);
-  const params = new URLSearchParams({ status, sort: status === "open" ? "due_asc" : "updated_desc", limit: "100" });
-  if (owner) params.set("owner_id", owner);
   const tasks = useInfiniteQuery({
-    queryKey: ["w", wid, "tasks", "list", params.toString()],
-    queryFn: ({ pageParam, signal }) => api<Page<Rec>>(`/w/${wid}/tasks?${params}${pageParam ? `&cursor=${encodeURIComponent(pageParam)}` : ""}`, { signal }),
-    initialPageParam: "",
-    getNextPageParam: (l) => l.next_cursor ?? undefined,
+    ...tasksQuery(wid, status, owner),
     // Changing a filter keeps the current list on screen (dimmed) instead of flashing a skeleton.
     placeholderData: keepPreviousData,
   });
@@ -70,11 +67,7 @@ export function TasksPage() {
           {owner && "Showing one person's tasks. Choose Everyone to see the whole team's."}
         </EmptyState>
       ) : (
-        <ul className={cx("divide-y divide-border rounded-[var(--radius-card)] border border-border transition-opacity", tasks.isPlaceholderData && "opacity-60")}>
-          {rows.map((t) => (
-            <TaskRow key={t.id} task={t} wid={wid} />
-          ))}
-        </ul>
+        <VirtualTaskList rows={rows} wid={wid} stale={tasks.isPlaceholderData} />
       )}
       {tasks.error && rows.length > 0 && <QueryError className="mt-3" error={tasks.error} retry={() => (tasks.isFetchNextPageError ? tasks.fetchNextPage() : tasks.refetch())} title="Couldn't load more tasks" />}
       {tasks.hasNextPage && !tasks.isPlaceholderData && (
@@ -86,7 +79,71 @@ export function TasksPage() {
   );
 }
 
-export function TaskRow({ task, wid }: { task: Rec; wid: string }) {
+/**
+ * The task list, virtualised: only rows in (or near) view are rendered. The page itself
+ * scrolls (inside <main>), so rows are positioned relative to where the list starts.
+ */
+function VirtualTaskList({ rows, wid, stale }: { rows: Rec[]; wid: string; stale: boolean }) {
+  const listRef = useRef<HTMLUListElement>(null);
+  const [offset, setOffset] = useState(0);
+  const scroller = () => listRef.current?.closest("main") ?? null;
+  // Where the list starts inside the scrolling <main>; the header above it can wrap on small screens.
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    const main = list?.closest("main");
+    if (!list || !main) return;
+    const measure = () => setOffset(list.getBoundingClientRect().top - main.getBoundingClientRect().top + main.scrollTop);
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(main);
+    return () => ro.disconnect();
+  }, []);
+  const virtual = useVirtualizer({
+    count: rows.length,
+    getScrollElement: scroller,
+    estimateSize: () => 64,
+    getItemKey: (i) => rows[i].id,
+    overscan: 8,
+    scrollMargin: offset,
+  });
+  return (
+    <ul
+      ref={listRef}
+      aria-busy={stale || undefined}
+      className={cx("relative rounded-[var(--radius-card)] border border-border transition-opacity", stale && "opacity-60")}
+      style={{ height: virtual.getTotalSize() }}
+    >
+      {virtual.getVirtualItems().map((vi) => (
+        <TaskRow
+          key={vi.key}
+          task={rows[vi.index]}
+          wid={wid}
+          rowRef={virtual.measureElement}
+          index={vi.index}
+          setSize={rows.length}
+          style={{ position: "absolute", top: 0, left: 0, width: "100%", transform: `translateY(${vi.start - virtual.options.scrollMargin}px)` }}
+        />
+      ))}
+    </ul>
+  );
+}
+
+export function TaskRow({
+  task,
+  wid,
+  rowRef,
+  index,
+  setSize,
+  style,
+}: {
+  task: Rec;
+  wid: string;
+  /** Set when the row is part of a virtualised list. */
+  rowRef?: Ref<HTMLLIElement>;
+  index?: number;
+  setSize?: number;
+  style?: CSSProperties;
+}) {
   const qc = useQueryClient();
   const toast = useToast();
   const { canEdit } = useWorkspace();
@@ -101,7 +158,14 @@ export function TaskRow({ task, wid }: { task: Rec; wid: string }) {
   const done = Boolean(task.done_at);
   const overdue = !done && task.due_at && (task.due_at as number) < Date.now();
   return (
-    <li className="flex min-w-0 items-start gap-3 px-4 py-3 text-sm">
+    <li
+      ref={rowRef}
+      data-index={index}
+      aria-setsize={setSize}
+      aria-posinset={index === undefined ? undefined : index + 1}
+      style={style}
+      className={cx("flex min-w-0 items-start gap-3 px-4 py-3 text-sm", index !== undefined && index > 0 && "border-t border-border")}
+    >
       <input
         type="checkbox"
         className="mt-0.5 size-4 accent-[var(--color-accent)]"

@@ -1,10 +1,31 @@
-import { createRootRoute, createRoute, createRouter, lazyRouteComponent, Outlet } from "@tanstack/react-router";
+import type { QueryClient } from "@tanstack/react-query";
+import { createRootRouteWithContext, createRoute, createRouter, lazyRouteComponent, Outlet } from "@tanstack/react-router";
 import { Shell } from "./components/Shell";
 import { FullPageSpinner } from "./components/ui";
 import { safeNext } from "./lib/nav";
+import {
+  boardQuery,
+  cachedUserId,
+  fieldsQuery,
+  listQuery,
+  membersQuery,
+  objectsQuery,
+  pipelinesQuery,
+  RECORD_TYPES,
+  recordQuery,
+  tasksQuery,
+  todayQuery,
+  warm,
+} from "./lib/queries";
 import { Home } from "./routes/Home";
 
-const root = createRootRoute({ component: Outlet });
+const root = createRootRouteWithContext<{ queryClient: QueryClient }>()({ component: Outlet });
+
+/*
+ * Loaders below only *start* the page's queries (warm() never awaits), so navigation never
+ * waits on the network. With defaultPreload: "intent", hovering or focusing a link runs them,
+ * so the data is usually there, or on its way, by the time the page renders.
+ */
 
 const home = createRoute({ getParentRoute: () => root, path: "/", component: Home });
 // Sign-in pages (and the passkey library they use) load on demand: signed-in users never need them.
@@ -25,15 +46,28 @@ const onboarding = createRoute({ getParentRoute: () => root, path: "/onboarding"
 export const wsRoute = createRoute({ getParentRoute: () => root, path: "/w/$wid", component: Shell });
 
 // Route-level code splitting keeps the initial bundle small.
-const today = createRoute({ getParentRoute: () => wsRoute, path: "/", component: lazyRouteComponent(() => import("./routes/Today"), "Today") });
+const today = createRoute({
+  getParentRoute: () => wsRoute,
+  path: "/",
+  loader: ({ context: { queryClient }, params: { wid } }) => warm(() => queryClient.ensureQueryData(todayQuery(wid))),
+  component: lazyRouteComponent(() => import("./routes/Today"), "Today") });
 const people = createRoute({
   getParentRoute: () => wsRoute,
   path: "/people",
+  loader: ({ context: { queryClient }, params: { wid } }) => {
+    // The list's default view: no search, recently updated first.
+    warm(() => queryClient.ensureInfiniteQueryData(listQuery(wid, "people", { sort: "updated_desc" })));
+    warm(() => queryClient.ensureQueryData(fieldsQuery(wid)));
+  },
   component: lazyRouteComponent(() => import("./routes/ListPage"), "PeoplePage"),
 });
 const companies = createRoute({
   getParentRoute: () => wsRoute,
   path: "/companies",
+  loader: ({ context: { queryClient }, params: { wid } }) => {
+    warm(() => queryClient.ensureInfiniteQueryData(listQuery(wid, "companies", { sort: "updated_desc" })));
+    warm(() => queryClient.ensureQueryData(fieldsQuery(wid)));
+  },
   component: lazyRouteComponent(() => import("./routes/ListPage"), "CompaniesPage"),
 });
 const deals = createRoute({
@@ -43,11 +77,27 @@ const deals = createRoute({
     view: s.view === "table" ? ("table" as const) : ("board" as const),
     pipeline: typeof s.pipeline === "string" ? s.pipeline : undefined,
   }),
+  loaderDeps: ({ search }) => ({ view: search.view, pipeline: search.pipeline }),
+  loader: ({ context: { queryClient }, params: { wid }, deps }) =>
+    warm(async () => {
+      // The board needs the pipeline first; both requests run without holding up navigation.
+      const pipelines = await queryClient.ensureQueryData(pipelinesQuery(wid));
+      const pipeline = pipelines.find((p) => p.id === deps.pipeline) ?? pipelines[0];
+      if (!pipeline) return;
+      if (deps.view === "board") await queryClient.ensureQueryData(boardQuery(wid, pipeline.id, ""));
+      else await queryClient.ensureInfiniteQueryData(listQuery(wid, "deals", { pipeline_id: pipeline.id, sort: "updated_desc" }));
+    }),
   component: lazyRouteComponent(() => import("./routes/Deals"), "DealsPage"),
 });
 const tasks = createRoute({
   getParentRoute: () => wsRoute,
   path: "/tasks",
+  loader: ({ context: { queryClient }, params: { wid } }) => {
+    // Opens on the signed-in user's open tasks.
+    const userId = cachedUserId(queryClient);
+    if (userId) warm(() => queryClient.ensureInfiniteQueryData(tasksQuery(wid, "open", userId)));
+    warm(() => queryClient.ensureQueryData(membersQuery(wid)));
+  },
   component: lazyRouteComponent(() => import("./routes/Tasks"), "TasksPage"),
 });
 const dashboard = createRoute({
@@ -66,11 +116,20 @@ const reports = createRoute({
 const settings = createRoute({
   getParentRoute: () => wsRoute,
   path: "/settings",
+  // Which section is open; the page falls back to the first one the user can see.
+  validateSearch: (s: Record<string, unknown>): { section?: string } => ({
+    section: typeof s.section === "string" && /^[a-z]{1,20}$/.test(s.section) ? s.section : undefined,
+  }),
   component: lazyRouteComponent(() => import("./routes/Settings"), "SettingsPage"),
 });
 const objectList = createRoute({
   getParentRoute: () => wsRoute,
   path: "/o/$oid",
+  loader: ({ context: { queryClient }, params: { wid, oid } }) => {
+    warm(() => queryClient.ensureQueryData(objectsQuery(wid)));
+    warm(() => queryClient.ensureQueryData(fieldsQuery(wid)));
+    warm(() => queryClient.ensureInfiniteQueryData(listQuery(wid, "records", { object_id: oid, sort: "updated_desc" })));
+  },
   component: lazyRouteComponent(() => import("./routes/ObjectPage"), "ObjectListPage"),
 });
 const findCompanies = createRoute({
@@ -86,6 +145,13 @@ const quote = createRoute({
 const record = createRoute({
   getParentRoute: () => wsRoute,
   path: "/$type/$id",
+  loader: ({ context: { queryClient }, params: { wid, type, id } }) => {
+    if (!(RECORD_TYPES as readonly string[]).includes(type)) return;
+    warm(() => queryClient.ensureQueryData(recordQuery(wid, type, id)));
+    warm(() => queryClient.ensureQueryData(fieldsQuery(wid)));
+    warm(() => queryClient.ensureQueryData(membersQuery(wid)));
+    if (type === "deals") warm(() => queryClient.ensureQueryData(pipelinesQuery(wid)));
+  },
   component: lazyRouteComponent(() => import("./routes/RecordPage"), "RecordPage"),
 });
 
@@ -98,7 +164,13 @@ const routeTree = root.addChildren([
   wsRoute.addChildren([today, people, companies, deals, tasks, dashboard, reports, settings, objectList, quote, findCompanies, record]),
 ]);
 
-export const router = createRouter({ routeTree, defaultPreload: "intent", defaultPendingComponent: FullPageSpinner });
+export const router = createRouter({
+  routeTree,
+  // Supplied by <RouterProvider context={{ queryClient }}> in main.tsx.
+  context: { queryClient: undefined! },
+  defaultPreload: "intent",
+  defaultPendingComponent: FullPageSpinner,
+});
 
 declare module "@tanstack/react-router" {
   interface Register {

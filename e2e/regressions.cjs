@@ -18,6 +18,38 @@ function assert(cond, message) {
 (async () => {
   const browser = await chromium.launch();
   const ctx = await browser.newContext({ viewport: DESKTOP, deviceScaleFactor: 1 });
+  // A minimal React DevTools hook: after each commit, note which deal-card bodies re-rendered
+  // (their props object changed). Lets the board check prove a drag doesn't re-render every card.
+  await ctx.addInitScript(() => {
+    const seen = new WeakMap();
+    window.__cards = { on: false, rerendered: new Set() };
+    window.__REACT_DEVTOOLS_GLOBAL_HOOK__ = {
+      supportsFiber: true,
+      isDisabled: false,
+      renderers: new Map(),
+      inject() {
+        return 1;
+      },
+      checkDCE() {},
+      onScheduleFiberRoot() {},
+      onCommitFiberUnmount() {},
+      onPostCommitFiberRoot() {},
+      onCommitFiberRoot(_id, root) {
+        const stack = [root.current];
+        while (stack.length) {
+          const f = stack.pop();
+          const id = typeof f.type === "string" && f.memoizedProps ? f.memoizedProps["data-deal-body"] : undefined;
+          if (id) {
+            const prev = seen.get(f.stateNode);
+            if (window.__cards.on && prev && prev !== f.memoizedProps) window.__cards.rerendered.add(id);
+            seen.set(f.stateNode, f.memoizedProps);
+          }
+          if (f.sibling) stack.push(f.sibling);
+          if (f.child) stack.push(f.child);
+        }
+      },
+    };
+  });
   const page = await ctx.newPage();
   page.setDefaultTimeout(8000);
 
@@ -29,12 +61,24 @@ function assert(cond, message) {
   });
 
   const results = [];
+  /** The suite signs in as one user and is fast enough to hit the API's per-user rate limit (600/min). */
+  const rateLimited = async () => /Too many requests|Slow down a little/.test(await page.locator("body").innerText().catch(() => ""));
   const check = async (name, fn) => {
     if (ONLY && !ONLY.test(name)) return;
     const errorsBefore = pageErrors.length;
     try {
       await page.setViewportSize(DESKTOP);
-      await fn();
+      try {
+        await fn();
+      } catch (e) {
+        if (!(await rateLimited())) throw e;
+        // Not this check's fault: wait for the rate-limit window to pass, then run it once more.
+        console.log(`  (rate-limited during "${name}"; waiting 60s and retrying)`);
+        await page.unrouteAll({ behavior: "ignoreErrors" }).catch(() => {});
+        for (let i = 0; i < 3 && (await page.locator("dialog[open]").count()); i++) await page.keyboard.press("Escape");
+        await sleep(61_000);
+        await fn();
+      }
       // An uncaught exception or unhandled promise rejection fails whichever check caused it.
       assert(pageErrors.length === errorsBefore, `uncaught page error: ${pageErrors.slice(errorsBefore).join(" | ")}`);
       results.push({ name, ok: true });
@@ -94,6 +138,8 @@ function assert(cond, message) {
   };
   const card = (title) => page.locator("section", { has: page.getByRole("heading", { name: title, exact: true }) });
   const errorPanel = (title) => page.getByRole("alert").filter({ hasText: title });
+  /** Settings shows one section at a time (?section=…); open one. */
+  const settings = (section) => go(`/settings?section=${section}`);
 
   // ---------------------------------------------------------------- sign up + seed
   await page.goto(BASE + "/");
@@ -130,7 +176,7 @@ function assert(cond, message) {
     await apiCall("POST", "/notes", { target_type: "people", target_id: hank.id, body: "Met at the conference.", type: "note" });
     await apiCall("POST", "/fields", { object_type: "people", label: "VIP", type: "checkbox" });
     const report = await apiCall("POST", "/reports", { name: "People by company", spec: { object: "people", measure: { fn: "count" }, group_by: { field: "company" }, filters: [], limit: 25, chart: "bar" } });
-    ids = { co: co.id, hank: hank.id, bill: bill.id, deal: deals[0].id, report: report.id };
+    ids = { co: co.id, hank: hank.id, bill: bill.id, deal: deals[0].id, deals: deals.map((d) => d.id), report: report.id };
   }
   console.log("seeded workspace", wid);
 
@@ -173,7 +219,7 @@ function assert(cond, message) {
   });
 
   await check("dialog focus: type-to-confirm opens with the cursor in its text box", async () => {
-    await go("/settings");
+    await settings("workspace");
     await page.getByRole("button", { name: "Delete workspace…" }).click();
     await page.getByRole("dialog", { name: "Delete workspace" }).waitFor();
     const a = await activeElement();
@@ -200,6 +246,9 @@ function assert(cond, message) {
     ["Dashboard", "/dashboard"],
     ["Reports", "/reports"],
     ["Settings", "/settings"],
+    ["Settings (Data section)", "/settings?section=data"],
+    ["Settings (Customise section)", "/settings?section=customise"],
+    ["Find companies", "/find"],
   ]) {
     await check(`mobile overflow: no sideways scroll at 390px on ${name}`, async () => {
       await page.setViewportSize(MOBILE);
@@ -243,7 +292,7 @@ function assert(cond, message) {
     ["record timeline", () => `/people/${ids.hank}`, "**/timeline*", "Couldn't load activity"],
     ["record page", () => `/people/${ids.hank}`, () => `**/people/${ids.hank}`, "Couldn't load this record"],
     ["Reports settings", "/reports", "**/reports/catalog", "Couldn't load report settings"],
-    ["Settings members", "/settings", "**/members", "Couldn't load members"],
+    ["Settings members", "/settings?section=people", "**/members", "Couldn't load members"],
   ]) {
     await check(`error state: ${name} says the load failed and offers a retry`, async () => {
       await fail(typeof pattern === "function" ? pattern() : pattern);
@@ -328,6 +377,7 @@ function assert(cond, message) {
       r.request().method() === "DELETE" ? r.fulfill({ status: 500, contentType: "application/json", body: '{"detail":"Delete exploded"}' }) : r.continue(),
     );
     await page.getByRole("button", { name: "Delete company" }).click();
+    await page.getByRole("dialog", { name: /^Delete Globex Corporation/ }).getByRole("button", { name: "Delete company" }).click();
     await page.getByRole("alert").filter({ hasText: "Delete exploded" }).first().waitFor();
     assert(page.url().includes(ids.co), "left the page although nothing was deleted");
   });
@@ -446,7 +496,7 @@ function assert(cond, message) {
     ["Dashboard", "/dashboard", "stat-tiles"],
     ["Reports", "/reports", null],
     ["a record page", () => `/people/${ids.hank}`, "two-columns"],
-    ["Settings", "/settings", null],
+    ["Settings", "/settings?section=people", null],
   ]) {
     await check(`skeleton: ${name} shows a layout-shaped placeholder while the API is slow`, async () => {
       await go(typeof path === "function" ? path() : path); // warm the route chunk
@@ -499,9 +549,9 @@ function assert(cond, message) {
   });
 
   await check("loading: Backups doesn't claim 'first backup runs tonight' before it has loaded", async () => {
-    await go("/settings");
+    await settings("data");
     await delayApi(1500, "**/backups");
-    await page.goto(W("/settings"));
+    await page.goto(W("/settings?section=data"));
     await card("Backups").waitFor();
     await sleep(500);
     assert(!/first backup runs tonight/.test(await card("Backups").innerText()), "empty message shown while loading");
@@ -512,28 +562,35 @@ function assert(cond, message) {
 
   await check("alignment: buttons sit on the same line as their input (within 2px)", async () => {
     await page.setViewportSize({ width: 1280, height: 6000 });
-    await go("/settings");
-    const pairs = [
-      ["Workspace", card("Workspace").getByLabel("Name"), card("Workspace").getByRole("button", { name: "Save" })],
-      ["Members invite", card("Members").getByLabel("Invite by email"), card("Members").getByRole("button", { name: "Invite" })],
-      ["Members role", card("Members").getByLabel("Invite by email"), card("Members").getByLabel("Role", { exact: true })],
-      ["Custom objects", card("Custom objects").getByLabel("Name (one)"), card("Custom objects").getByRole("button", { name: "Add object" })],
-      ["Custom fields", card("Custom fields").getByLabel("Label"), card("Custom fields").getByRole("button", { name: "Add field" })],
-      ["Import from CSV", card("Import from CSV").getByLabel("Import", { exact: true }), card("Import from CSV").getByLabel("CSV file")],
-      ["API keys", card("API keys").getByLabel("Key name"), card("API keys").getByRole("button", { name: "Create key" })],
-      ["Your account", card("Your account").getByLabel("Display name"), card("Your account").getByRole("button", { name: "Save" })],
-    ];
+    const sections = {
+      workspace: [["Workspace", () => card("Workspace").getByLabel("Name"), () => card("Workspace").getByRole("button", { name: "Save" })]],
+      people: [
+        ["Members invite", () => card("Members").getByLabel("Invite by email"), () => card("Members").getByRole("button", { name: "Invite" })],
+        ["Members role", () => card("Members").getByLabel("Invite by email"), () => card("Members").getByLabel("Role", { exact: true })],
+      ],
+      customise: [
+        ["Custom objects", () => card("Custom objects").getByLabel("Name (one)"), () => card("Custom objects").getByRole("button", { name: "Add object" })],
+        ["Custom fields", () => card("Custom fields").getByLabel("Label"), () => card("Custom fields").getByRole("button", { name: "Add field" })],
+        ["Price book", () => card("Price book").getByLabel("Product"), () => card("Price book").getByRole("button", { name: "Add product" })],
+      ],
+      data: [["Import from CSV", () => card("Import from CSV").getByLabel("Import", { exact: true }), () => card("Import from CSV").getByLabel("CSV file")]],
+      integrations: [["API keys", () => card("API keys").getByLabel("Key name"), () => card("API keys").getByRole("button", { name: "Create key" })]],
+      account: [["Your account", () => card("Your account").getByLabel("Display name"), () => card("Your account").getByRole("button", { name: "Save" })]],
+    };
     const off = [];
-    for (const [name, a, b] of pairs) {
-      const [x, y] = [await box(a), await box(b)];
-      if (Math.abs(x.y - y.y) > 2 || Math.abs(x.height - y.height) > 2) off.push(`${name}: y ${x.y} vs ${y.y}, height ${x.height} vs ${y.height}`);
+    for (const [section, pairs] of Object.entries(sections)) {
+      await settings(section);
+      for (const [name, a, b] of pairs) {
+        const [x, y] = [await box(a()), await box(b())];
+        if (Math.abs(x.y - y.y) > 2 || Math.abs(x.height - y.height) > 2) off.push(`${name}: y ${x.y} vs ${y.y}, height ${x.height} vs ${y.height}`);
+      }
     }
     assert(!off.length, off.join("; "));
   });
 
   await check("alignment: a validation error under a field doesn't push its button out of line", async () => {
     await page.setViewportSize({ width: 1280, height: 6000 });
-    await go("/settings");
+    await settings("people");
     const members = card("Members");
     await members.getByLabel("Invite by email").fill("not-an-email");
     await members.getByRole("button", { name: "Invite" }).click();
@@ -544,7 +601,7 @@ function assert(cond, message) {
 
   await check("control sizes: height overrides apply (compact select 32px, file inputs 36px)", async () => {
     await page.setViewportSize({ width: 1280, height: 6000 });
-    await go("/settings");
+    await settings("data");
     const compact = await box(card("Duplicates").getByLabel("Record type"));
     assert(Math.abs(compact.height - 32) <= 1, `Duplicates select is ${compact.height}px tall`);
     const file = await box(card("Import from CSV").getByLabel("CSV file"));
@@ -555,8 +612,9 @@ function assert(cond, message) {
 
   await check("selects: the selected label fits (not clipped) on Settings, Tasks and Reports", async () => {
     const clipped = [];
-    for (const path of ["/settings", "/tasks", "/reports"]) {
-      await page.setViewportSize({ width: 1280, height: path === "/settings" ? 6000 : 800 });
+    const sections = ["workspace", "people", "data", "customise", "integrations", "account"].map((x) => `/settings?section=${x}`);
+    for (const path of [...sections, "/tasks", "/reports"]) {
+      await page.setViewportSize({ width: 1280, height: path.startsWith("/settings") ? 6000 : 800 });
       await go(path);
       clipped.push(
         ...(await page.evaluate(() => {
@@ -609,7 +667,7 @@ function assert(cond, message) {
     const phone = page.getByLabel("Phone", { exact: true });
     assert((await phone.getAttribute("type")) === "tel" && (await phone.getAttribute("inputmode")) === "tel", "phone editor isn't a tel input");
     await page.keyboard.press("Escape");
-    await go("/settings");
+    await settings("account");
     assert((await card("Your account").getByLabel("Display name").getAttribute("autocomplete")) === "name", "display name lacks autocomplete=name");
   });
 
@@ -780,7 +838,7 @@ function assert(cond, message) {
   // ================================================================ Settings behaviour
 
   await check("csv import: switching People/Companies keeps the chosen file and re-matches its columns", async () => {
-    await go("/settings");
+    await settings("data");
     const c = card("Import from CSV");
     await c.getByLabel("CSV file").setInputFiles({ name: "t.csv", mimeType: "text/csv", buffer: Buffer.from("First Name,Email,Company\nRe,re@pick.test,Pick Co\n") });
     await c.getByText("1 rows found").waitFor();
@@ -802,7 +860,7 @@ function assert(cond, message) {
       d.dismiss().catch(() => {});
     };
     page.on("dialog", onDialog);
-    await go("/settings");
+    await settings("data");
     const c = card("Import from CSV");
     await c.getByLabel("CSV file").setInputFiles({ name: "empty.csv", mimeType: "text/csv", buffer: Buffer.from("First Name,Email\n") });
     await c.getByText(/no rows to import/).waitFor();
@@ -812,7 +870,7 @@ function assert(cond, message) {
 
   await check("secrets: a new API key can be copied and then dismissed from the page", async () => {
     await ctx.grantPermissions(["clipboard-read", "clipboard-write"], { origin: new URL(BASE).origin }).catch(() => {});
-    await go("/settings");
+    await settings("integrations");
     const c = card("API keys");
     await c.getByLabel("Key name").fill("Regression key");
     await c.getByRole("button", { name: "Create key" }).click();
@@ -832,7 +890,7 @@ function assert(cond, message) {
       d.dismiss().catch(() => {});
     };
     page.on("dialog", onDialog);
-    await go("/settings");
+    await settings("customise");
     const fields = card("Custom fields");
     await fields.getByRole("listitem").filter({ hasText: "VIP" }).getByRole("button", { name: "Delete" }).click();
     const confirm = page.getByRole("dialog", { name: /Delete the "VIP" field/ });
@@ -841,6 +899,7 @@ function assert(cond, message) {
     await confirm.getByRole("button", { name: "Cancel" }).click();
     await confirm.waitFor({ state: "hidden" });
     await fields.getByRole("listitem").filter({ hasText: "VIP" }).waitFor();
+    await page.getByRole("tab", { name: "Integrations" }).click();
     const keys = card("API keys");
     await keys.getByRole("button", { name: "Revoke" }).first().click();
     const revoke = page.getByRole("dialog", { name: /^Revoke / });
@@ -853,7 +912,7 @@ function assert(cond, message) {
 
   await check("confirmations: merging duplicates asks first and only the clicked row shows progress", async () => {
     await apiCall("POST", "/people", { first_name: "hank", last_name: "scorpio", company_id: ids.co });
-    await go("/settings");
+    await settings("data");
     const dups = card("Duplicates");
     await dups.getByRole("button", { name: "Merge into first" }).first().click();
     const confirm = page.getByRole("dialog", { name: "Merge these two records?" });
@@ -883,7 +942,7 @@ function assert(cond, message) {
   });
 
   await check("rewind: owner sees the card, a future time is refused in the browser, and the server's reason is shown", async () => {
-    await go("/settings");
+    await settings("data");
     const c = card("Rewind workspace");
     await c.waitFor();
     assert(/live/.test(await c.innerText()) && /not\s+removed/.test(await c.innerText()), "the card doesn't explain what a rewind does");
@@ -928,7 +987,7 @@ function assert(cond, message) {
 
   await check("rewind: a successful rewind shows the undo bookmark with Copy, and Undo asks for confirmation", async () => {
     await page.route("**/api/w/*/rewind", (r) => r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, undo_bookmark: "bookmark-abc123" }) }));
-    await go("/settings");
+    await settings("data");
     const c = card("Rewind workspace");
     await c.getByLabel("Go back to").fill(
       await page.evaluate(() => {
@@ -949,6 +1008,549 @@ function assert(cond, message) {
     const [request] = await Promise.all([page.waitForRequest((r) => /\/rewind$/.test(r.url())), undo.getByRole("button", { name: "Undo rewind" }).click()]);
     const body = JSON.parse(request.postData());
     assert(body.bookmark === "bookmark-abc123" && body.confirm_name === "Regression Co" && !("to" in body), `undo body: ${JSON.stringify(body)}`);
+  });
+
+  // ================================================================ Follow-up items
+
+  // ---- 1. Record delete asks first, and still offers Undo
+  await check("record delete: asks in-app first; Cancel keeps the record, Delete removes it with an Undo", async () => {
+    let native = 0;
+    const onDialog = (d) => {
+      native++;
+      d.dismiss().catch(() => {});
+    };
+    page.on("dialog", onDialog);
+    try {
+      const co = await apiCall("POST", "/companies", { name: "Delete Me Co" });
+      await go(`/companies/${co.id}`);
+      requests = [];
+      await page.getByRole("button", { name: "Delete company" }).click();
+      const dialog = page.getByRole("dialog", { name: "Delete Delete Me Co?" });
+      await dialog.waitFor();
+      assert((await activeElement()).label === "Cancel", "the safe choice isn't focused by default");
+      await dialog.getByRole("button", { name: "Cancel" }).click();
+      await dialog.waitFor({ state: "hidden" });
+      assert(!requests.some((r) => r.method === "DELETE"), "Cancel still deleted the record");
+      await page.getByRole("button", { name: "Delete company" }).click();
+      await dialog.getByRole("button", { name: "Delete company" }).click();
+      await page.waitForURL(/\/companies$/);
+      await page.getByRole("status").filter({ hasText: "Company deleted" }).getByRole("button", { name: "Undo" }).click();
+      await page.getByRole("heading", { name: "Delete Me Co" }).waitFor();
+      assert(native === 0, "a native confirm() was used");
+    } finally {
+      page.off("dialog", onDialog);
+    }
+  });
+
+  // ---- 2. Virtualised board and tasks; memoised deal cards
+  await check("board: a long stage renders only the cards in view, and scrolling reveals the rest", async () => {
+    await page.route("**/deals?*limit=200*", async (r) => {
+      const res = await r.fetch();
+      const json = await res.json();
+      const lead = json.items.find((d) => d.stage_name === "Lead");
+      const extra = Array.from({ length: 150 }, (_, i) => ({ ...lead, id: `01VIRTUAL${String(i).padStart(17, "0")}`, name: `Bulk deal ${i}`, version: 1 }));
+      await r.fulfill({ response: res, json: { ...json, items: [...json.items, ...extra] } });
+    });
+    await page.goto(W("/deals"));
+    const lead = page.getByRole("region", { name: /^Lead, 152 deals/ });
+    await lead.waitFor();
+    const rendered = await lead.locator("li").count();
+    assert(rendered > 0 && rendered < 40, `${rendered} of 152 Lead cards are in the page`);
+    const setsize = await lead.locator("li").first().getAttribute("aria-setsize");
+    assert(setsize === "152", `aria-setsize is ${setsize}`);
+    await lead.locator("ul").evaluate((ul) => (ul.parentElement.scrollTop = ul.parentElement.scrollHeight));
+    await lead.getByText("Bulk deal 149").waitFor();
+  });
+
+  await check("board: keyboard drag still works and is announced; only the moved card re-renders", async () => {
+    await go("/deals");
+    const before = {};
+    for (const name of ["Qualified", "Proposal"]) before[name] = Number((await page.getByRole("region", { name: new RegExp(`^${name}, `) }).getAttribute("aria-label")).match(/(\d+) deals/)[1]);
+    const cards = await page.locator("[data-deal-body]").count();
+    assert(cards >= 3, `only ${cards} cards on the board`);
+    const moving = ids.deals[1];
+    await page.evaluate(() => {
+      window.__cards.rerendered = new Set();
+      window.__cards.on = true;
+    });
+    // dnd-kit's live region: record every announcement (each one replaces the last).
+    await page.evaluate(() => {
+      const region = document.querySelector("[id^=DndLiveRegion]");
+      window.__announced = [];
+      new MutationObserver(() => window.__announced.push(region.textContent)).observe(region, { childList: true, characterData: true, subtree: true });
+    });
+    const announced = (re) => page.waitForFunction((src) => window.__announced.some((t) => new RegExp(src).test(t)), re.source);
+    const card = page.getByRole("button").filter({ hasText: "Deal 1 with" }).first();
+    await card.focus();
+    await page.keyboard.press("Space");
+    await announced(/^Picked up Deal 1 .*\. Over Qualified\. Use the left and right arrow keys/);
+    await page.keyboard.press("ArrowRight");
+    await announced(/^Over Proposal\.$/);
+    await page.keyboard.press("Space");
+    await announced(/^Moved Deal 1 .* to Proposal\.$/);
+    await page.getByRole("region", { name: new RegExp(`^Proposal, ${before.Proposal + 1} deals`) }).waitFor();
+    await page.getByRole("region", { name: new RegExp(`^Qualified, ${before.Qualified - 1} deals`) }).waitFor();
+    await page.waitForLoadState("networkidle");
+    await sleep(500);
+    const rerendered = await page.evaluate(() => {
+      window.__cards.on = false;
+      return [...window.__cards.rerendered];
+    });
+    const others = rerendered.filter((id) => id !== moving);
+    assert(!others.length, `${others.length} other card(s) re-rendered during the drag: ${others.join(", ")}`);
+    // Put it back for later checks.
+    await apiCall("PATCH", `/deals/${moving}`, { stage_id: (await apiCall("GET", "/pipelines")).items[0].stages[1].id }).catch(() => {});
+  });
+
+  await check("tasks: a long list renders only the rows in view, and scrolling reveals the rest", async () => {
+    await page.route("**/api/w/*/tasks?*", async (r) => {
+      if (r.request().method() !== "GET" || !/status=open/.test(r.request().url())) return r.continue();
+      const now = Date.now();
+      const items = Array.from({ length: 300 }, (_, i) => ({ id: `01TASKS${String(i).padStart(19, "0")}`, version: 1, title: `Bulk task ${i}`, due_at: now + i * 60000, done_at: null, created_at: now, updated_at: now }));
+      await r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ items, next_cursor: null }) });
+    });
+    await page.goto(W("/tasks"));
+    await page.getByText("Bulk task 0", { exact: true }).waitFor();
+    const rendered = await page.locator("main ul > li").count();
+    assert(rendered > 0 && rendered < 60, `${rendered} of 300 task rows are in the page`);
+    assert((await page.locator("main ul > li").first().getAttribute("aria-setsize")) === "300", "rows don't say how many there are");
+    await page.locator("main").evaluate((m) => (m.scrollTop = m.scrollHeight));
+    await page.getByText("Bulk task 299", { exact: true }).waitFor();
+    // Rows sit in order, without overlapping.
+    const boxes = await page.locator("main ul > li").evaluateAll((els) => els.map((e) => e.getBoundingClientRect()).map((b) => [b.top, b.bottom]));
+    boxes.sort((a, b) => a[0] - b[0]);
+    for (let i = 1; i < boxes.length; i++) assert(boxes[i][0] >= boxes[i - 1][1] - 1, "task rows overlap");
+  });
+
+  // ---- 3. CSV parsing in a worker
+  await check("csv: files are parsed in a Web Worker (Settings import and the CRM switch wizard)", async () => {
+    const workers = [];
+    const onWorker = (w) => workers.push(w.url());
+    page.on("worker", onWorker);
+    try {
+      await settings("data");
+      await card("Import from CSV").getByLabel("CSV file").setInputFiles({ name: "w.csv", mimeType: "text/csv", buffer: Buffer.from("First Name,Email\nWorker,worker@pick.test\n") });
+      await card("Import from CSV").getByText("1 rows found").waitFor();
+      assert(workers.some((u) => /csv\.worker/.test(u)), `no CSV worker started (workers: ${JSON.stringify(workers)})`);
+      const n = workers.length;
+      const wizard = card("Switch from another CRM");
+      await wizard.getByLabel(/^Companies/).setInputFiles({ name: "c.csv", mimeType: "text/csv", buffer: Buffer.from("Record ID,Company name\n1,Worker Co\n") });
+      await wizard.getByText(/Recognised:/).waitFor();
+      assert(workers.length > n && /csv\.worker/.test(workers[workers.length - 1]), "the wizard didn't parse in a worker");
+    } finally {
+      page.off("worker", onWorker);
+    }
+  });
+
+  await check("csv: if the worker can't start, parsing falls back to the page (and errors stay inline)", async () => {
+    await page.route("**/csv.worker*", (r) => r.abort());
+    await settings("data");
+    const c = card("Import from CSV");
+    await c.getByLabel("CSV file").setInputFiles({ name: "f.csv", mimeType: "text/csv", buffer: Buffer.from("First Name,Email\nFallback,fb@pick.test\nAgain,again@pick.test\n") });
+    await c.getByText("2 rows found").waitFor();
+    await c.getByLabel("CSV file").setInputFiles({ name: "empty.csv", mimeType: "text/csv", buffer: Buffer.from("First Name,Email\n") });
+    await c.getByText(/no rows to import/).waitFor();
+    const wizard = card("Switch from another CRM");
+    await wizard.getByLabel(/^Companies/).setInputFiles({ name: "c.csv", mimeType: "text/csv", buffer: Buffer.from("Record ID,Company name\n1,Fallback Co\n") });
+    await wizard.getByText(/Recognised:/).waitFor();
+  });
+
+  // ---- 4. Settings sections
+  await check("settings: opens one section (tabs), loads only its cards, and keeps the section in the URL", async () => {
+    // Keep the pointer off the sidebar: hovering a link there preloads that page's data.
+    await page.mouse.move(DESKTOP.width - 10, DESKTOP.height - 10);
+    requests = [];
+    await go("/settings");
+    const tablist = page.getByRole("tablist", { name: "Settings sections" });
+    await tablist.waitFor();
+    const selected = tablist.getByRole("tab", { selected: true });
+    assert((await selected.innerText()) === "Workspace", `default section is ${await selected.innerText()}`);
+    const panel = page.getByRole("tabpanel");
+    assert((await panel.getAttribute("aria-labelledby")) === (await selected.getAttribute("id")), "panel isn't labelled by its tab");
+    assert((await selected.getAttribute("aria-controls")) === (await panel.getAttribute("id")), "tab doesn't control the panel");
+    // (/members and /pipelines are warmed app-wide for the New record dialog, so they aren't listed.)
+    const cardEndpoints = /\/(backups|exports|api-keys|webhooks|automations|products|quote-settings|email-settings|duplicates)(\?|$)|\/auth\/passkeys/;
+    const early = requests.filter((r) => r.method === "GET" && cardEndpoints.test(r.url)).map((r) => r.url.replace(/^.*\/api/, ""));
+    assert(!early.length, `the Workspace section fetched other sections' data: ${early.join(", ")}`);
+    // Arrow keys move between tabs and open them; only the active tab is in the tab order.
+    await selected.focus();
+    requests = [];
+    await page.keyboard.press("ArrowDown");
+    await page.getByRole("tab", { name: "People & access", selected: true }).waitFor();
+    assert((await activeElement()).label === "People & access", "focus didn't follow the arrow key");
+    assert(/[?&]section=people/.test(page.url()), `URL is ${page.url()}`);
+    await card("Members").waitFor();
+    assert((await tablist.locator('[role=tab][tabindex="0"]').count()) === 1, "more than one tab is in the tab order");
+    await page.keyboard.press("End");
+    await page.getByRole("tab", { name: "Your account", selected: true }).waitFor();
+    // A link or reload opens the same section.
+    await page.goto(W("/settings?section=data"));
+    await page.getByRole("tab", { name: "Data", selected: true }).waitFor();
+    await card("Backups").waitFor();
+    assert((await card("Members").count()) === 0, "another section's cards are mounted");
+    await page.reload();
+    await page.getByRole("tab", { name: "Data", selected: true }).waitFor();
+    // Unknown sections fall back to the first one.
+    await page.goto(W("/settings?section=nope"));
+    await page.getByRole("tab", { name: "Workspace", selected: true }).waitFor();
+  });
+
+  // ---- 5. Preloading data on hover
+  await check("preload: hovering a nav link fetches the list's data; navigation doesn't wait for it", async () => {
+    await go("");
+    requests = [];
+    await page.locator("#app-nav").getByRole("link", { name: "People", exact: true }).hover();
+    await sleep(700);
+    assert(requests.some((r) => r.method === "GET" && /\/people\?limit=100&sort=updated_desc$/.test(r.url)), `hover didn't warm the people list: ${requests.map((r) => r.url).join(", ")}`);
+    // With the API slow, clicking still changes page at once (showing the placeholder).
+    await delayApi(3000, "**/companies?*");
+    const t0 = Date.now();
+    await page.locator("#app-nav").getByRole("link", { name: "Companies", exact: true }).click();
+    await page.getByRole("heading", { name: "Companies", level: 1 }).waitFor({ timeout: 2000 });
+    const took = Date.now() - t0;
+    assert(took < 1500, `navigation waited ${took}ms for data`);
+    await page.locator("main [data-skeleton]").first().waitFor({ timeout: 1000 });
+  });
+
+  await check("preload: hovering a record link fetches that record", async () => {
+    await go("/people");
+    requests = [];
+    await page.getByRole("link", { name: "Hank Scorpio" }).hover();
+    await sleep(700);
+    assert(requests.some((r) => r.method === "GET" && r.url.endsWith(`/people/${ids.hank}`)), "hover didn't warm the record");
+    requests = [];
+    await page.getByRole("link", { name: "Hank Scorpio" }).click();
+    await page.getByRole("heading", { name: "Hank Scorpio" }).waitFor();
+    await sleep(300);
+    const again = requests.filter((r) => r.method === "GET" && r.url.endsWith(`/people/${ids.hank}`)).length;
+    assert(again === 0, `the record was fetched ${again} more time(s) after the hover`);
+  });
+
+  // ---- 6. Production CSP
+  await check("csp: the policy is sent on the page and on API responses", async () => {
+    const html = await page.request.get(W("/deals"));
+    const doc = html.headers()["content-security-policy"] ?? "";
+    for (const d of ["default-src 'self'", "script-src 'self'", "style-src 'self'", "connect-src 'self'", "frame-ancestors 'none'", "object-src 'none'"]) {
+      assert(doc.includes(d), `HTML CSP lacks ${d}: ${JSON.stringify(doc)}`);
+    }
+    assert(!/unsafe-inline|unsafe-eval/.test(doc), `HTML CSP allows unsafe-*: ${doc}`);
+    assert(/text\/html/.test(html.headers()["content-type"] ?? ""), "not the HTML document");
+    const api = await page.request.get(BASE + "/api/health");
+    assert(/default-src 'none'/.test(api.headers()["content-security-policy"] ?? ""), `API CSP: ${api.headers()["content-security-policy"]}`);
+    const asset = await page.request.get(BASE + (await page.evaluate(() => document.querySelector("script[type=module][src]")?.getAttribute("src"))));
+    assert(asset.ok(), "couldn't fetch the app script");
+  });
+
+  await check("csp: no policy violations across the main pages, charts, board, dialogs, sign-in and the CSV worker", async () => {
+    const violations = [];
+    const cspCtx = await browser.newContext({ viewport: DESKTOP });
+    await cspCtx.exposeBinding("__cspViolation", (_src, v) => violations.push(v));
+    await cspCtx.addInitScript(() => {
+      document.addEventListener("securitypolicyviolation", (e) => window.__cspViolation(`${e.violatedDirective} blocked ${e.blockedURI || "inline"} at ${e.sourceFile || location.pathname}:${e.lineNumber}`), true);
+    });
+    const p = await cspCtx.newPage();
+    p.setDefaultTimeout(10000);
+    p.on("console", (m) => /Content.Security.Policy|Refused to/i.test(m.text()) && violations.push(`console: ${m.text()}`));
+    p.on("pageerror", (e) => /Content.Security.Policy|Refused to/i.test(e.message) && violations.push(`pageerror: ${e.message}`));
+    p.on("worker", (w) => w.on("console", (m) => /Content.Security.Policy|Refused to/i.test(m.text()) && violations.push(`worker console: ${m.text()}`)));
+    try {
+      // Signed out: the sign-in page (with Turnstile, where the sandbox allows it).
+      await p.goto(BASE + "/login");
+      await p.getByLabel("Work email").waitFor();
+      await sleep(800);
+      await cspCtx.addCookies(await ctx.cookies());
+      const visit = async (path, ready) => {
+        await p.goto(W(path));
+        await ready();
+        await p.waitForLoadState("networkidle");
+      };
+      await visit("", () => p.getByRole("heading", { name: "Today", exact: true }).waitFor());
+      await visit("/deals", () => p.getByRole("region", { name: /^Lead,/ }).waitFor());
+      await visit("/deals?view=table", () => p.getByRole("columnheader", { name: "Stage" }).waitFor());
+      await visit("/dashboard", () => p.getByRole("figure", { name: "Open pipeline by stage" }).waitFor());
+      await p.getByRole("figure", { name: "Open pipeline by stage" }).getByRole("listitem").first().hover();
+      await p.getByRole("tooltip").waitFor();
+      await visit("/reports", () => p.getByRole("listitem", { name: /^Lead: / }).waitFor());
+      await p.getByLabel("Group by").selectOption({ label: "Created" });
+      await p.getByRole("figure", { name: "Over time" }).waitFor();
+      await visit(`/people/${ids.hank}`, () => p.getByRole("heading", { name: "Hank Scorpio" }).waitFor());
+      await p.getByRole("button", { name: /Send email/ }).click();
+      await p.getByRole("dialog", { name: /^Email / }).waitFor();
+      await p.keyboard.press("Escape");
+      await p.keyboard.press("Control+k");
+      await p.getByPlaceholder(/Search people/).fill("hank");
+      await p.getByRole("option", { name: /Hank Scorpio/ }).first().waitFor();
+      await p.keyboard.press("Escape");
+      const quote = await apiCall("POST", "/quotes", { deal_id: ids.deal });
+      await visit(`/quotes/${quote.id}`, () => p.getByRole("heading", { name: /^Q-\d+/ }).waitFor());
+      await visit("/tasks", () => p.getByRole("heading", { name: "Tasks" }).waitFor());
+      await visit("/find", () => p.getByRole("heading", { name: "Find companies" }).waitFor());
+      await visit("/settings?section=data", () => p.getByRole("tab", { name: "Data", selected: true }).waitFor());
+      const workerStarted = p.waitForEvent("worker", { timeout: 5000 });
+      await p.locator("section", { has: p.getByRole("heading", { name: "Import from CSV", exact: true }) }).getByLabel("CSV file").setInputFiles({ name: "csp.csv", mimeType: "text/csv", buffer: Buffer.from("First Name\nCsp\n") });
+      await p.getByText("1 rows found").waitFor();
+      assert(/csv\.worker/.test((await workerStarted).url()), "the CSV worker didn't start");
+      await visit("/settings?section=customise", () => p.getByRole("heading", { name: "Price book" }).waitFor());
+      await sleep(500);
+    } finally {
+      await cspCtx.close();
+    }
+    assert(!violations.length, `CSP violations: ${[...new Set(violations)].join(" | ")}`);
+  });
+
+  // ---- 7. Inline selects and the sidebar's custom objects
+  await check("inline select: arrow keys don't save each option; Enter saves once; a mouse pick saves at once", async () => {
+    const deal = ids.deals[3];
+    await go(`/deals/${deal}`);
+    const patches = [];
+    const onRequest = (r) => r.method() === "PATCH" && r.url().includes(`/deals/${deal}`) && patches.push(JSON.parse(r.postData()));
+    page.on("request", onRequest);
+    try {
+      await page.getByRole("button", { name: /^Edit Stage/ }).click();
+      const stage = page.getByLabel("Stage", { exact: true });
+      await stage.waitFor();
+      const start = await stage.inputValue();
+      await page.keyboard.press("ArrowDown");
+      await page.keyboard.press("ArrowDown");
+      await sleep(600);
+      assert(patches.length === 0, `arrow keys saved ${patches.length} time(s)`);
+      const chosen = await stage.inputValue();
+      assert(chosen !== start, "arrow keys didn't change the choice");
+      await page.keyboard.press("Enter");
+      await page.getByRole("button", { name: /^Edit Stage/ }).waitFor();
+      await sleep(400);
+      assert(patches.length === 1 && patches[0].stage_id === chosen, `saves: ${JSON.stringify(patches)}`);
+      // Escape after arrowing abandons the change.
+      await page.getByRole("button", { name: /^Edit Currency/ }).click();
+      await page.keyboard.press("ArrowDown");
+      await page.keyboard.press("Escape");
+      await sleep(400);
+      assert(patches.length === 1, "Escape saved the change");
+      // A pick from the list (no keyboard) saves straight away.
+      await page.getByRole("button", { name: /^Edit Currency/ }).click();
+      await page.getByLabel("Currency", { exact: true }).selectOption("EUR");
+      await page.getByRole("button", { name: /^Edit Currency: EUR/ }).waitFor();
+      assert(patches.length === 2 && patches[1].currency === "EUR", `saves: ${JSON.stringify(patches)}`);
+      await page.getByRole("button", { name: /^Edit Currency/ }).click();
+      await page.getByLabel("Currency", { exact: true }).selectOption("USD");
+      await page.getByRole("button", { name: /^Edit Currency: USD/ }).waitFor();
+    } finally {
+      page.off("request", onRequest);
+    }
+  });
+
+  await check("sidebar: the Custom group fades in without moving the links above it", async () => {
+    const objects = await apiCall("GET", "/objects");
+    if (!objects.items.length) await apiCall("POST", "/objects", { singular: "Ticket", plural: "Tickets", icon: "🎫", links: { companies: true, people: false, deals: false } });
+    await delayApi(1500, "**/api/w/*/objects");
+    await page.goto(W("/tasks"));
+    const settingsLink = page.locator("#app-nav").getByRole("link", { name: "Settings" });
+    await settingsLink.waitFor();
+    assert((await page.locator("[data-nav-custom]").count()) === 0, "custom group was there before objects loaded");
+    const before = await box(settingsLink);
+    await page.locator("[data-nav-custom]").waitFor({ timeout: 5000 });
+    const animation = await page.locator("[data-nav-custom]").evaluate((el) => getComputedStyle(el).animationName);
+    assert(animation === "fade-in", `custom group animation is ${animation}`);
+    const after = await box(settingsLink);
+    assert(Math.abs(after.y - before.y) < 1, `Settings link moved from y=${before.y} to y=${after.y}`);
+  });
+
+  // ---- 8. Find companies, quote settings and quotes: errors and confirmations
+  for (const [name, pattern, title] of [
+    ["Find companies search", "**/directory/search*", "Couldn't search the directory"],
+    ["Find companies filters", "**/directory/facets*", "Couldn't load the city and category filters"],
+  ]) {
+    await check(`error state: ${name} says the load failed and offers a retry`, async () => {
+      await fail(pattern);
+      await page.goto(W("/find"));
+      const panel = errorPanel(title).first();
+      await panel.waitFor({ timeout: 15000 });
+      assert(/Server exploded/.test(await panel.innerText()), "error text missing the server's message");
+      if (name.endsWith("search")) assert((await page.locator("main [data-skeleton]").count()) === 0, "a skeleton is still showing next to the error");
+      await page.unrouteAll({ behavior: "ignoreErrors" });
+      await panel.getByRole("button", { name: "Try again" }).click();
+      await panel.waitFor({ state: "detached", timeout: 15000 });
+    });
+  }
+
+  await check("find companies: shows a table-shaped placeholder while searching", async () => {
+    await go("/find");
+    await delayApi(1500, "**/directory/search*");
+    await page.goto(W("/find"));
+    await page.locator("main [data-skeleton]").first().waitFor({ timeout: 1400 });
+    assert((await page.locator("main [data-skeleton]").count()) >= 8, "placeholder isn't shaped like the results");
+  });
+
+  for (const [name, pattern, title] of [
+    ["Quote settings", "**/quote-settings", "Couldn't load quote settings"],
+    ["Price book", "**/products?all=1", "Couldn't load the price book"],
+  ]) {
+    await check(`error state: ${name} says the load failed and offers a retry`, async () => {
+      await fail(pattern);
+      await page.goto(W("/settings?section=customise"));
+      const panel = errorPanel(title).first();
+      await panel.waitFor({ timeout: 15000 });
+      assert(/Server exploded/.test(await panel.innerText()), "error text missing the server's message");
+      await page.unrouteAll({ behavior: "ignoreErrors" });
+      await panel.getByRole("button", { name: "Try again" }).click();
+      await panel.waitFor({ state: "detached", timeout: 15000 });
+    });
+  }
+
+  await check("price book: deleting a product asks in-app (no native confirm) and a failed delete says why", async () => {
+    let native = 0;
+    const onDialog = (d) => {
+      native++;
+      d.dismiss().catch(() => {});
+    };
+    page.on("dialog", onDialog);
+    try {
+      await apiCall("POST", "/products", { name: "Confirm widget", sku: null, unit_price_minor: 1000, currency: "USD" });
+      await settings("customise");
+      const pb = card("Price book");
+      const row = pb.getByRole("listitem").filter({ hasText: "Confirm widget" });
+      await row.getByRole("button", { name: "Delete" }).click();
+      const dialog = page.getByRole("dialog", { name: "Delete Confirm widget?" });
+      await dialog.getByRole("button", { name: "Cancel" }).click();
+      await row.waitFor();
+      await page.route("**/api/w/*/products/*", (r) =>
+        r.request().method() === "DELETE" ? r.fulfill({ status: 500, contentType: "application/json", body: '{"detail":"Product delete exploded"}' }) : r.continue(),
+      );
+      await row.getByRole("button", { name: "Delete" }).click();
+      await dialog.getByRole("button", { name: "Delete product" }).click();
+      await page.getByRole("alert").filter({ hasText: "Product delete exploded" }).first().waitFor();
+      assert(native === 0, "a native confirm() was used");
+    } finally {
+      page.off("dialog", onDialog);
+    }
+  });
+
+  await check("quotes: a failed quote load offers a retry (not 'not found'); a failed New quote says why", async () => {
+    const quote = await apiCall("POST", "/quotes", { deal_id: ids.deal });
+    await fail(`**/api/w/*/quotes/${quote.id}`);
+    await page.goto(W(`/quotes/${quote.id}`));
+    const panel = errorPanel("Couldn't load this quote").first();
+    await panel.waitFor({ timeout: 15000 });
+    assert(!/Quote not found/.test(await page.locator("main").innerText()), "a 500 is shown as not found");
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await panel.getByRole("button", { name: "Try again" }).click();
+    await page.getByRole("heading", { name: /^Q-\d+/ }).waitFor();
+    // Deleting the draft asks in-app.
+    await page.getByRole("button", { name: "Delete draft" }).click();
+    await page.getByRole("dialog", { name: /^Delete draft Q-/ }).getByRole("button", { name: "Cancel" }).click();
+    // The deal page's New quote.
+    await go(`/deals/${ids.deal}`);
+    await page.route("**/api/w/*/quotes", (r) =>
+      r.request().method() === "POST" ? r.fulfill({ status: 500, contentType: "application/json", body: '{"detail":"Quote exploded"}' }) : r.continue(),
+    );
+    await page.locator("section", { has: page.getByRole("heading", { name: /^Quotes \(/ }) }).getByRole("button", { name: "New quote" }).click();
+    await page.getByRole("alert").filter({ hasText: "Quote exploded" }).first().waitFor();
+    assert(page.url().includes(`/deals/${ids.deal}`), "left the deal page although no quote was made");
+  });
+
+  // ---- 10. Money inputs
+  /** The currency prefix shown inside a money input. */
+  const prefixOf = (input) => input.evaluate((el) => el.parentElement.querySelector("span[aria-hidden]")?.textContent);
+  const describedText = (input) =>
+    input.evaluate((el) => (el.getAttribute("aria-describedby") ?? "").split(" ").map((id) => document.getElementById(id)?.textContent ?? "").join(" "));
+
+  await check("money: the New deal amount shows $ and formats on blur (12500 → $12,500.00, saved as 1250000)", async () => {
+    await go("/deals");
+    await page.getByRole("button", { name: "New deal" }).click();
+    const dialog = page.getByRole("dialog", { name: "New deal" });
+    await dialog.getByLabel("Deal name").fill("Money deal");
+    const amount = dialog.getByLabel("Amount");
+    assert((await amount.getAttribute("type")) === "text" && (await amount.getAttribute("inputmode")) === "decimal", "amount isn't a decimal text input");
+    assert((await prefixOf(amount)) === "$", `prefix is ${await prefixOf(amount)}`);
+    assert(/US dollar/i.test(await describedText(amount)), `screen readers aren't told the currency: ${await describedText(amount)}`);
+    await amount.pressSequentially("12500");
+    await amount.press("Tab");
+    assert((await amount.inputValue()) === "12,500.00", `shows ${await amount.inputValue()}`);
+    const height = (await box(amount)).height;
+    assert(Math.abs(height - 36) <= 1, `amount input is ${height}px tall`);
+    // A minus sign is refused (amounts can't be negative).
+    await amount.fill("-50");
+    assert((await amount.inputValue()) === "50", `negative typed as ${await amount.inputValue()}`);
+    await amount.fill("12500");
+    const [req] = await Promise.all([page.waitForRequest((r) => r.method() === "POST" && /\/api\/w\/[^/]+\/deals$/.test(r.url())), dialog.getByRole("button", { name: "Create" }).click()]);
+    const body = JSON.parse(req.postData());
+    assert(body.amount_minor === 1250000, `sent amount_minor ${body.amount_minor}`);
+    await page.getByRole("heading", { name: "Money deal" }).waitFor();
+    ids.moneyDeal = new URL(page.url()).pathname.split("/").pop();
+  });
+
+  await check("money: inline amount accepts a pasted '$1,234.5' (saves 123450), clearing saves null, EUR deals show €", async () => {
+    await go(`/deals/${ids.moneyDeal}`);
+    const patches = [];
+    const onRequest = (r) => r.method() === "PATCH" && r.url().includes(`/deals/${ids.moneyDeal}`) && patches.push(JSON.parse(r.postData()));
+    page.on("request", onRequest);
+    try {
+      await page.getByRole("button", { name: /^Edit Amount: \$12,500\.00/ }).click();
+      const amount = page.getByLabel("Amount", { exact: true });
+      assert((await prefixOf(amount)) === "$", "no $ prefix in the inline editor");
+      await amount.fill("$1,234.5");
+      await amount.press("Enter");
+      await page.getByRole("button", { name: /^Edit Amount: \$1,234\.50/ }).waitFor();
+      assert(patches.at(-1)?.amount_minor === 123450, `saves: ${JSON.stringify(patches)}`);
+      await page.getByRole("button", { name: /^Edit Amount/ }).click();
+      assert((await amount.inputValue()) === "1,234.50", `editor opened with ${await amount.inputValue()}`);
+      await amount.fill("");
+      await amount.press("Enter");
+      await page.getByRole("button", { name: /^Edit Amount: Add/ }).waitFor();
+      assert(patches.at(-1)?.amount_minor === null, `clearing sent ${JSON.stringify(patches.at(-1))}`);
+      assert(patches.length === 2, `${patches.length} saves`);
+    } finally {
+      page.off("request", onRequest);
+    }
+    const eur = await apiCall("POST", "/deals", { name: "Euro deal", amount_minor: 990000, currency: "EUR" });
+    await go(`/deals/${eur.id}`);
+    await page.getByRole("button", { name: /^Edit Amount: €9,900\.00/ }).click();
+    const amount = page.getByLabel("Amount", { exact: true });
+    assert((await prefixOf(amount)) === "€", `EUR prefix is ${await prefixOf(amount)}`);
+    assert(/euro/i.test(await describedText(amount)), "screen readers aren't told it's euros");
+    assert((await amount.inputValue()) === "9,900.00", `shows ${await amount.inputValue()}`);
+    await page.keyboard.press("Escape");
+  });
+
+  await check("money: product prices and quote line prices format the same way, in their currency", async () => {
+    await settings("customise");
+    const pb = card("Price book");
+    const price = pb.getByLabel("Unit price");
+    assert((await prefixOf(price)) === "$", "no $ on the product price");
+    await price.pressSequentially("1999.5");
+    await price.press("Tab");
+    assert((await price.inputValue()) === "1,999.50", `product price shows ${await price.inputValue()}`);
+    await pb.getByLabel("Currency").selectOption("GBP");
+    assert((await prefixOf(price)) === "£", `GBP prefix is ${await prefixOf(price)}`);
+    await pb.getByLabel("Product").fill("Formatted widget");
+    const [req] = await Promise.all([page.waitForRequest((r) => r.method() === "POST" && /\/products$/.test(r.url())), pb.getByRole("button", { name: "Add product" }).click()]);
+    assert(JSON.parse(req.postData()).unit_price_minor === 199950, `sent ${req.postData()}`);
+    await pb.getByRole("listitem").filter({ hasText: "Formatted widget" }).getByRole("button", { name: "Edit" }).click();
+    const edit = page.getByRole("dialog").getByLabel("Unit price");
+    assert((await edit.inputValue()) === "1,999.50" && (await prefixOf(edit)) === "£", `edit dialog shows ${await prefixOf(edit)}${await edit.inputValue()}`);
+    await page.keyboard.press("Escape");
+
+    const quote = await apiCall("POST", "/quotes", { deal_id: ids.deal });
+    await go(`/quotes/${quote.id}`);
+    await page.getByRole("button", { name: "+ Custom line" }).click();
+    const line = page.getByLabel(/^Item \d+ unit price$/).last();
+    assert((await prefixOf(line)) === "$", "no $ on the quote line price");
+    await line.fill("2500");
+    await line.press("Tab");
+    assert((await line.inputValue()) === "2,500.00", `line price shows ${await line.inputValue()}`);
+  });
+
+  await check("money: a report's money filter accepts '$10,000' and sends 10000 (whole currency units)", async () => {
+    await go("/reports");
+    await page.getByRole("button", { name: "+ Add filter" }).click();
+    await page.getByLabel("Filter field").selectOption({ label: "Amount" });
+    const value = page.getByLabel("Value");
+    assert((await prefixOf(value)) === "$", "no $ on the money filter");
+    const run = page.waitForRequest((r) => /reports\/run/.test(r.url()) && JSON.parse(r.postData()).spec.filters.some((f) => f.value === 10000), { timeout: 5000 });
+    await value.fill("$10,000");
+    await run;
+    await value.press("Tab");
+    assert((await value.inputValue()) === "10,000.00", `filter shows ${await value.inputValue()}`);
   });
 
   // ---------------------------------------------------------------- summary

@@ -6,17 +6,18 @@ import { RecordPicker } from "../components/RecordForms";
 import { useWorkspace } from "../components/Shell";
 import { Timeline } from "../components/Timeline";
 import { CatchMeUp, CompanyWebsite, DealHealth, Suggestions } from "../components/Intel";
-import { Button, Card, Dialog, EmptyState, Field, Input, QueryError, Skeleton, SkeletonCard, Textarea, TypeToConfirm, useToast } from "../components/ui";
+import { Button, Card, Dialog, EmptyState, Field, Input, QueryError, Skeleton, SkeletonCard, Textarea, TypeToConfirm, useConfirm, useToast } from "../components/ui";
 import { api, ApiError, type FieldDef, type Rec } from "../lib/api";
 import { date, initials, money, personName, recordTitle, relative, TYPE_LABEL } from "../lib/format";
 import { invalidateConfig, invalidateRecords, useFields, useMembers, useObjects, usePipelines } from "../lib/hooks";
+import { type FullRecord, recordQuery } from "../lib/queries";
 import { StageBadge } from "./Deals";
 import { TaskRow } from "./Tasks";
 import { formatPhone } from "../../shared/directory";
-import { DealQuotes } from "./Quote";
+import { DealQuotes } from "./DealQuotes";
 
 type RecordType = "people" | "companies" | "deals" | "records";
-type Full = Rec & { related: { people?: Rec[]; deals?: Rec[]; tasks?: Rec[]; records?: Rec[]; quotes?: Rec[] } };
+type Full = FullRecord;
 const LINK_DEFAULT = { people: "person_id", companies: "company_id", deals: "deal_id" } as const;
 
 export function RecordPage() {
@@ -25,9 +26,11 @@ export function RecordPage() {
   const { canEdit, openCreate, isAdmin } = useWorkspace();
   const qc = useQueryClient();
   const toast = useToast();
+  const confirm = useConfirm();
   const navigate = useNavigate();
-  const key = ["w", wid, type, id];
-  const rec = useQuery({ queryKey: key, queryFn: () => api<Full>(`/w/${wid}/${type}/${id}`), enabled: !!type });
+  const recQuery = recordQuery(wid, String(type), id);
+  const key = recQuery.queryKey;
+  const rec = useQuery({ ...recQuery, enabled: !!type });
   const fields = useFields(wid);
   const members = useMembers(wid);
   const objects = useObjects(wid);
@@ -244,8 +247,20 @@ export function RecordPage() {
         </Card>
 
         {canEdit && (
-          // One click, but reversible: the toast that follows offers Undo.
-          <Button variant="ghost" className="text-danger" onClick={() => remove.mutate()} loading={remove.isPending}>
+          // Asks first; the toast that follows still offers Undo.
+          <Button
+            variant="ghost"
+            className="text-danger"
+            loading={remove.isPending}
+            onClick={async () =>
+              (await confirm({
+                title: `Delete ${title}?`,
+                body: `The ${typeLabel.toLowerCase()} is removed for everyone in the workspace. You can undo this for a few seconds afterwards.`,
+                action: `Delete ${typeLabel.toLowerCase()}`,
+                danger: true,
+              })) && remove.mutate()
+            }
+          >
             Delete {typeLabel.toLowerCase()}
           </Button>
         )}
@@ -276,7 +291,7 @@ function DealFields({ r, wid, canEdit, set }: { r: Rec; wid: string; canEdit: bo
         disabled={!canEdit}
         onSave={(v) => (v ? set("stage_id")(v) : Promise.resolve())}
       />
-      <EditableField label="Amount" kind="money" value={r.amount_minor as number} display={money(r.amount_minor as number, r.currency as string)} disabled={!canEdit} onSave={set("amount_minor")} />
+      <EditableField label="Amount" kind="money" currency={(r.currency as string) || "USD"} value={r.amount_minor as number} display={money(r.amount_minor as number, r.currency as string)} disabled={!canEdit} onSave={set("amount_minor")} />
       <EditableField
         label="Currency"
         kind="select"

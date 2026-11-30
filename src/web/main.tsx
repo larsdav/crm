@@ -44,7 +44,7 @@ createRoot(document.getElementById("root")!).render(
     >
       <ToastProvider>
         <ConfirmProvider>
-          <RouterProvider router={router} />
+          <RouterProvider router={router} context={{ queryClient }} />
         </ConfirmProvider>
       </ToastProvider>
     </PersistQueryClientProvider>

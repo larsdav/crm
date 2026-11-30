@@ -11,6 +11,12 @@ const BASE = process.env.E2E_BASE || "http://localhost:5173";
   const problems = [];
   page.on("console", (m) => { if (m.type() === "error" && !/challenges\.cloudflare\.com|turnstile/i.test(m.text())) problems.push("console: " + m.text()); });
   page.on("pageerror", (e) => problems.push("pageerror: " + e.message));
+  /** Settings is split into sections (tabs); open one. */
+  const openSettings = async (section) => {
+    await page.getByRole("link", { name: "Settings" }).click();
+    await page.getByRole("tab", { name: section }).click();
+    await page.getByRole("tab", { name: section, selected: true }).waitFor();
+  };
   const step = async (name, fn) => { try { await fn(); console.log("✓", name); } catch (e) { console.log("✗", name, e.message.split("\n")[0]); await page.screenshot({ path: `${OUT}/fail-${name.replace(/\W+/g, "_")}.png` }); throw e; } };
 
   await step("login page", async () => {
@@ -118,13 +124,14 @@ const BASE = process.env.E2E_BASE || "http://localhost:5173";
     await page.getByRole("cell", { name: /Proposal/ }).waitFor();
   });
   await step("settings: custom field + csv import", async () => {
-    await page.getByRole("link", { name: "Settings" }).click();
+    await openSettings("Customise");
     const fields = page.locator("section", { has: page.getByRole("heading", { name: "Custom fields" }) });
     await fields.getByLabel("Label").fill("Lead source");
     await fields.getByLabel("Type", { exact: true }).selectOption("select");
     await fields.getByLabel("Options (comma-separated)").fill("Inbound, Referral");
     await fields.getByRole("button", { name: "Add field" }).click();
     await page.getByText("Lead source").first().waitFor();
+    await page.getByRole("tab", { name: "Data" }).click();
     const csv = "First Name,Last Name,Email,Company\nAda,Lovelace,ada@engine.test,Analytical Engines\nGrace,Hopper,grace@navy.test,US Navy\nDup,Person,ada@engine.test,X\n";
     await page.getByLabel("CSV file").setInputFiles({ name: "contacts.csv", mimeType: "text/csv", buffer: Buffer.from(csv) });
     await page.getByRole("button", { name: /Import 3 rows/ }).click();
@@ -132,7 +139,7 @@ const BASE = process.env.E2E_BASE || "http://localhost:5173";
     await page.screenshot({ path: `${OUT}/05-settings.png`, fullPage: true });
   });
   await step("phase 2: automation, API key, duplicates, send email", async () => {
-    await page.getByRole("link", { name: "Settings" }).click();
+    await openSettings("Customise");
     const autos = page.locator("section", { has: page.getByRole("heading", { name: "Automations" }) });
     await autos.getByLabel("Name").fill("Chase proposals");
     await autos.getByLabel("Stage").selectOption({ label: "Proposal" });
@@ -140,6 +147,7 @@ const BASE = process.env.E2E_BASE || "http://localhost:5173";
     await autos.getByRole("button", { name: "Create automation" }).click();
     await autos.getByText(/When a deal enters Proposal, wait 3 day/).waitFor();
 
+    await page.getByRole("tab", { name: "Integrations" }).click();
     const keys = page.locator("section", { has: page.getByRole("heading", { name: "API keys" }) });
     await keys.getByLabel("Key name").fill("Zapier");
     await keys.getByRole("button", { name: "Create key" }).click();
@@ -155,7 +163,7 @@ const BASE = process.env.E2E_BASE || "http://localhost:5173";
     await page.getByRole("button", { name: "Create" }).click();
     await page.getByRole("heading", { name: "hank scorpio" }).waitFor();
     await page.getByRole("link", { name: "Globex Corporation" }).waitFor({ timeout: 5000 });
-    await page.getByRole("link", { name: "Settings" }).click();
+    await openSettings("Data");
     const dups = page.locator("section", { has: page.getByRole("heading", { name: "Duplicates" }) });
     await dups.getByRole("button", { name: "Merge into first" }).click();
     // Merging is irreversible, so it asks first.
@@ -222,7 +230,7 @@ const BASE = process.env.E2E_BASE || "http://localhost:5173";
     await cdp.send("WebAuthn.addVirtualAuthenticator", {
       options: { protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true },
     });
-    await page.getByRole("link", { name: "Settings" }).click();
+    await openSettings("Your account");
     await page.getByRole("button", { name: "Add a passkey" }).click();
     await page.getByText("Passkey added").waitFor();
     await page.getByRole("button", { name: "Sign out", exact: true }).click();
@@ -234,7 +242,7 @@ const BASE = process.env.E2E_BASE || "http://localhost:5173";
     await cdp.detach();
   });
   await step("switch from HubSpot via the import wizard", async () => {
-    await page.getByRole("link", { name: "Settings" }).click();
+    await openSettings("Data");
     const card = page.locator("section", { has: page.getByRole("heading", { name: "Switch from another CRM" }) });
     await card.getByLabel("Coming from").selectOption("hubspot");
     const file = (name, text) => ({ name, mimeType: "text/csv", buffer: Buffer.from(text) });
@@ -248,13 +256,13 @@ const BASE = process.env.E2E_BASE || "http://localhost:5173";
     await page.getByRole("region", { name: /Appointment Scheduled, 1 deals/ }).waitFor();
   });
   await step("custom object: define, add a record linked to a company, see it on the company", async () => {
-    await page.getByRole("link", { name: "Settings" }).click();
+    await openSettings("Customise");
     const card = page.locator("section", { has: page.getByRole("heading", { name: "Custom objects" }) });
     await card.getByLabel("Name (one)").fill("Project");
     await card.getByRole("button", { name: "Add object" }).click();
     await page.getByRole("heading", { name: "Projects" }).waitFor();
     // Add a select field for projects.
-    await page.getByRole("link", { name: "Settings" }).click();
+    await openSettings("Customise");
     const fields = page.locator("section", { has: page.getByRole("heading", { name: "Custom fields" }) });
     await fields.getByLabel("Label").fill("Phase");
     await fields.getByLabel("Applies to").selectOption({ label: "Projects" });
@@ -328,7 +336,7 @@ const BASE = process.env.E2E_BASE || "http://localhost:5173";
     await page.getByRole("columnheader", { name: "Month" }).waitFor();
   });
   await step("quotes: price book, build a quote, preview, accept", async () => {
-    await page.getByRole("link", { name: "Settings" }).click();
+    await openSettings("Customise");
     const qs = page.locator("section", { has: page.getByRole("heading", { name: "Quotes", exact: true }) });
     await qs.getByLabel("Your company details").fill("Acme Sales Ltd.\n1 Market Street, Chicago");
     await qs.getByLabel("Default tax %").fill("10");

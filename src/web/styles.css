@@ -20,6 +20,16 @@
   --color-series-1: #257de0;
   --color-series-2: #f47230;
   --color-grid: #eceef2;
+  /* Content that arrives after first paint fades in instead of popping. */
+  --animate-fade-in: fade-in 180ms ease-out;
+  @keyframes fade-in {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
 }
 
 @media (prefers-color-scheme: dark) {

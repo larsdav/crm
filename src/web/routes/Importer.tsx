@@ -1,10 +1,10 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useWorkspace } from "../components/Shell";
-import { Badge, Button, Card, Field, Input, Select } from "../components/ui";
+import { Badge, Button, Card, Field, Input, Select, Spinner } from "../components/ui";
 import { invalidateConfig, invalidateRecords } from "../lib/hooks";
 import { api } from "../lib/api";
-import { parseCsv } from "../lib/csv";
+import { parseCsvFile } from "../lib/parseCsvFile";
 import { type Converted, convert, IMPORT_ORDER, type Kind, SOURCES, type SourceId } from "../lib/importers";
 
 const CHUNK = 400;
@@ -19,9 +19,16 @@ export function SwitchCrm() {
   const [progress, setProgress] = useState<{ kind: Kind; done: number; total: number } | null>(null);
   const [results, setResults] = useState<Partial<Record<Kind, Result>> | null>(null);
   const [fileErrors, setFileErrors] = useState<Partial<Record<Kind, string>>>({});
+  /** Files still being read (parsing runs in a worker, so it can take a moment for big exports). */
+  const [reading, setReading] = useState<ReadonlySet<string>>(new Set());
+  const parsing = reading.size;
   const def = SOURCES.find((s) => s.id === source)!;
 
+  const latest = useRef<Partial<Record<Kind, number>>>({});
   const pick = async (kind: Kind, file: File | undefined) => {
+    // A later choice for the same slot wins, even if this file finishes parsing after it.
+    const token = (latest.current[kind] = (latest.current[kind] ?? 0) + 1);
+    const stale = () => latest.current[kind] !== token;
     setResults(null);
     const drop = () => setFiles(({ [kind]: _, ...rest }) => rest);
     const fail = (message: string) => {
@@ -32,11 +39,20 @@ export function SwitchCrm() {
     if (!file) return drop();
     if (file.size > 50_000_000) return fail("That file is over 50 MB. Split the export into smaller files.");
     const forSource = source;
+    const job = `${forSource}:${kind}:${token}`;
+    setReading((r) => new Set(r).add(job));
     try {
-      const converted = convert(forSource, kind, parseCsv(await file.text()));
+      const converted = convert(forSource, kind, await parseCsvFile(file));
+      if (stale()) return;
       setFiles((f) => ({ ...f, [kind]: { ...converted, name: file.name } }));
     } catch {
-      fail("Couldn't read that file. Check that it's a CSV export and try again.");
+      if (!stale()) fail("Couldn't read that file. Check that it's a CSV export and try again.");
+    } finally {
+      setReading((r) => {
+        const n = new Set(r);
+        n.delete(job);
+        return n;
+      });
     }
   };
 
@@ -86,6 +102,9 @@ export function SwitchCrm() {
               value={source}
               onChange={(e) => {
                 setSource(e.target.value as SourceId);
+                // Files still being read belong to the old CRM: drop them when they finish.
+                for (const k of Object.keys(latest.current) as Kind[]) latest.current[k] = (latest.current[k] ?? 0) + 1;
+                setReading(new Set());
                 setFiles({});
                 setFileErrors({});
                 setResults(null);
@@ -126,7 +145,12 @@ export function SwitchCrm() {
         merged rather than duplicated, and running the same import again updates instead of duplicating. Fields you've already filled in here are never
         overwritten.
       </p>
-      <Button className="mt-3" variant="primary" disabled={!ready} loading={run.isPending} onClick={() => run.mutate()}>
+      {parsing > 0 && (
+        <p role="status" className="mt-3 flex items-center gap-2 text-sm text-muted">
+          <Spinner small /> Reading {parsing === 1 ? "the file" : `${parsing} files`}…
+        </p>
+      )}
+      <Button className="mt-3" variant="primary" disabled={!ready || parsing > 0} loading={run.isPending} onClick={() => run.mutate()}>
         Import
       </Button>
       {progress && (
