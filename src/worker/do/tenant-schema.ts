@@ -216,4 +216,21 @@ export const TENANT_MIGRATIONS: string[] = [
     PRIMARY KEY (automation_id, event_seq)
   ) WITHOUT ROWID;
   `,
+  /* 3: AI suggestions and cache */ `
+  CREATE TABLE suggestions (
+    id TEXT PRIMARY KEY,
+    activity_id TEXT,
+    object_type TEXT NOT NULL,
+    object_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('update_field', 'create_task')),
+    payload TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'accepted', 'dismissed')),
+    created_at INTEGER NOT NULL,
+    resolved_by TEXT,
+    resolved_at INTEGER
+  );
+  CREATE INDEX suggestions_open ON suggestions(object_type, object_id, status);
+
+  CREATE TABLE ai_cache (key TEXT PRIMARY KEY, value TEXT NOT NULL, created_at INTEGER NOT NULL);
+  `,
 ];

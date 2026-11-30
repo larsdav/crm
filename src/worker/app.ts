@@ -6,6 +6,8 @@ import { loadSession } from "./lib/session";
 import { auth } from "./routes/auth";
 import { crm } from "./routes/crm";
 import { openApiDocument, phase2 } from "./routes/phase2";
+import { intel } from "./routes/intel";
+import { mcp } from "./routes/mcp";
 import { sha256 } from "./lib/util";
 import { workspaceAdmin, workspaces } from "./routes/workspaces";
 
@@ -93,6 +95,8 @@ app.use("/w/:wid", async (c, next) => {
 });
 app.route("/w/:wid", workspaceAdmin);
 app.route("/w/:wid", phase2);
+app.route("/w/:wid/mcp", mcp);
+app.route("/w/:wid", intel);
 app.route("/w/:wid", crm);
 
 app.notFound(() => problem(new AppError("not_found", "Not found")));

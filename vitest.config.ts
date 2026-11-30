@@ -1,13 +1,28 @@
+import { writeFileSync } from "node:fs";
 import path from "node:path";
 import { cloudflareTest, readD1Migrations } from "@cloudflare/vitest-pool-workers";
+import { experimental_readRawConfig } from "wrangler";
 import { defineConfig } from "vitest/config";
+
+/**
+ * Tests run against a copy of wrangler.jsonc without the Workers AI and
+ * Vectorize bindings: those always call Cloudflare, and tests must never hit
+ * real (billed) services. AI code paths are tested with injected fakes.
+ */
+function testWranglerConfig(): string {
+  const { rawConfig } = experimental_readRawConfig({ config: path.join(__dirname, "wrangler.jsonc") });
+  const { ai: _ai, vectorize: _vectorize, env: _env, ...rest } = rawConfig as Record<string, unknown>;
+  const out = path.join(__dirname, ".wrangler.test.json");
+  writeFileSync(out, JSON.stringify(rest, null, 2));
+  return out;
+}
 
 export default defineConfig(async () => {
   const migrations = await readD1Migrations(path.join(__dirname, "migrations"));
   return {
     plugins: [
       cloudflareTest({
-        wrangler: { configPath: "./wrangler.jsonc" },
+        wrangler: { configPath: testWranglerConfig() },
         miniflare: { bindings: { TEST_MIGRATIONS: migrations, ENVIRONMENT: "test" } },
       }),
     ],

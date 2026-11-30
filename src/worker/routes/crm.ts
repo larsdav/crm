@@ -13,6 +13,7 @@ import {
 } from "../../shared/schema";
 import { type AppEnv, type Ctx, jsonBody, parse, requireRole, workspaceStub } from "../lib/context";
 import { AppError } from "../lib/errors";
+import { hybridSearch } from "../lib/search";
 
 /** Tenant-scoped CRM routes, mounted at /api/w/:wid. Membership is verified upstream. */
 export const crm = new Hono<AppEnv>();
@@ -50,7 +51,7 @@ crm.get("/search", async (c) => {
   const q = (c.req.query("q") ?? "").slice(0, 200);
   const rl = await c.env.RL_SEARCH.limit({ key: `user:${c.get("user").id}` });
   if (!rl.success) throw new AppError("rate_limited", "Slow down a little");
-  return c.json({ items: await stub(c).search(q) });
+  return c.json({ items: await hybridSearch(c.env, c.get("membership").workspace_id, q) });
 });
 
 crm.get("/today", async (c) => c.json(await stub(c).today(c.get("user").id)));

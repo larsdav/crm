@@ -18,7 +18,8 @@
     "APP_URL": "http://localhost:5173",
     "MAIL_FROM": "no-reply@example.com",
     "INBOUND_DOMAIN": "example.com",
-    "TURNSTILE_SITE_KEY": "1x00000000000000000000AA"
+    "TURNSTILE_SITE_KEY": "1x00000000000000000000AA",
+    "AI_GATEWAY": "crm"
   },
 
   // Control plane: users, sessions, workspaces, memberships.
@@ -48,8 +49,13 @@
     { "name": "RL_AUTH", "namespace_id": "730101", "simple": { "limit": 10, "period": 60 } },
     { "name": "RL_API", "namespace_id": "730102", "simple": { "limit": 600, "period": 60 } },
     { "name": "RL_SEARCH", "namespace_id": "730103", "simple": { "limit": 120, "period": 60 } },
-    { "name": "RL_EMAIL", "namespace_id": "730104", "simple": { "limit": 20, "period": 60 } }
+    { "name": "RL_EMAIL", "namespace_id": "730104", "simple": { "limit": 20, "period": 60 } },
+    { "name": "RL_AI", "namespace_id": "730105", "simple": { "limit": 30, "period": 60 } }
   ],
+
+  // Phase 3: Workers AI (through AI Gateway) and a Vectorize index for semantic search.
+  "ai": { "binding": "AI" },
+  "vectorize": [{ "binding": "VECTORS", "index_name": "crm-activities" }],
 
   // Webhook deliveries (outbox -> queue -> consumer), with a dead-letter queue.
   "queues": {
@@ -76,7 +82,8 @@
         "APP_URL": "https://crm.predigg.com",
         "MAIL_FROM": "no-reply@crm.predigg.com",
         "INBOUND_DOMAIN": "crm.predigg.com",
-        "TURNSTILE_SITE_KEY": "0x4AAAAAAGZ5AHV7YELuK2Ai"
+        "TURNSTILE_SITE_KEY": "0x4AAAAAAGZ5AHV7YELuK2Ai",
+        "AI_GATEWAY": "crm"
       },
       "routes": [{ "pattern": "crm.predigg.com", "custom_domain": true }],
       "d1_databases": [
@@ -95,8 +102,11 @@
         { "name": "RL_AUTH", "namespace_id": "730101", "simple": { "limit": 10, "period": 60 } },
         { "name": "RL_API", "namespace_id": "730102", "simple": { "limit": 600, "period": 60 } },
         { "name": "RL_SEARCH", "namespace_id": "730103", "simple": { "limit": 120, "period": 60 } },
-        { "name": "RL_EMAIL", "namespace_id": "730104", "simple": { "limit": 20, "period": 60 } }
+        { "name": "RL_EMAIL", "namespace_id": "730104", "simple": { "limit": 20, "period": 60 } },
+        { "name": "RL_AI", "namespace_id": "730105", "simple": { "limit": 30, "period": 60 } }
       ],
+      "ai": { "binding": "AI" },
+      "vectorize": [{ "binding": "VECTORS", "index_name": "crm-activities" }],
       "queues": {
         "producers": [{ "binding": "EVENTS", "queue": "crm-events" }],
         "consumers": [

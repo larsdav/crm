@@ -23,6 +23,7 @@ import type {
 import { AppError } from "../lib/errors";
 import { DAY, randomToken, ulid } from "../lib/util";
 import type { QueueMessage, WebhookEvent } from "../queue";
+import { aiEnabled } from "../ai";
 import { TENANT_MIGRATIONS } from "./tenant-schema";
 
 type Row = Record<string, SqlStorageValue>;
@@ -60,7 +61,11 @@ const SELECT: Record<ObjectType, string> = {
   companies: `SELECT t.*, (SELECT count(*) FROM people p WHERE p.company_id = t.id AND p.deleted_at IS NULL) AS people_count,
               (SELECT count(*) FROM deals d WHERE d.company_id = t.id AND d.deleted_at IS NULL) AS deals_count FROM companies t`,
   deals: `SELECT t.*, s.name AS stage_name, s.kind AS stage_kind, s.probability AS stage_probability,
-          c.name AS company_name, p.first_name || coalesce(' ' || p.last_name, '') AS person_name
+          c.name AS company_name, p.first_name || coalesce(' ' || p.last_name, '') AS person_name,
+          (SELECT count(*) FROM tasks k WHERE k.related_type = 'deals' AND k.related_id = t.id AND k.done_at IS NULL AND k.deleted_at IS NULL) AS open_tasks,
+          (SELECT count(*) FROM (SELECT t.person_id AS pid WHERE t.person_id IS NOT NULL
+             UNION SELECT l2.object_id FROM activity_links l JOIN activity_links l2 ON l2.activity_id = l.activity_id AND l2.object_type = 'people'
+             WHERE l.object_type = 'deals' AND l.object_id = t.id)) AS contact_count
           FROM deals t JOIN stages s ON s.id = t.stage_id
           LEFT JOIN companies c ON c.id = t.company_id LEFT JOIN people p ON p.id = t.person_id`,
   tasks: `SELECT t.* FROM tasks t`,
@@ -597,6 +602,7 @@ export class WorkspaceDO extends DurableObject<Env> {
     const autos = this.rows(`SELECT * FROM automations WHERE enabled = 1`);
 
     const messages: { body: QueueMessage }[] = [];
+    const aiJobs = aiEnabled(this.env);
     const immediate: [Values, Row][] = [];
     const delayed: [Values, Row][] = [];
     for (const e of pending) {
@@ -606,6 +612,14 @@ export class WorkspaceDO extends DurableObject<Env> {
         const event = this.webhookEvent(wid, e, name);
         for (const h of subscribed) {
           messages.push({ body: { kind: "webhook", workspace_id: wid, webhook_id: h.id as string, url: h.url as string, secret: h.secret as string, event } });
+        }
+      }
+      if (e.object_type === "activities" && aiJobs) {
+        if (e.type === "created" && JSON.parse(e.data as string).type !== "system") {
+          messages.push({ body: { kind: "embed", workspace_id: wid, activity_id: e.object_id as string } });
+          if (JSON.parse(e.data as string).type === "email") messages.push({ body: { kind: "extract", workspace_id: wid, activity_id: e.object_id as string } });
+        } else if (e.type === "deleted") {
+          messages.push({ body: { kind: "unembed", workspace_id: wid, activity_id: e.object_id as string } });
         }
       }
       for (const a of autos) {
@@ -981,6 +995,204 @@ export class WorkspaceDO extends DurableObject<Env> {
     });
     this.broadcast({ type: "change", object_type: "activities", id, op: "create", actor_id: actor.id });
     return parseRow(this.sql.exec(`SELECT * FROM activities WHERE id = ?`, id).one());
+  }
+
+  // ---------------------------------------------------------------- Phase 3: intelligence
+
+  /** Plain-text context for an AI summary, plus a cache key that changes when the record or its timeline does. */
+  async summaryContext(type: "people" | "companies" | "deals", id: string): Promise<{ key: string; context: string; cached: Values | null }> {
+    const r = (await this.get(type, id)) as Values & { related: Values };
+    const acts = this.rows(
+      `SELECT a.type, a.subject, a.body, a.direction, a.occurred_at, a.id FROM activity_links l JOIN activities a ON a.id = l.activity_id
+       WHERE l.object_type = ? AND l.object_id = ? AND a.deleted_at IS NULL ORDER BY l.occurred_at DESC LIMIT 30`,
+      type,
+      id,
+    );
+    const key = `summary:${type}:${id}:v${r.version}:${acts[0]?.id ?? "none"}`;
+    const hit = this.sql.exec(`SELECT value FROM ai_cache WHERE key = ?`, key).toArray()[0];
+    const day = (t: unknown) => new Date(Number(t)).toISOString().slice(0, 10);
+    const lines: string[] = [`Today is ${day(Date.now())}.`, `Record type: ${type}`];
+    const fields = Object.entries(r).filter(
+      ([k, v]) => v !== null && v !== "" && !["related", "custom", "id", "version", "created_by", "deleted_at", "pipeline_id", "stage_id", "company_id", "person_id", "owner_id"].includes(k),
+    );
+    for (const [k, v] of fields) lines.push(`${k}: ${k.endsWith("_at") && typeof v === "number" ? day(v) : String(v).slice(0, 300)}`);
+    if (type === "deals") lines.push(`amount: ${r.amount_minor == null ? "unknown" : (Number(r.amount_minor) / 100).toFixed(2)} ${r.currency}`);
+    for (const [k, v] of Object.entries((r.custom as Values) ?? {})) lines.push(`custom ${k}: ${String(v).slice(0, 200)}`);
+    const rel = r.related as { people?: Values[]; deals?: Values[]; tasks?: Values[] };
+    if (rel.people?.length) lines.push(`People: ${rel.people.slice(0, 15).map((p) => `${p.first_name} ${p.last_name ?? ""} (${p.title ?? "no title"})`).join("; ")}`);
+    if (rel.deals?.length) lines.push(`Deals: ${rel.deals.slice(0, 10).map((d) => `${d.name} [${d.stage_name}]`).join("; ")}`);
+    if (rel.tasks?.length) lines.push(`Tasks: ${rel.tasks.slice(0, 10).map((t) => `${t.title} (${t.done_at ? "done" : t.due_at ? `due ${day(t.due_at)}` : "open"})`).join("; ")}`);
+    lines.push("", "Timeline (newest first):");
+    let budget = 9000;
+    for (const a of acts) {
+      const entry = `- ${day(a.occurred_at)} ${a.type}${a.direction ? ` (${a.direction})` : ""}: ${a.subject ?? ""} ${String(a.body ?? "").replace(/\s+/g, " ").slice(0, 900)}`;
+      if ((budget -= entry.length) < 0) break;
+      lines.push(entry);
+    }
+    return { key, context: lines.join("\n"), cached: hit ? JSON.parse(hit.value as string) : null };
+  }
+
+  async putCache(key: string, value: Values): Promise<void> {
+    this.sql.exec(`INSERT OR REPLACE INTO ai_cache (key, value, created_at) VALUES (?, ?, ?)`, key, JSON.stringify(value), Date.now());
+    // Keep the cache small: drop entries older than 30 days.
+    this.sql.exec(`DELETE FROM ai_cache WHERE created_at < ?`, Date.now() - 30 * DAY);
+  }
+
+  /** Text and participants of an activity, for embedding and extraction. */
+  async activityForAi(id: string): Promise<{ id: string; type: string; subject: string; body: string; participants: { id: string; email: string | null }[] } | null> {
+    const a = this.sql.exec(`SELECT * FROM activities WHERE id = ? AND deleted_at IS NULL`, id).toArray()[0];
+    if (!a) return null;
+    const people = this.rows(
+      `SELECT p.id, p.email FROM activity_links l JOIN people p ON p.id = l.object_id WHERE l.activity_id = ? AND l.object_type = 'people' AND p.deleted_at IS NULL`,
+      id,
+    ) as { id: string; email: string | null }[];
+    return { id, type: a.type as string, subject: (a.subject as string) ?? "", body: (a.body as string) ?? "", participants: people };
+  }
+
+  /** Store AI suggestions. Field updates are only suggested for fields that are currently empty. */
+  async addSuggestions(activityId: string, ex: { contacts: { email: string; title?: string | null; phone?: string | null }[]; tasks: { title: string; due_in_days?: number | null }[] }): Promise<number> {
+    let added = 0;
+    this.ctx.storage.transactionSync(() => {
+      const now = Date.now();
+      const insert = (objectType: string, objectId: string, kind: string, payload: Values) => {
+        this.sql.exec(
+          `INSERT INTO suggestions (id, activity_id, object_type, object_id, kind, payload, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          ulid(), activityId, objectType, objectId, kind, JSON.stringify(payload), now,
+        );
+        added++;
+      };
+      for (const c of ex.contacts) {
+        const p = this.sql.exec(`SELECT id, title, phone FROM people WHERE email = ? AND deleted_at IS NULL`, c.email).toArray()[0];
+        if (!p) continue;
+        if (c.title && !p.title) insert("people", p.id as string, "update_field", { field: "title", value: c.title });
+        if (c.phone && !p.phone) insert("people", p.id as string, "update_field", { field: "phone", value: c.phone });
+      }
+      // Tasks attach to the email's deal if it has one, else its first person.
+      const target =
+        this.sql.exec(`SELECT object_type, object_id FROM activity_links WHERE activity_id = ? AND object_type IN ('deals', 'people')
+                       ORDER BY CASE object_type WHEN 'deals' THEN 0 ELSE 1 END LIMIT 1`, activityId).toArray()[0];
+      if (target) for (const t of ex.tasks) insert(target.object_type as string, target.object_id as string, "create_task", { title: t.title, due_in_days: t.due_in_days ?? null });
+    });
+    if (added) this.broadcast({ type: "change", object_type: "activities", id: activityId, op: "update", actor_id: null });
+    return added;
+  }
+
+  async listSuggestions(type: string, id: string): Promise<Values[]> {
+    return this.rows(`SELECT * FROM suggestions WHERE object_type = ? AND object_id = ? AND status = 'open' ORDER BY created_at DESC LIMIT 20`, type, id).map((r) => ({
+      ...r,
+      payload: JSON.parse(r.payload as string),
+    }));
+  }
+
+  async resolveSuggestion(id: string, accept: boolean, actor: Actor): Promise<void> {
+    const s = this.sql.exec(`SELECT * FROM suggestions WHERE id = ? AND status = 'open'`, id).toArray()[0];
+    if (!s) throw new AppError("not_found", "Suggestion not found or already handled");
+    const payload = JSON.parse(s.payload as string);
+    if (accept) {
+      if (s.kind === "update_field") {
+        await this.update(s.object_type as ObjectType, s.object_id as string, { [payload.field]: payload.value }, actor);
+      } else {
+        this.ctx.storage.transactionSync(() =>
+          this.insertRecord(
+            "tasks",
+            {
+              title: payload.title,
+              due_at: payload.due_in_days == null ? null : Date.now() + payload.due_in_days * DAY,
+              assignee_id: actor.id.includes(":") ? null : actor.id,
+              related_type: s.object_type,
+              related_id: s.object_id,
+            },
+            actor,
+          ),
+        );
+        this.broadcast({ type: "change", object_type: "tasks", id: null, op: "create", actor_id: actor.id });
+      }
+    }
+    this.sql.exec(`UPDATE suggestions SET status = ?, resolved_by = ?, resolved_at = ? WHERE id = ?`, accept ? "accepted" : "dismissed", actor.id, Date.now(), id);
+  }
+
+  /** Map activity ids (from vector search) to the records they belong to, newest-relevance order preserved. */
+  async resolveActivities(ids: string[]): Promise<Values[]> {
+    if (!ids.length) return [];
+    const rows = this.rows(
+      `SELECT a.id, a.type, a.subject, substr(a.body, 1, 200) AS snippet,
+         (SELECT l.object_type || ':' || l.object_id FROM activity_links l WHERE l.activity_id = a.id
+          ORDER BY CASE l.object_type WHEN 'deals' THEN 0 WHEN 'people' THEN 1 ELSE 2 END LIMIT 1) AS target
+       FROM activities a WHERE a.deleted_at IS NULL AND a.id IN (${ids.map(() => "?").join(",")})`,
+      ...ids,
+    );
+    const byId = new Map(rows.map((r) => [r.id, r]));
+    return ids.map((i) => byId.get(i)).filter(Boolean) as Values[];
+  }
+
+  /** Pipeline, forecast, win-rate and activity numbers for the dashboard (one currency at a time). */
+  async dashboard(opts: { pipeline_id?: string; owner_id?: string; currency?: string }, now = Date.now()): Promise<Values> {
+    const pipeline = opts.pipeline_id ?? (this.sql.exec(`SELECT id FROM pipelines ORDER BY position LIMIT 1`).toArray()[0]?.id as string);
+    const currencies = this.rows(`SELECT currency, count(*) AS n FROM deals WHERE deleted_at IS NULL GROUP BY currency ORDER BY n DESC`);
+    const currency = opts.currency ?? (currencies[0]?.currency as string) ?? "USD";
+    const ownerSql = opts.owner_id ? "AND d.owner_id = ?" : "";
+    const ownerArg = opts.owner_id ? [opts.owner_id] : [];
+    const month = (offset: number) => {
+      const d = new Date(now);
+      d.setUTCDate(1);
+      d.setUTCMonth(d.getUTCMonth() + offset);
+      return d.toISOString().slice(0, 7);
+    };
+    const by_stage = this.rows(
+      `SELECT s.id, s.name, s.kind, s.probability, count(d.id) AS count,
+         coalesce(sum(CASE WHEN d.currency = ? THEN d.amount_minor END), 0) AS amount,
+         coalesce(sum(CASE WHEN d.currency = ? THEN d.amount_minor * s.probability / 100.0 END), 0) AS weighted
+       FROM stages s LEFT JOIN deals d ON d.stage_id = s.id AND d.deleted_at IS NULL ${ownerSql}
+       WHERE s.pipeline_id = ? GROUP BY s.id ORDER BY s.position`,
+      currency, currency, ...ownerArg, pipeline,
+    );
+    const forecastRows = this.rows(
+      `SELECT substr(d.close_date, 1, 7) AS month, count(*) AS count, coalesce(sum(d.amount_minor), 0) AS amount,
+         coalesce(sum(d.amount_minor * s.probability / 100.0), 0) AS weighted
+       FROM deals d JOIN stages s ON s.id = d.stage_id
+       WHERE d.deleted_at IS NULL AND s.kind = 'open' AND d.currency = ? AND d.pipeline_id = ? AND d.close_date IS NOT NULL
+         AND substr(d.close_date, 1, 7) BETWEEN ? AND ? ${ownerSql}
+       GROUP BY month`,
+      currency, pipeline, month(0), month(5), ...ownerArg,
+    );
+    const wonRows = this.rows(
+      `SELECT strftime('%Y-%m', d.closed_at / 1000, 'unixepoch') AS month, count(*) AS count, coalesce(sum(d.amount_minor), 0) AS amount
+       FROM deals d JOIN stages s ON s.id = d.stage_id
+       WHERE d.deleted_at IS NULL AND s.kind = 'won' AND d.currency = ? AND d.pipeline_id = ? AND d.closed_at >= ? ${ownerSql}
+       GROUP BY month`,
+      currency, pipeline, Date.parse(`${month(-5)}-01T00:00:00Z`), ...ownerArg,
+    );
+    const since = now - 90 * DAY;
+    const outcome = this.sql
+      .exec(
+        `SELECT sum(s.kind = 'won') AS won, sum(s.kind = 'lost') AS lost,
+           avg(CASE WHEN s.kind = 'won' AND d.currency = ? THEN d.amount_minor END) AS avg_won,
+           avg(CASE WHEN s.kind = 'won' THEN (d.closed_at - d.created_at) / 86400000.0 END) AS avg_cycle_days
+         FROM deals d JOIN stages s ON s.id = d.stage_id
+         WHERE d.deleted_at IS NULL AND d.pipeline_id = ? AND s.kind <> 'open' AND d.closed_at >= ? ${ownerSql}`,
+        currency, pipeline, since, ...ownerArg,
+      )
+      .one();
+    const activity = this.rows(
+      `SELECT date(occurred_at / 1000, 'unixepoch') AS day, type, count(*) AS count FROM activities
+       WHERE deleted_at IS NULL AND type <> 'system' AND occurred_at >= ? ${opts.owner_id ? "AND actor_id = ?" : ""}
+       GROUP BY day, type ORDER BY day`,
+      now - 30 * DAY, ...ownerArg,
+    );
+    const at_risk = this.rows(`${SELECT.deals} WHERE t.deleted_at IS NULL AND s.kind = 'open' AND t.pipeline_id = ? ${opts.owner_id ? "AND t.owner_id = ?" : ""} ORDER BY t.amount_minor DESC LIMIT 200`, pipeline, ...ownerArg);
+    const won = Number(outcome.won ?? 0);
+    const lost = Number(outcome.lost ?? 0);
+    return {
+      currency,
+      currencies: currencies.map((c) => c.currency),
+      pipeline_id: pipeline,
+      by_stage,
+      forecast: Array.from({ length: 6 }, (_, i) => month(i)).map((m) => forecastRows.find((r) => r.month === m) ?? { month: m, count: 0, amount: 0, weighted: 0 }),
+      won_by_month: Array.from({ length: 6 }, (_, i) => month(i - 5)).map((m) => wonRows.find((r) => r.month === m) ?? { month: m, count: 0, amount: 0 }),
+      win_rate: { won, lost, rate: won + lost ? won / (won + lost) : null, avg_won: outcome.avg_won, avg_cycle_days: outcome.avg_cycle_days },
+      activity,
+      open_deals: at_risk,
+    };
   }
 
   private workspaceId(): string | null {
