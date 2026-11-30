@@ -6,7 +6,7 @@ import { RecordPicker } from "../components/RecordForms";
 import { useWorkspace } from "../components/Shell";
 import { Timeline } from "../components/Timeline";
 import { CatchMeUp, CompanyWebsite, DealHealth, Suggestions } from "../components/Intel";
-import { Button, Card, Dialog, EmptyState, Field, Input, QueryError, Skeleton, SkeletonCard, Textarea, TypeToConfirm, useConfirm, useToast } from "../components/ui";
+import { Button, Card, cx, Dialog, EmptyState, Field, Input, openRowLink, QueryError, ROW_LINK, Skeleton, SkeletonCard, Textarea, TypeToConfirm, useConfirm, useToast } from "../components/ui";
 import { api, ApiError, type FieldDef, type Rec } from "../lib/api";
 import { date, initials, money, personName, recordTitle, relative, TYPE_LABEL } from "../lib/format";
 import { invalidateConfig, invalidateRecords, useFields, useMembers, useObjects, usePipelines } from "../lib/hooks";
@@ -405,7 +405,7 @@ function RelatedList({
       ) : (
         <ul className="space-y-2">
           {items.map((x) => (
-            <li key={x.id} className="text-sm">
+            <li key={x.id} onClick={openRowLink} className={cx("rounded text-sm hover:bg-surface-2/50", ROW_LINK)}>
               <Link to="/w/$wid/$type/$id" params={{ wid, type, id: x.id }} className="font-medium hover:underline">
                 {label(x)}
               </Link>

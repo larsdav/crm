@@ -398,9 +398,16 @@ const BASE = process.env.E2E_BASE || "http://localhost:5173";
     const row = page.getByRole("row", { name: /Rochester Dental Clinic/ }).first();
     await row.waitFor();
     await page.screenshot({ path: `${OUT}/14-find-companies.png` });
+    // Clicking a row that isn't in the CRM yet ticks it; clicking again unticks it.
+    const tick = row.getByRole("checkbox");
+    await row.getByRole("cell").nth(1).click();
+    if (!(await tick.isChecked())) throw new Error("row click didn't select the listing");
+    await row.getByRole("cell").nth(1).click();
+    if (await tick.isChecked()) throw new Error("second row click didn't unselect the listing");
     await row.getByRole("button", { name: "Add" }).click();
     await page.getByText("1 added to your CRM").waitFor();
-    await row.getByText("In CRM").click();
+    // Once it's in the CRM, the whole row opens the company.
+    await row.getByRole("cell").nth(1).click();
     await page.getByRole("heading", { name: "Rochester Dental Clinic" }).waitFor();
     await page.getByText("Dental clinic").first().waitFor();
     await page.getByText(/\(507\) \d{3}-\d{4}/).first().waitFor();

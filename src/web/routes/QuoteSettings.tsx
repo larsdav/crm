@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type FormEvent, useEffect, useState } from "react";
 import type { QuoteSettings } from "../../shared/quotes";
 import { useWorkspace } from "../components/Shell";
-import { Badge, Button, Card, Dialog, Field, FieldAction, Input, QueryError, Select, Skeleton, SkeletonList, Textarea, useConfirm, useToast } from "../components/ui";
+import { Badge, Button, Card, cx, Dialog, Field, FieldAction, Input, QueryError, ROW_LINK, Select, Skeleton, SkeletonList, Textarea, useConfirm, useToast } from "../components/ui";
 import { api } from "../lib/api";
 import { money } from "../lib/format";
 import { MoneyInput } from "../components/MoneyInput";
@@ -54,7 +54,12 @@ export function ProductsCard() {
       {list.data?.length ? (
         <ul className="mb-4 divide-y divide-border">
           {list.data.map((p) => (
-            <li key={p.id} className="flex flex-wrap items-center gap-3 py-2 text-sm">
+            <li
+              key={p.id}
+              // Clicking the product (not one of its buttons) opens it for editing.
+              onClick={(e) => !(e.target as HTMLElement).closest("button, a, input") && !window.getSelection()?.toString() && setEditing(p)}
+              className={cx("flex flex-wrap items-center gap-3 rounded py-2 text-sm hover:bg-surface-2/50", ROW_LINK)}
+            >
               <span className="min-w-40 flex-1">
                 {p.name} {p.sku && <span className="text-xs text-muted">({p.sku})</span>} {!p.active && <Badge>Archived</Badge>}
               </span>

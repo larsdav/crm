@@ -4,7 +4,7 @@ import { Link } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { formatPhone } from "../../shared/directory";
 import { useWorkspace } from "../components/Shell";
-import { Badge, Button, EmptyState, Input, QueryError, Select, Skeleton, useToast } from "../components/ui";
+import { Badge, Button, cx, EmptyState, Input, openRowLink, QueryError, ROW_LINK, Select, Skeleton, useToast } from "../components/ui";
 import { api } from "../lib/api";
 import { useDebouncedState } from "./ListPage";
 
@@ -169,7 +169,16 @@ export function FindCompaniesPage() {
             </thead>
             <tbody>
               {items.map((x) => (
-                <tr key={x.id} className="border-t border-border align-top hover:bg-surface-2/50">
+                <tr
+                  key={x.id}
+                  // In the CRM: the row opens the company. Not yet: the row ticks its checkbox.
+                  onClick={(e) => {
+                    if (x.company_id) return openRowLink(e);
+                    if (!canEdit || (e.target as HTMLElement).closest("a, button, input, label") || window.getSelection()?.toString()) return;
+                    toggle(x.id);
+                  }}
+                  className={cx("border-t border-border align-top hover:bg-surface-2/50", (x.company_id || canEdit) && ROW_LINK, selected.has(x.id) && "bg-accent-soft/40")}
+                >
                   <td className="px-3 py-2">
                     {canEdit && !x.company_id && <input type="checkbox" aria-label={`Select ${x.name}`} checked={selected.has(x.id)} onChange={() => toggle(x.id)} />}
                   </td>
@@ -198,7 +207,7 @@ export function FindCompaniesPage() {
                   </td>
                   <td className="whitespace-nowrap px-3 py-2 text-right">
                     {x.company_id ? (
-                      <Link to="/w/$wid/$type/$id" params={{ wid, type: "companies", id: x.company_id }} className="hover:underline">
+                      <Link to="/w/$wid/$type/$id" params={{ wid, type: "companies", id: x.company_id }} className="hover:underline" data-row-link>
                         <Badge tone="success">In CRM</Badge>
                       </Link>
                     ) : (

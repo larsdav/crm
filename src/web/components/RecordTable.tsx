@@ -1,10 +1,10 @@
 import { useInfiniteQuery } from "@tanstack/react-query";
-import { Link, useNavigate } from "@tanstack/react-router";
+import { Link } from "@tanstack/react-router";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { type ReactNode, useEffect, useRef } from "react";
 import type { Rec } from "../lib/api";
 import { listQuery } from "../lib/queries";
-import { Button, cx, EmptyState, QueryError, Skeleton, Spinner } from "./ui";
+import { Button, cx, EmptyState, openRowLink, QueryError, ROW_LINK, Skeleton, Spinner } from "./ui";
 
 export interface Column {
   key: string;
@@ -32,7 +32,6 @@ export function RecordTable({
   linkTo?: (r: Rec) => { type: string; id: string };
   empty: ReactNode;
 }) {
-  const navigate = useNavigate();
   const query = useInfiniteQuery({ ...listQuery(wid, type, params), placeholderData: (prev) => prev });
   const rows = query.data?.pages.flatMap((p) => p.items) ?? [];
   const parentRef = useRef<HTMLDivElement>(null);
@@ -101,15 +100,8 @@ export function RecordTable({
               key={r.id}
               role="row"
               aria-rowindex={vi.index + 2}
-              className={cx("absolute left-0 grid w-full items-center border-b border-border px-4 text-sm hover:bg-surface", target && "cursor-pointer")}
-              // The whole row opens the record, not just the name. Links, buttons and
-              // text selections inside the row keep their own behaviour.
-              onClick={(e) => {
-                if (!target || (e.target as HTMLElement).closest("a, button, input, select, textarea, label")) return;
-                if (window.getSelection()?.toString()) return;
-                if (e.metaKey || e.ctrlKey) window.open(`/w/${wid}/${target.type}/${target.id}`, "_blank");
-                else navigate({ to: "/w/$wid/$type/$id", params: { wid, ...target } });
-              }}
+              className={cx("absolute left-0 grid w-full items-center border-b border-border px-4 text-sm hover:bg-surface", target && ROW_LINK)}
+              onClick={target ? openRowLink : undefined}
               style={{ gridTemplateColumns: template, height: vi.size, transform: `translateY(${vi.start}px)` }}
             >
               {columns.map((c, i) => (

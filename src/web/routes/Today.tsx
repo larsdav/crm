@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useWorkspace } from "../components/Shell";
-import { Badge, Button, Card, EmptyState, QueryError, SkeletonCard, useToast } from "../components/ui";
+import { Badge, Button, Card, cx, EmptyState, openRowLink, QueryError, ROW_LINK, SkeletonCard, useToast } from "../components/ui";
 import { api, type Rec } from "../lib/api";
 import { date, money, relative } from "../lib/format";
 import { invalidateRecords } from "../lib/hooks";
@@ -114,7 +114,7 @@ function DealCard({ title, deals, wid, hint }: { title: string; deals: Rec[]; wi
       ) : (
         <ul className="divide-y divide-border">
           {deals.map((d) => (
-            <li key={d.id} className="flex items-center justify-between gap-2 py-2 text-sm">
+            <li key={d.id} onClick={openRowLink} className={cx("flex items-center justify-between gap-2 py-2 text-sm hover:bg-surface-2/50", ROW_LINK)}>
               <div className="min-w-0">
                 <Link to="/w/$wid/$type/$id" params={{ wid, type: "deals", id: d.id }} className="block truncate font-medium hover:underline">
                   {String(d.name)}

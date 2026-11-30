@@ -4,7 +4,7 @@ import { useState } from "react";
 import { dealSignals } from "../../shared/health";
 import { BarChart } from "../components/BarChart";
 import { useWorkspace } from "../components/Shell";
-import { Badge, Card, cx, EmptyState, QueryError, Select, Skeleton, SkeletonCard } from "../components/ui";
+import { Badge, Card, cx, EmptyState, openRowLink, QueryError, ROW_LINK, Select, Skeleton, SkeletonCard } from "../components/ui";
 import { api, type Rec } from "../lib/api";
 import { money } from "../lib/format";
 import { useMembers, usePipelines } from "../lib/hooks";
@@ -153,7 +153,7 @@ export function DashboardPage() {
             ) : (
               <ul className="divide-y divide-border">
                 {attention.slice(0, 25).map(({ deal, signals }) => (
-                  <li key={deal.id} className="flex flex-wrap items-center gap-2 py-2 text-sm">
+                  <li key={deal.id} onClick={openRowLink} className={cx("flex flex-wrap items-center gap-2 py-2 text-sm hover:bg-surface-2/50", ROW_LINK)}>
                     <Link to="/w/$wid/$type/$id" params={{ wid, type: "deals", id: deal.id }} className="min-w-0 flex-1 truncate font-medium hover:underline">
                       {String(deal.name)}
                     </Link>

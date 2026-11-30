@@ -2,7 +2,7 @@ import { useMutation } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import type { QuoteStatus } from "../../shared/quotes";
 import { useWorkspace } from "../components/Shell";
-import { Badge, Button, Card, useToast } from "../components/ui";
+import { Badge, Button, Card, cx, openRowLink, ROW_LINK, useToast } from "../components/ui";
 import { api, type Rec } from "../lib/api";
 import { money } from "../lib/format";
 
@@ -38,7 +38,7 @@ export function DealQuotes({ wid, deal, items }: { wid: string; deal: Rec; items
       ) : (
         <ul className="space-y-2">
           {items.map((x) => (
-            <li key={x.id} className="flex items-center gap-2 text-sm">
+            <li key={x.id} onClick={openRowLink} className={cx("flex items-center gap-2 rounded text-sm hover:bg-surface-2/50", ROW_LINK)}>
               <Link to="/w/$wid/quotes/$qid" params={{ wid, qid: x.id }} className="font-medium hover:underline">
                 Q-{String(x.number)}
               </Link>

@@ -1,5 +1,6 @@
 import {
   type ButtonHTMLAttributes,
+  type MouseEvent,
   type ComponentProps,
   createContext,
   type ReactNode,
@@ -14,6 +15,23 @@ import {
 
 const cx = (...c: (string | false | null | undefined)[]) => c.filter(Boolean).join(" ");
 export { cx };
+
+/**
+ * Makes a whole row open its main link (one marked data-row-link, else the
+ * first link in it), not just the
+ * link text. Links, buttons, inputs and text selections inside the row keep
+ * their own behaviour; Ctrl/Cmd-click opens a new tab. Keyboard users still
+ * tab to the real link, so this adds no extra tab stops.
+ */
+export const ROW_LINK = "cursor-pointer";
+export function openRowLink(e: MouseEvent<HTMLElement>) {
+  if ((e.target as HTMLElement).closest("a, button, input, select, textarea, label, summary, [role=button], [contenteditable=true]")) return;
+  if (window.getSelection()?.toString()) return;
+  const a = e.currentTarget.querySelector<HTMLAnchorElement>("a[data-row-link]") ?? e.currentTarget.querySelector<HTMLAnchorElement>("a[href]");
+  if (!a) return;
+  if (e.metaKey || e.ctrlKey) window.open(a.href, "_blank", "noopener");
+  else a.click();
+}
 
 type Variant = "primary" | "secondary" | "ghost" | "danger";
 const VARIANTS: Record<Variant, string> = {
