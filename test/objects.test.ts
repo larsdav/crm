@@ -173,3 +173,65 @@ describe("custom objects", () => {
     expect(last).toBe(422);
   });
 });
+
+describe("custom objects: import, automations, search labels", () => {
+  let props: string;
+  let other: string;
+  let wid2: string;
+  const w2 = (p: string) => `/w/${wid2}${p}`;
+  beforeAll(async () => {
+    wid2 = await createWorkspace(owner, "Custom objects 2");
+    props = (await api(w2("/objects"), { body: { singular: "Property", plural: "Properties", links: { companies: true } }, session: owner })).json.id;
+    other = (await api(w2("/objects"), { body: { singular: "Ticket", plural: "Tickets" }, session: owner })).json.id;
+    await api(w2("/fields"), { body: { object_type: props, label: "Square feet", type: "number" }, session: owner });
+    await api(w2("/fields"), { body: { object_type: props, label: "Status", type: "select", options: ["Listed", "Sold"] }, session: owner });
+    await api(w2("/fields"), { body: { object_type: props, label: "Listed on", type: "date" }, session: owner });
+    await api(w2("/fields"), { body: { object_type: props, label: "Pool", type: "checkbox" }, session: owner });
+  });
+
+  it("imports CSV rows into a custom object, converting values and linking companies", async () => {
+    expect((await api(w2("/import/records"), { body: { rows: [{ name: "x" }] }, session: owner })).status).toBe(422);
+    const r = await api(w2(`/import/records?object_id=${props}`), {
+      body: {
+        rows: [
+          { name: "12 Elm St", company: "Elm Holdings", "custom.square_feet": "1,200", "custom.status": "sold", "custom.listed_on": "2026-03-01", "custom.pool": "yes" },
+          { name: "9 Oak Ave", "custom.square_feet": "lots" },
+          { name: "", "custom.status": "Listed" },
+        ],
+      },
+      session: owner,
+    });
+    expect(r.status).toBe(200);
+    expect(r.json.created).toBe(1);
+    expect(r.json.skipped.map((s: any) => s.index)).toEqual([1, 2]);
+    const rec = (await api(w2(`/records?object_id=${props}`), { session: owner })).json.items[0];
+    expect(rec).toMatchObject({ name: "12 Elm St", company_name: "Elm Holdings", custom: { square_feet: 1200, status: "Sold", listed_on: "2026-03-01", pool: true } });
+  });
+
+  it("runs automations when a record of that custom object is created", async () => {
+    const auto = await api(w2("/automations"), {
+      body: {
+        name: "New property follow-up",
+        trigger: { type: "record_created", object_type: "records", object_id: props },
+        actions: [{ type: "create_task", title: "Photograph {{name}}", due_in_days: 2, assign_to: "unassigned" }],
+      },
+      session: owner,
+    });
+    expect(auto.status).toBe(201);
+    const prop = (await api(w2("/records"), { body: { object_id: props, name: "77 Pine Rd" }, session: owner })).json;
+    await api(w2("/records"), { body: { object_id: other, name: "Ticket that must not trigger" }, session: owner });
+    let tasks: any[] = [];
+    for (let i = 0; i < 50 && !tasks.length; i++) {
+      await new Promise((r) => setTimeout(r, 100));
+      tasks = (await api(w2(`/records/${prop.id}`), { session: owner })).json.related.tasks;
+    }
+    expect(tasks.map((t: any) => t.title)).toEqual(["Photograph 77 Pine Rd"]);
+    const all = (await api(w2("/tasks?status=all"), { session: owner })).json.items.map((t: any) => t.title);
+    expect(all.filter((t: string) => t.startsWith("Photograph"))).toEqual(["Photograph 77 Pine Rd"]);
+  });
+
+  it("labels search results with the custom object's name", async () => {
+    const hits = (await api(w2("/search?q=pine"), { session: owner })).json.items;
+    expect(hits.find((h: any) => h.object_type === "records")).toMatchObject({ title: "77 Pine Rd", kind: "Property" });
+  });
+});

@@ -485,11 +485,26 @@ function CustomFields() {
 function Import() {
   const { wid } = useWorkspace();
   const qc = useQueryClient();
-  const [type, setType] = useState<"people" | "companies">("people");
+  // "people", "companies", or "records:<custom object id>"
+  const [type, setType] = useState<string>("people");
   const [rows, setRows] = useState<string[][] | null>(null);
   const [mapping, setMapping] = useState<string[]>([]);
   const [result, setResult] = useState<{ created: number; skipped: { index: number; reason: string }[] } | null>(null);
-  const fields = IMPORT_FIELDS[type];
+  const objects = useObjects(wid);
+  const allFields = useFields(wid);
+  const objectId = type.startsWith("records:") ? type.slice(8) : null;
+  const objectDef = objects.data?.find((o) => o.id === objectId);
+  const fields: readonly { key: string; label: string; aliases: readonly string[] }[] = objectId
+    ? [
+        { key: "name", label: "Name", aliases: ["name", "title", `${objectDef?.singular.toLowerCase() ?? ""} name`] },
+        ...(objectDef?.link_companies ? [{ key: "company", label: "Company name", aliases: ["company", "company name", "organization", "account"] }] : []),
+        ...(allFields.data ?? [])
+          .filter((f) => f.object_type === objectId)
+          .map((f) => ({ key: `custom.${f.key}`, label: f.label, aliases: [f.label.toLowerCase(), f.key.replace(/_/g, " ")] })),
+      ]
+    : IMPORT_FIELDS[type as "people" | "companies"];
+  const required = type === "people" ? "first_name" : "name";
+  const many = objectDef?.plural.toLowerCase() ?? TYPE_LABEL[type]?.many.toLowerCase() ?? "records";
 
   const onFile = async (file: File | undefined) => {
     setResult(null);
@@ -506,7 +521,8 @@ function Import() {
       let created = 0;
       const skipped: { index: number; reason: string }[] = [];
       for (let i = 0; i < data.length; i += 1000) {
-        const res = await api<{ created: number; skipped: { index: number; reason: string }[] }>(`/w/${wid}/import/${type}`, {
+        const path = objectId ? `/w/${wid}/import/records?object_id=${objectId}` : `/w/${wid}/import/${type}`;
+        const res = await api<{ created: number; skipped: { index: number; reason: string }[] }>(path, {
           body: { rows: data.slice(i, i + 1000) },
         });
         created += res.created;
@@ -526,9 +542,14 @@ function Import() {
       <div className="flex flex-wrap items-end gap-2">
         <Field label="Import">
           {(p) => (
-            <Select {...p} value={type} onChange={(e) => { setType(e.target.value as "people" | "companies"); setRows(null); }}>
+            <Select {...p} value={type} onChange={(e) => { setType(e.target.value); setRows(null); }}>
               <option value="people">People</option>
               <option value="companies">Companies</option>
+              {objects.data?.map((o) => (
+                <option key={o.id} value={`records:${o.id}`}>
+                  {o.plural}
+                </option>
+              ))}
             </Select>
           )}
         </Field>
@@ -553,7 +574,7 @@ function Import() {
             ))}
           </div>
           <Button variant="primary" loading={run.isPending} onClick={() => run.mutate()}
-            disabled={!mapping.includes(type === "people" ? "first_name" : "name")}>
+            disabled={!mapping.includes(required)}>
             Import {rows.length - 1} rows
           </Button>
           {run.error && <p className="text-sm text-danger">{run.error instanceof ApiError ? run.error.message : "Import failed"}</p>}
@@ -561,7 +582,7 @@ function Import() {
       )}
       {result && (
         <div className="mt-4 text-sm" role="status">
-          <p>Imported {result.created} {TYPE_LABEL[type].many.toLowerCase()}.</p>
+          <p>Imported {result.created} {many}.</p>
           {result.skipped.length > 0 && (
             <details className="mt-1">
               <summary className="cursor-pointer text-muted">{result.skipped.length} rows skipped</summary>

@@ -12,6 +12,7 @@ import {
   pipelineInput,
   personInput,
   companyInput,
+  recordInput,
 } from "../../shared/schema";
 import { type AppEnv, type Ctx, jsonBody, parse, requireRole, workspaceStub } from "../lib/context";
 import { AppError } from "../lib/errors";
@@ -115,16 +116,32 @@ crm.get("/audit", async (c) => {
 crm.post("/import/:type", async (c) => {
   requireRole(c, "member");
   const type = c.req.param("type");
-  if (type !== "people" && type !== "companies") throw new AppError("bad_request", "Import supports people and companies");
+  if (type !== "people" && type !== "companies" && type !== "records") throw new AppError("bad_request", "Import supports people, companies and custom objects");
   const { rows } = parse(importInput, await jsonBody(c, 5_000_000));
-  const schema = type === "people" ? personInput : companyInput;
+  // Custom objects: rows go into the object named by ?object_id=; custom field columns are "custom.<key>".
+  const objectId = type === "records" ? (c.req.query("object_id") ?? "") : null;
+  if (type === "records") {
+    const def = ((await stub(c).objectDefs()) as { id: string; link_companies: number }[]).find((o) => o.id === objectId);
+    if (!def) throw new AppError("validation", "Choose which custom object to import into");
+    if (!def.link_companies) rows.forEach((r) => delete (r as Record<string, unknown>).company);
+  }
+  const schema = type === "people" ? personInput : type === "companies" ? companyInput : recordInput;
   const valid: { index: number; data: Record<string, unknown>; company_name?: string | null }[] = [];
   const skipped: { index: number; reason: string }[] = [];
   rows.forEach((raw, index) => {
     const { company: companyName, ...rest } = raw as Record<string, unknown>;
-    const cleaned = Object.fromEntries(
-      Object.entries(rest).map(([k, v]) => [k, typeof v === "string" ? v.trim() : v]),
+    const cleaned: Record<string, unknown> = Object.fromEntries(
+      Object.entries(rest).filter(([k]) => !k.startsWith("custom.")).map(([k, v]) => [k, typeof v === "string" ? v.trim() : v]),
     );
+    if (type === "records") {
+      cleaned.object_id = objectId;
+      const custom = Object.fromEntries(
+        Object.entries(rest)
+          .filter(([k, v]) => k.startsWith("custom.") && typeof v === "string" && v.trim() !== "")
+          .map(([k, v]) => [k.slice(7), String(v).trim()]),
+      );
+      if (Object.keys(custom).length) cleaned.custom = custom;
+    }
     const r = schema.safeParse(cleaned);
     if (!r.success) skipped.push({ index, reason: r.error.issues[0]?.message ?? "Invalid row" });
     else valid.push({ index, data: r.data, company_name: typeof companyName === "string" ? companyName.trim() || null : null });

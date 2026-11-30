@@ -239,7 +239,12 @@ export const webhookInput = z.object({
 });
 
 const automationTrigger = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("record_created"), object_type: z.enum(["people", "companies", "deals"]) }),
+  z.object({
+    type: z.literal("record_created"),
+    object_type: z.enum(["people", "companies", "deals", "records"]),
+    /** With object_type "records": which custom object. */
+    object_id: id.optional(),
+  }),
   z.object({ type: z.literal("stage_changed"), stage_id: id }),
   z.object({ type: z.literal("deal_won") }),
   z.object({ type: z.literal("deal_lost") }),

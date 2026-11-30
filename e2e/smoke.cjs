@@ -329,6 +329,16 @@ const BASE = process.env.E2E_BASE || "http://localhost:5173";
     await pb.getByLabel("Unit price").fill("480");
     await pb.getByRole("button", { name: "Add product" }).click();
     await pb.getByText("$480.00").waitFor();
+    // Edit in a dialog, then put the price back for the quote below.
+    await pb.getByRole("button", { name: "Edit" }).first().click();
+    await page.getByRole("dialog").getByLabel("Unit price").fill("500");
+    await page.getByRole("dialog").getByLabel("Description").fill("Per user, per year");
+    await page.getByRole("button", { name: "Save product" }).click();
+    await pb.getByText("$500.00").waitFor();
+    await pb.getByRole("button", { name: "Edit" }).first().click();
+    await page.getByRole("dialog").getByLabel("Unit price").fill("480");
+    await page.getByRole("button", { name: "Save product" }).click();
+    await pb.getByText("$480.00").waitFor();
 
     await page.getByRole("link", { name: "Deals" }).first().click();
     await page.getByRole("link", { name: "Globex pilot" }).first().click();

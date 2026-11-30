@@ -315,7 +315,8 @@ export class WorkspaceDO extends DurableObject<Env> {
                                      ORDER BY CASE l.object_type WHEN 'deals' THEN 0 WHEN 'people' THEN 1 ELSE 2 END LIMIT 1)
              WHEN 'tasks' THEN (SELECT t.related_type || ':' || t.related_id FROM tasks t WHERE t.id = k.object_id AND t.related_id IS NOT NULL)
              ELSE k.object_type || ':' || k.object_id
-           END AS target
+           END AS target,
+           CASE k.object_type WHEN 'records' THEN (SELECT o.singular FROM records r JOIN object_defs o ON o.id = r.object_id WHERE r.id = k.object_id) END AS kind
          FROM search JOIN search_keys k ON k.rowid = search.rowid
          WHERE search MATCH ? ORDER BY bm25(search, 5.0, 1.0) LIMIT ?`,
         match,
@@ -842,7 +843,7 @@ export class WorkspaceDO extends DurableObject<Env> {
 
   /** Bulk import with dedupe. Duplicates (same email/domain) are skipped and reported. */
   async importRows(
-    type: "people" | "companies",
+    type: "people" | "companies" | "records",
     rows: { index: number; data: Values; company_name?: string | null }[],
     actor: Actor,
   ): Promise<{ created: number; skipped: { index: number; reason: string }[] }> {
@@ -852,7 +853,8 @@ export class WorkspaceDO extends DurableObject<Env> {
       for (const row of rows) {
         try {
           const data = { ...row.data };
-          if (type === "people" && row.company_name && !data.company_id) {
+          if (type === "records" && data.custom) data.custom = this.coerceCustom(data.object_id as string, data.custom as Values);
+          if ((type === "people" || type === "records") && row.company_name && !data.company_id) {
             data.company_id = this.findOrCreateCompanyByName(row.company_name, actor);
           }
           this.insertRecord(type, data, actor);
@@ -1148,6 +1150,8 @@ export class WorkspaceDO extends DurableObject<Env> {
         }
       }
       for (const a of autos) {
+        // Never act retroactively on things that happened before the automation existed.
+        if ((e.at as number) < (a.created_at as number)) continue;
         if (!automationMatches(a.trigger as AutomationTrigger, e)) continue;
         ((a.delay_minutes as number) > 0 ? delayed : immediate).push([a, e]);
       }
@@ -2272,7 +2276,7 @@ export class WorkspaceDO extends DurableObject<Env> {
       now,
       now,
     );
-    this.event("created", type, id, actor.id);
+    this.event("created", type, id, actor.id, type === "records" ? { object_id: values.object_id } : {});
     this.index(type, id);
     return id;
   }
@@ -2350,6 +2354,41 @@ export class WorkspaceDO extends DurableObject<Env> {
     };
     if (type === "people") check("email", "email");
     if (type === "companies") check("domain", "domain");
+  }
+
+  /** Turn CSV text into typed custom-field values ("1,200" -> 1200, "yes" -> true, "build" -> "Build"). */
+  private coerceCustom(scope: string, custom: Values): Values {
+    const defs = new Map(this.rows(`SELECT * FROM field_defs WHERE object_type = ?`, scope).map((d) => [d.key as string, d]));
+    const out: Values = {};
+    for (const [k, raw] of Object.entries(custom)) {
+      const def = defs.get(k);
+      const v = typeof raw === "string" ? raw.trim() : raw;
+      if (!def || v === "" || v == null) {
+        out[k] = v;
+        continue;
+      }
+      switch (def.type) {
+        case "number": {
+          const n = Number(String(v).replace(/[,$\s]/g, ""));
+          out[k] = Number.isFinite(n) ? n : v;
+          break;
+        }
+        case "checkbox":
+          out[k] = /^(true|yes|y|1|x)$/i.test(String(v)) ? true : /^(false|no|n|0)$/i.test(String(v)) ? false : v;
+          break;
+        case "date": {
+          const t = Date.parse(String(v));
+          out[k] = /^\d{4}-\d{2}-\d{2}$/.test(String(v)) ? String(v) : Number.isFinite(t) ? new Date(t).toISOString().slice(0, 10) : v;
+          break;
+        }
+        case "select":
+          out[k] = (def.options as unknown as string[]).find((o) => o.toLowerCase() === String(v).toLowerCase()) ?? v;
+          break;
+        default:
+          out[k] = v;
+      }
+    }
+    return out;
   }
 
   /** `scope` is a core object type or a custom object's id. */
@@ -2522,7 +2561,8 @@ export class WorkspaceDO extends DurableObject<Env> {
 function automationMatches(t: AutomationTrigger, e: Row): boolean {
   switch (t.type) {
     case "record_created":
-      return e.type === "created" && e.object_type === t.object_type;
+      if (e.type !== "created" || e.object_type !== t.object_type) return false;
+      return t.object_type !== "records" || !t.object_id || JSON.parse(e.data as string).object_id === t.object_id;
     case "stage_changed":
       return e.type === "stage_changed" && JSON.parse(e.data as string).to === t.stage_id;
     case "deal_won":

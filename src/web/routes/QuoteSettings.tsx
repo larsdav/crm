@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type FormEvent, useEffect, useState } from "react";
 import type { QuoteSettings } from "../../shared/quotes";
 import { useWorkspace } from "../components/Shell";
-import { Badge, Button, Card, Field, Input, Select, Textarea, useToast } from "../components/ui";
+import { Badge, Button, Card, Dialog, Field, Input, Select, Textarea, useToast } from "../components/ui";
 import { api } from "../lib/api";
 import { money } from "../lib/format";
 import type { Product } from "./Quote";
@@ -42,6 +42,7 @@ export function ProductsCard() {
     mutationFn: (id: string) => api(`/w/${wid}/products/${id}`, { method: "DELETE" }),
     onSuccess: refresh,
   });
+  const [editing, setEditing] = useState<Product | null>(null);
   return (
     <Card title="Price book">
       <p className="mb-3 text-sm text-muted">Products and services reps can add to quotes. Changing a price never changes quotes already made.</p>
@@ -53,15 +54,8 @@ export function ProductsCard() {
                 {p.name} {p.sku && <span className="text-xs text-muted">({p.sku})</span>} {!p.active && <Badge>Archived</Badge>}
               </span>
               <span className="tabular-nums">{money(p.unit_price_minor, p.currency)}</span>
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() => {
-                  const v = prompt(`New price for ${p.name} (${p.currency})`, (p.unit_price_minor / 100).toFixed(2));
-                  if (v !== null && Number.isFinite(parseFloat(v))) save.mutate({ ...p, unit_price_minor: Math.round(parseFloat(v) * 100) });
-                }}
-              >
-                Change price
+              <Button size="sm" variant="ghost" onClick={() => setEditing(p)}>
+                Edit
               </Button>
               <Button size="sm" variant="ghost" onClick={() => save.mutate({ ...p, active: p.active ? 0 : 1 })}>
                 {p.active ? "Archive" : "Restore"}
@@ -98,6 +92,15 @@ export function ProductsCard() {
           Add product
         </Button>
       </form>
+      {editing && (
+        <EditProduct
+          product={editing}
+          onClose={() => setEditing(null)}
+          onSave={(p) => save.mutateAsync(p).then(() => setEditing(null))}
+          pending={save.isPending}
+          error={save.error?.message}
+        />
+      )}
     </Card>
   );
 }
@@ -159,5 +162,64 @@ export function QuoteSettingsCard() {
         </div>
       </form>
     </Card>
+  );
+}
+
+function EditProduct({
+  product,
+  onClose,
+  onSave,
+  pending,
+  error,
+}: {
+  product: Product;
+  onClose: () => void;
+  onSave: (p: Product) => Promise<unknown>;
+  pending: boolean;
+  error?: string;
+}) {
+  const [name, setName] = useState(product.name);
+  const [sku, setSku] = useState(product.sku ?? "");
+  const [description, setDescription] = useState(product.description ?? "");
+  const [price, setPrice] = useState((product.unit_price_minor / 100).toFixed(2));
+  const [currency, setCurrency] = useState(product.currency);
+  const valid = name.trim() && price !== "" && Number.isFinite(parseFloat(price)) && parseFloat(price) >= 0;
+  return (
+    <Dialog open onClose={onClose} title={`Edit ${product.name}`}>
+      <form
+        className="space-y-3"
+        onSubmit={(e: FormEvent) => {
+          e.preventDefault();
+          if (valid)
+            onSave({ ...product, name: name.trim(), sku: sku.trim() || null, description: description.trim() || null, unit_price_minor: Math.round(parseFloat(price) * 100), currency }).catch(() => undefined);
+        }}
+      >
+        <Field label="Product">{(p) => <Input {...p} autoFocus value={name} onChange={(e) => setName(e.target.value)} />}</Field>
+        <div className="grid grid-cols-3 gap-3">
+          <Field label="SKU">{(p) => <Input {...p} value={sku} onChange={(e) => setSku(e.target.value)} />}</Field>
+          <Field label="Unit price">{(p) => <Input {...p} type="number" min="0" step="0.01" inputMode="decimal" value={price} onChange={(e) => setPrice(e.target.value)} />}</Field>
+          <Field label="Currency">
+            {(p) => (
+              <Select {...p} value={currency} onChange={(e) => setCurrency(e.target.value)}>
+                {CURRENCIES.map((c) => (
+                  <option key={c}>{c}</option>
+                ))}
+              </Select>
+            )}
+          </Field>
+        </div>
+        <Field label="Description" hint="Copied onto quote lines when this product is added">
+          {(p) => <Textarea {...p} value={description} onChange={(e) => setDescription(e.target.value)} />}
+        </Field>
+        <p className="text-xs text-muted">Changes apply to new quote lines only; existing quotes keep their prices.</p>
+        {error && <p role="alert" className="text-sm text-danger">{error}</p>}
+        <div className="flex justify-end gap-2">
+          <Button onClick={onClose}>Cancel</Button>
+          <Button type="submit" variant="primary" loading={pending} disabled={!valid}>
+            Save product
+          </Button>
+        </div>
+      </form>
+    </Dialog>
   );
 }
