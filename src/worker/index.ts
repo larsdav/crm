@@ -1,14 +1,14 @@
 import { app } from "./app";
 import { handleInboundEmail } from "./email/inbound";
-import { handleQueue, type QueueMessage } from "./queue";
+import { backupWorkspace, handleQueue, type QueueMessage } from "./queue";
 
 export { WorkspaceDO } from "./do/workspace";
 export { AutomationWorkflow } from "./workflows";
 export { ExportWorkflow, RestoreWorkflow, WorkspaceDeletionWorkflow } from "./jobs";
-import { deletePrefix } from "./jobs";
 import { dueDigests } from "./digest";
 
-export const DIGEST_CRON = "7 * * * *";
+// Not exported: the Workers runtime only accepts handlers and classes as exports of the entry module.
+const DIGEST_CRON = "7 * * * *";
 
 export default {
   fetch: app.fetch,
@@ -17,7 +17,7 @@ export default {
     await handleQueue(batch as MessageBatch<QueueMessage>, env);
   },
 
-  async email(message, env) {
+  async email(message: ForwardableEmailMessage, env: Env, _ctx?: ExecutionContext) {
     try {
       await handleInboundEmail(message, env);
     } catch (err) {
@@ -26,54 +26,63 @@ export default {
     }
   },
 
-  /** Nightly: back up every workspace to R2 and purge expired auth rows. */
+  /** Hourly: queue daily summaries. Nightly: queue a backup for every workspace and purge expired auth rows. */
   async scheduled(controller, env, ctx) {
     const now = Date.now();
     // Hourly: queue the daily summaries for users whose local time is 7am.
     if (controller.cron === DIGEST_CRON) {
       const due = await dueDigests(env, now);
-      for (let i = 0; i < due.length; i += 100) await env.EVENTS.sendBatch(due.slice(i, i + 100).map((d) => ({ body: { kind: "digest" as const, ...d } })));
+      for (let i = 0; i < due.length; i += 100) await env.JOBS.sendBatch(due.slice(i, i + 100).map((d) => ({ body: { kind: "digest" as const, ...d } })));
       return;
     }
-    ctx.waitUntil(
-      env.DB.batch([
-        env.DB.prepare(`DELETE FROM sessions WHERE expires_at < ?`).bind(now),
-        env.DB.prepare(`DELETE FROM login_tokens WHERE expires_at < ?`).bind(now - 86_400_000),
-      ]),
-    );
-    await backupAll(env, new Date(now).toISOString().slice(0, 10));
+    ctx.waitUntil(purgeExpired(env, now));
+    await enqueueBackups(env, new Date(now).toISOString().slice(0, 10));
   },
 } satisfies ExportedHandler<Env>;
 
+/** Remove control-plane rows that can never be used again. Returns rows removed per table. */
+export async function purgeExpired(env: Env, now = Date.now()): Promise<Record<string, number>> {
+  const DAY = 86_400_000;
+  const res = await env.DB.batch([
+    env.DB.prepare(`DELETE FROM sessions WHERE expires_at < ?`).bind(now),
+    env.DB.prepare(`DELETE FROM login_tokens WHERE expires_at < ?`).bind(now - DAY),
+    env.DB.prepare(`DELETE FROM oauth_states WHERE expires_at < ?`).bind(now),
+    env.DB.prepare(`DELETE FROM webauthn_challenges WHERE expires_at < ?`).bind(now),
+    // Expired or accepted invites are kept 30 days for reference, then dropped.
+    env.DB.prepare(`DELETE FROM invites WHERE expires_at < ? OR accepted_at < ?`).bind(now - 30 * DAY, now - 30 * DAY),
+    env.DB.prepare(`DELETE FROM daily_usage WHERE day < ?`).bind(new Date(now - 2 * DAY).toISOString().slice(0, 10)),
+  ]);
+  const names = ["sessions", "login_tokens", "oauth_states", "webauthn_challenges", "invites", "daily_usage"];
+  return Object.fromEntries(names.map((n, i) => [n, res[i].meta.changes ?? 0]));
+}
+
 /**
- * Start one backup Workflow per workspace (idempotent per day) and remove
- * backups older than 30 days and exports older than 7 days.
+ * Put one backup message per workspace on the queue. Each workspace is then
+ * handled in its own invocation with its own retries, so one slow or failing
+ * workspace can't hold up the rest and the nightly run scales with the queue.
  */
+export async function enqueueBackups(env: Env, date: string): Promise<number> {
+  let after = "";
+  let queued = 0;
+  for (;;) {
+    const { results } = await env.DB.prepare(`SELECT id FROM workspaces WHERE id > ? ORDER BY id LIMIT 100`).bind(after).all<{ id: string }>();
+    if (!results.length) return queued;
+    await env.JOBS.sendBatch(results.map((w) => ({ body: { kind: "backup", workspace_id: w.id, date } satisfies QueueMessage })));
+    queued += results.length;
+    after = results[results.length - 1].id;
+  }
+}
+
+/** Back up every workspace right now, in this invocation (restore drills and tests). Returns how many backups started. */
 export async function backupAll(env: Env, date: string): Promise<number> {
   let after = "";
   let started = 0;
-  const now = Date.now();
   for (;;) {
     const { results } = await env.DB.prepare(`SELECT id FROM workspaces WHERE id > ? ORDER BY id LIMIT 50`).bind(after).all<{ id: string }>();
     if (!results.length) return started;
     for (const w of results) {
       try {
-        const stub = env.WORKSPACE.getByName(w.id);
-        const jobId = `backup-${date}`;
-        const prefix = `backups/${w.id}/${date}`;
-        await stub.startJob(jobId, "backup", prefix, null);
-        try {
-          await env.EXPORTS.create({ id: `backup-${w.id}-${date}`, params: { workspace_id: w.id, job_id: jobId, prefix } });
-          started++;
-        } catch (err) {
-          if (!/already exists/i.test(String(err))) throw err;
-        }
-        for (const [kind, days] of [["backup", 30], ["export", 7]] as const) {
-          for (const j of (await stub.expiredJobs(kind, now - days * 86_400_000)) as unknown as { id: string; r2_prefix: string }[]) {
-            await deletePrefix(env.FILES, `${j.r2_prefix}/`);
-            await stub.deleteJob(j.id);
-          }
-        }
+        if (await backupWorkspace(env, w.id, date)) started++;
       } catch (err) {
         console.error(JSON.stringify({ level: "error", where: "backup", workspace: w.id, error: String(err) }));
       }

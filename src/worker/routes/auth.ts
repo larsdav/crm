@@ -14,9 +14,11 @@ const LINK_TTL = 15 * 60 * 1000;
 export const auth = new Hono<AppEnv>();
 
 /** Public client config (no secrets). */
-auth.get("/config", (c) =>
-  c.json({ turnstile_site_key: c.env.TURNSTILE_SITE_KEY, inbound_domain: c.env.INBOUND_DOMAIN, passkeys: true, sso: enabledProviders(c.env) }),
-);
+auth.get("/config", (c) => {
+  // Same for every visitor and only changes on deploy: let browsers and the edge keep it briefly.
+  c.header("cache-control", "public, max-age=300");
+  return c.json({ turnstile_site_key: c.env.TURNSTILE_SITE_KEY, inbound_domain: c.env.INBOUND_DOMAIN, passkeys: true, sso: enabledProviders(c.env) });
+});
 
 /**
  * Request a sign-in link. Always answers 202 so the response never reveals

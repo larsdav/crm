@@ -2,9 +2,9 @@ import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-q
 import { useState } from "react";
 import { type Activity, api, type Page } from "../lib/api";
 import { dateTime, relative } from "../lib/format";
-import { useMembers } from "../lib/hooks";
+import { invalidateRecords, useMembers } from "../lib/hooks";
 import { useWorkspace } from "./Shell";
-import { Badge, Button, cx, Skeleton, Textarea, useToast } from "./ui";
+import { Badge, Button, cx, QueryError, Skeleton, Textarea, useToast } from "./ui";
 
 const ICON: Record<Activity["type"], string> = { note: "📝", email: "✉", call: "📞", meeting: "👥", system: "•" };
 
@@ -19,7 +19,7 @@ export function Timeline({ type, id }: { type: "people" | "companies" | "deals" 
   };
   const q = useInfiniteQuery({
     queryKey: ["w", wid, "timeline", type, id],
-    queryFn: ({ pageParam }) => api<Page<Activity>>(`/w/${wid}/${type}/${id}/timeline${pageParam ? `?cursor=${encodeURIComponent(pageParam)}` : ""}`),
+    queryFn: ({ pageParam, signal }) => api<Page<Activity>>(`/w/${wid}/${type}/${id}/timeline${pageParam ? `?cursor=${encodeURIComponent(pageParam)}` : ""}`, { signal }),
     initialPageParam: "",
     getNextPageParam: (l) => l.next_cursor ?? undefined,
   });
@@ -28,10 +28,23 @@ export function Timeline({ type, id }: { type: "people" | "companies" | "deals" 
   return (
     <section aria-label="Activity" className="space-y-4">
       {canEdit && <Composer type={type} id={id} />}
-      {q.isLoading && <Skeleton className="h-32" />}
-      {!q.isLoading && items.length === 0 && (
+      {q.isLoading && (
+        // Same rail and cards as real entries.
+        <div aria-hidden data-skeleton className="space-y-4 border-l border-border pl-5">
+          {[0, 1, 2].map((i) => (
+            <div key={i} className="space-y-2 rounded-[var(--radius-card)] border border-border p-3">
+              <Skeleton className="h-3 w-40" />
+              <Skeleton className="h-4 w-full" />
+              <Skeleton className="h-4 w-2/3" />
+            </div>
+          ))}
+        </div>
+      )}
+      {q.error && <QueryError error={q.error} retry={() => q.refetch()} title="Couldn't load activity" />}
+      {!q.isLoading && !q.error && items.length === 0 && (
         <p className="text-sm text-muted">No activity yet. Log a note, or forward an email to your workspace address.</p>
       )}
+      {items.length > 0 && (
       <ol className="relative space-y-4 border-l border-border pl-5">
         {items.map((a) => (
           <li key={a.id} className="relative">
@@ -48,6 +61,7 @@ export function Timeline({ type, id }: { type: "people" | "companies" | "deals" 
           </li>
         ))}
       </ol>
+      )}
       {q.hasNextPage && (
         <Button size="sm" onClick={() => q.fetchNextPage()} loading={q.isFetchingNextPage}>
           Show older
@@ -97,27 +111,41 @@ function Composer({ type, id }: { type: "people" | "companies" | "deals" | "reco
     mutationFn: () => api(`/w/${wid}/notes`, { body: { target_type: type, target_id: id, body, type: kind } }),
     onSuccess: () => {
       setBody("");
-      qc.invalidateQueries({ queryKey: ["w", wid] });
+      invalidateRecords(qc, wid);
     },
     onError: (e) => toast({ message: e.message, tone: "error" }),
   });
+  const KINDS = ["note", "call", "meeting"] as const;
+  const submit = () => {
+    if (body.trim() && !add.isPending) add.mutate();
+  };
   return (
     <form
       onSubmit={(e) => {
         e.preventDefault();
-        if (body.trim()) add.mutate();
+        submit();
       }}
       className="rounded-[var(--radius-card)] border border-border bg-surface p-3"
     >
       <div role="radiogroup" aria-label="Activity type" className="mb-2 flex gap-1">
-        {(["note", "call", "meeting"] as const).map((k) => (
+        {KINDS.map((k, i) => (
           <button
             key={k}
             type="button"
             role="radio"
             aria-checked={kind === k}
+            // Radio group keyboard pattern: one tab stop, arrows move the selection.
+            tabIndex={kind === k ? 0 : -1}
+            onKeyDown={(e) => {
+              const step = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 0;
+              if (!step) return;
+              e.preventDefault();
+              const next = KINDS[(i + step + KINDS.length) % KINDS.length];
+              setKind(next);
+              (e.currentTarget.parentElement?.children[KINDS.indexOf(next)] as HTMLElement | undefined)?.focus();
+            }}
             onClick={() => setKind(k)}
-            className={cx("rounded px-2 py-1 text-xs capitalize", kind === k ? "bg-accent-soft text-accent" : "text-muted hover:bg-surface-2")}
+            className={cx("h-8 rounded px-2.5 text-xs capitalize", kind === k ? "bg-accent-soft text-accent" : "text-muted hover:bg-surface-2")}
           >
             {ICON[k]} {k}
           </button>
@@ -129,7 +157,7 @@ function Composer({ type, id }: { type: "people" | "companies" | "deals" | "reco
         value={body}
         onChange={(e) => setBody(e.target.value)}
         onKeyDown={(e) => {
-          if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && body.trim()) add.mutate();
+          if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) submit();
         }}
       />
       <div className="mt-2 flex items-center justify-between">

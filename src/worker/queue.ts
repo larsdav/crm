@@ -6,6 +6,8 @@
 import { chunk, embed, extractFromEmail, vectorsEnabled, aiEnabled } from "./ai";
 import { isSafeOutboundUrl, signPayload } from "./lib/net";
 import { lookupCompany } from "./enrich";
+import { deletePrefix } from "./jobs";
+import { batchesBySize } from "./lib/batch";
 import { sendDigest } from "./digest";
 
 export interface WebhookEvent {
@@ -30,6 +32,10 @@ export type QueueMessage =
     }
   | { kind: "embed" | "unembed" | "extract"; workspace_id: string; activity_id: string }
   | { kind: "enrich"; workspace_id: string; company_id: string }
+  /** Delete stored files and search vectors left behind by an erasure (retried until it works). */
+  | { kind: "purge"; workspace_id: string; r2_keys: string[]; vector_ids: string[] }
+  /** Nightly backup and housekeeping for one workspace. */
+  | { kind: "backup"; workspace_id: string; date: string }
   | { kind: "digest"; user_id: string; date: string };
 
 const MAX_CHUNKS = 4;
@@ -41,22 +47,106 @@ export async function handleQueue(batch: MessageBatch<QueueMessage>, env: Env): 
   // Dead-letter queue: just record that delivery was abandoned.
   if (batch.queue.endsWith("-dlq")) {
     for (const msg of batch.messages) {
-      console.error(JSON.stringify({ level: "error", where: "queue-dlq", message: { ...msg.body, secret: undefined } }));
+      console.error(JSON.stringify({ level: "error", where: "queue-dlq", message: describeForLog(msg.body) }));
       msg.ack();
     }
     return;
   }
   await Promise.all(
-    batch.messages.map((msg) =>
-      msg.body.kind === "webhook"
-        ? deliver(msg as Message<Extract<QueueMessage, { kind: "webhook" }>>, env)
-        : msg.body.kind === "enrich"
-          ? enrichJob(msg as Message<Extract<QueueMessage, { kind: "enrich" }>>, env)
-          : msg.body.kind === "digest"
-            ? digestJob(msg as Message<Extract<QueueMessage, { kind: "digest" }>>, env)
-            : aiJob(msg, env),
-    ),
+    batch.messages.map((msg) => {
+      switch (msg.body.kind) {
+        case "webhook":
+          return deliver(msg as Message<Extract<QueueMessage, { kind: "webhook" }>>, env);
+        case "enrich":
+          return enrichJob(msg as Message<Extract<QueueMessage, { kind: "enrich" }>>, env);
+        case "digest":
+          return digestJob(msg as Message<Extract<QueueMessage, { kind: "digest" }>>, env);
+        case "purge":
+        case "backup":
+          return maintenanceJob(msg, env);
+        default:
+          return aiJob(msg, env);
+      }
+    }),
   );
+}
+
+/**
+ * What a message was, without what it carried. Queue messages hold customer
+ * data (record contents, email bodies, signing secrets), so logs only ever
+ * get identifiers.
+ */
+export function describeForLog(m: QueueMessage): Record<string, unknown> {
+  if (m.kind === "digest") return { kind: m.kind, user_id: m.user_id, date: m.date };
+  const base = { kind: m.kind, workspace_id: m.workspace_id };
+  switch (m.kind) {
+    case "webhook":
+      return { ...base, webhook_id: m.webhook_id, event_id: m.event.id, event_type: m.event.type };
+    case "enrich":
+      return { ...base, company_id: m.company_id };
+    case "purge":
+      return { ...base, r2_keys: m.r2_keys.length, vector_ids: m.vector_ids.length };
+    case "backup":
+      return { ...base, date: m.date };
+    default:
+      return { ...base, activity_id: m.activity_id };
+  }
+}
+
+/** Purges and backups must not be lost: retry with backoff and let the dead-letter queue record a final failure. */
+async function maintenanceJob(msg: Message<QueueMessage>, env: Env): Promise<void> {
+  try {
+    if (msg.body.kind === "purge") await runPurge(env, msg.body);
+    else if (msg.body.kind === "backup") await backupWorkspace(env, msg.body.workspace_id, msg.body.date);
+    msg.ack();
+  } catch (err) {
+    console.error(JSON.stringify({ level: "error", where: `queue-${msg.body.kind}`, message: describeForLog(msg.body), attempt: msg.attempts, error: String(err).slice(0, 300) }));
+    msg.retry({ delaySeconds: Math.min(3600, 60 * 2 ** (msg.attempts - 1)) });
+  }
+}
+
+export async function runPurge(env: Env, m: Extract<QueueMessage, { kind: "purge" }>): Promise<void> {
+  if (m.r2_keys.length) await env.FILES.delete(m.r2_keys);
+  if (m.vector_ids.length && vectorsEnabled(env)) await env.VECTORS.deleteByIds(m.vector_ids);
+}
+
+/** Queue the clean-up that follows an erasure, in messages small enough to always fit. */
+export async function enqueuePurge(env: Env, workspaceId: string, r2Keys: string[], activityIds: string[]): Promise<number> {
+  const vectorIds = activityIds.flatMap((a) => Array.from({ length: MAX_CHUNKS }, (_, i) => `${a}:${i}`));
+  const messages: { body: QueueMessage }[] = [];
+  for (let i = 0; i < Math.max(r2Keys.length, 1); i += 200) {
+    if (r2Keys.length) messages.push({ body: { kind: "purge", workspace_id: workspaceId, r2_keys: r2Keys.slice(i, i + 200), vector_ids: [] } });
+  }
+  for (let i = 0; i < vectorIds.length; i += 400) messages.push({ body: { kind: "purge", workspace_id: workspaceId, r2_keys: [], vector_ids: vectorIds.slice(i, i + 400) } });
+  for (const batch of batchesBySize(messages)) await env.JOBS.sendBatch(batch);
+  return messages.length;
+}
+
+/**
+ * Nightly work for one workspace: start today's backup (idempotent per day),
+ * delete backups older than 30 days and exports older than 7, and trim old
+ * history. Returns true when a new backup was started.
+ */
+export async function backupWorkspace(env: Env, workspaceId: string, date: string, now = Date.now()): Promise<boolean> {
+  const stub = env.WORKSPACE.getByName(workspaceId);
+  const jobId = `backup-${date}`;
+  const prefix = `backups/${workspaceId}/${date}`;
+  await stub.startJob(jobId, "backup", prefix, null);
+  let started = false;
+  try {
+    await env.EXPORTS.create({ id: `backup-${workspaceId}-${date}`, params: { workspace_id: workspaceId, job_id: jobId, prefix } });
+    started = true;
+  } catch (err) {
+    if (!/already exists/i.test(String(err))) throw err;
+  }
+  for (const [kind, days] of [["backup", 30], ["export", 7]] as const) {
+    for (const j of (await stub.expiredJobs(kind, now - days * 86_400_000)) as unknown as { id: string; r2_prefix: string }[]) {
+      await deletePrefix(env.FILES, `${j.r2_prefix}/`);
+      await stub.deleteJob(j.id);
+    }
+  }
+  await stub.prune(now);
+  return started;
 }
 
 /** One user's daily summary. The day is claimed before sending, so a retry can't send twice. */

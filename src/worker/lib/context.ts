@@ -23,7 +23,9 @@ export type AppEnv = {
     membership: Membership;
     requestId: string;
     /** Set when the request authenticated with an API key instead of a session. */
-    apiKey?: { id: string; workspace_id: string; role: "member" | "viewer" };
+    apiKey?: { id: string; workspace_id: string; role: "member" | "viewer"; workspace_name: string; inbound_alias: string };
+    /** Membership read together with the session for /w/:wid routes (null = not a member). */
+    preloadedMembership?: Membership | null;
   };
 };
 export type Ctx = Context<AppEnv>;
@@ -42,7 +44,7 @@ export async function jsonBody(c: Ctx, maxBytes = 1_000_000): Promise<unknown> {
   const len = Number(c.req.header("content-length") ?? "0");
   if (len > maxBytes) throw new AppError("bad_request", "Request body too large");
   const text = await c.req.text();
-  if (text.length > maxBytes) throw new AppError("bad_request", "Request body too large");
+  if (text.length > maxBytes || new TextEncoder().encode(text).byteLength > maxBytes) throw new AppError("bad_request", "Request body too large");
   if (!text) return {};
   try {
     return JSON.parse(text);

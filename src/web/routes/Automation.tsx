@@ -1,10 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { useWorkspace } from "../components/Shell";
-import { Badge, Button, Card, Field, Input, Select, Textarea, useToast } from "../components/ui";
+import { Badge, Button, Card, Field, FieldAction, Input, QueryError, Select, SkeletonList, Textarea, useConfirm, useCopy, useToast } from "../components/ui";
 import { api, ApiError } from "../lib/api";
 import { personName, relative } from "../lib/format";
-import { useMembers, useObjects, usePipelines } from "../lib/hooks";
+import { invalidateRecords, useMembers, useObjects, usePipelines } from "../lib/hooks";
 
 // ------------------------------------------------------------------ API keys
 
@@ -12,6 +12,8 @@ export function ApiKeys() {
   const { wid } = useWorkspace();
   const qc = useQueryClient();
   const toast = useToast();
+  const confirm = useConfirm();
+  const copy = useCopy();
   const keys = useQuery({
     queryKey: ["w", wid, "api-keys"],
     queryFn: () => api<{ items: { id: string; name: string; prefix: string; role: string; created_at: number; last_used_at: number | null }[] }>(`/w/${wid}/api-keys`),
@@ -20,7 +22,7 @@ export function ApiKeys() {
   const [role, setRole] = useState("member");
   const [shown, setShown] = useState<string | null>(null);
   const create = useMutation({
-    mutationFn: () => api<{ key: string }>(`/w/${wid}/api-keys`, { body: { name, role } }),
+    mutationFn: () => api<{ key: string }>(`/w/${wid}/api-keys`, { body: { name: name.trim(), role } }),
     onSuccess: (r) => {
       setShown(r.key);
       setName("");
@@ -30,6 +32,7 @@ export function ApiKeys() {
   const revoke = useMutation({
     mutationFn: (id: string) => api(`/w/${wid}/api-keys/${id}`, { method: "DELETE" }),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["w", wid, "api-keys"] }),
+    onError: (e) => toast({ message: e.message, tone: "error" }),
   });
   return (
     <Card title="API keys">
@@ -53,17 +56,17 @@ export function ApiKeys() {
           <p className="mb-2 font-medium">Copy this key now. You won't see it again.</p>
           <div className="flex gap-2">
             <Input readOnly value={shown} aria-label="New API key" onFocus={(e) => e.target.select()} />
-            <Button
-              onClick={async () => {
-                await navigator.clipboard.writeText(shown);
-                toast({ message: "Key copied", tone: "info" });
-              }}
-            >
-              Copy
+            <Button onClick={() => copy(shown, "Key copied")}>Copy</Button>
+            {/* The key leaves the page (and memory) as soon as it's been stored somewhere safe. */}
+            <Button variant="ghost" onClick={() => setShown(null)}>
+              Done
             </Button>
           </div>
         </div>
       )}
+      {keys.isLoading && <SkeletonList rows={1} />}
+      {keys.error && <QueryError error={keys.error} retry={() => keys.refetch()} title="Couldn't load API keys" />}
+      {keys.data?.items.length === 0 && <p className="text-sm text-muted">No API keys yet.</p>}
       <ul className="divide-y divide-border">
         {keys.data?.items.map((k) => (
           <li key={k.id} className="flex items-center gap-3 py-2 text-sm">
@@ -74,31 +77,33 @@ export function ApiKeys() {
               </p>
             </div>
             <Badge>{k.role}</Badge>
-            <Button size="sm" variant="ghost" className="text-danger" onClick={() => confirm(`Revoke "${k.name}"? Anything using it stops working.`) && revoke.mutate(k.id)}>
+            <Button size="sm" variant="ghost" className="text-danger" loading={revoke.isPending && revoke.variables === k.id} onClick={async () => (await confirm({ title: `Revoke "${k.name}"?`, body: "Anything using this key stops working straight away.", action: "Revoke key", danger: true })) && revoke.mutate(k.id)}>
               Revoke
             </Button>
           </li>
         ))}
       </ul>
       <form
-        className="mt-3 flex flex-wrap items-end gap-2"
+        className="mt-3 flex flex-wrap items-start gap-2"
         onSubmit={(e) => {
           e.preventDefault();
-          create.mutate();
+          if (name.trim() && !create.isPending) create.mutate();
         }}
       >
         <div className="min-w-48 flex-1">
           <Field label="Key name" error={create.error?.message}>
-            {(p) => <Input {...p} value={name} onChange={(e) => setName(e.target.value)} placeholder="Zapier" />}
+            {(p) => <Input {...p} autoComplete="off" maxLength={60} value={name} onChange={(e) => setName(e.target.value)} placeholder="Zapier" />}
           </Field>
         </div>
-        <Select aria-label="Access" className="w-32" value={role} onChange={(e) => setRole(e.target.value)}>
-          <option value="member">Read & write</option>
-          <option value="viewer">Read only</option>
-        </Select>
-        <Button type="submit" loading={create.isPending} disabled={!name.trim()}>
-          Create key
-        </Button>
+        <FieldAction>
+          <Select aria-label="Access" className="w-36" value={role} onChange={(e) => setRole(e.target.value)}>
+            <option value="member">Read & write</option>
+            <option value="viewer">Read only</option>
+          </Select>
+          <Button type="submit" loading={create.isPending} disabled={!name.trim()}>
+            Create key
+          </Button>
+        </FieldAction>
       </form>
     </Card>
   );
@@ -121,13 +126,15 @@ export function Webhooks() {
   const { wid } = useWorkspace();
   const qc = useQueryClient();
   const toast = useToast();
+  const confirm = useConfirm();
+  const copy = useCopy();
   const hooks = useQuery({ queryKey: ["w", wid, "webhooks"], queryFn: () => api<{ items: Hook[]; events: string[] }>(`/w/${wid}/webhooks`) });
   const [url, setUrl] = useState("");
   const [events, setEvents] = useState<string[]>(["*"]);
   const [secret, setSecret] = useState<string | null>(null);
   const refresh = () => qc.invalidateQueries({ queryKey: ["w", wid, "webhooks"] });
   const create = useMutation({
-    mutationFn: () => api<{ secret: string }>(`/w/${wid}/webhooks`, { body: { url, events } }),
+    mutationFn: () => api<{ secret: string }>(`/w/${wid}/webhooks`, { body: { url: url.trim(), events } }),
     onSuccess: (r) => {
       setSecret(r.secret);
       setUrl("");
@@ -159,11 +166,23 @@ export function Webhooks() {
       {secret && (
         <div role="status" className="mb-3 rounded-md border border-warning/40 bg-warning/10 p-3 text-sm">
           <p className="mb-2 font-medium">Signing secret (shown once):</p>
-          <Input readOnly value={secret} aria-label="Webhook signing secret" onFocus={(e) => e.target.select()} />
+          <div className="flex gap-2">
+            <Input readOnly value={secret} aria-label="Webhook signing secret" onFocus={(e) => e.target.select()} />
+            <Button onClick={() => copy(secret, "Secret copied")}>Copy</Button>
+            <Button variant="ghost" onClick={() => setSecret(null)}>
+              Done
+            </Button>
+          </div>
         </div>
       )}
+      {hooks.isLoading && <SkeletonList rows={1} />}
+      {hooks.error && <QueryError error={hooks.error} retry={() => hooks.refetch()} title="Couldn't load webhooks" />}
+      {hooks.data?.items.length === 0 && <p className="text-sm text-muted">No webhooks yet.</p>}
       <ul className="divide-y divide-border">
-        {hooks.data?.items.map((h) => (
+        {hooks.data?.items.map((h) => {
+          // One request per endpoint at a time: no double "Send test", no enable/delete races.
+          const busy = act.isPending && act.variables?.id === h.id;
+          return (
           <li key={h.id} className="py-2 text-sm">
             <div className="flex flex-wrap items-center gap-2">
               <span className="min-w-0 flex-1 truncate font-medium" title={h.url}>
@@ -178,13 +197,19 @@ export function Webhooks() {
               ) : (
                 <Badge>no deliveries yet</Badge>
               )}
-              <Button size="sm" onClick={() => act.mutate({ id: h.id, op: "test" })}>
+              <Button size="sm" disabled={busy} loading={busy && act.variables?.op === "test"} onClick={() => act.mutate({ id: h.id, op: "test" })}>
                 Send test
               </Button>
-              <Button size="sm" variant="ghost" onClick={() => act.mutate({ id: h.id, op: h.enabled ? "disable" : "enable" })}>
+              <Button size="sm" variant="ghost" disabled={busy} onClick={() => act.mutate({ id: h.id, op: h.enabled ? "disable" : "enable" })}>
                 {h.enabled ? "Disable" : "Enable"}
               </Button>
-              <Button size="sm" variant="ghost" className="text-danger" onClick={() => confirm("Delete this webhook?") && act.mutate({ id: h.id, op: "delete" })}>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="text-danger"
+                disabled={busy}
+                onClick={async () => (await confirm({ title: "Delete this webhook?", body: h.url, action: "Delete webhook", danger: true })) && act.mutate({ id: h.id, op: "delete" })}
+              >
                 Delete
               </Button>
             </div>
@@ -194,24 +219,25 @@ export function Webhooks() {
               {h.last_error && ` · ${h.last_error}`}
             </p>
           </li>
-        ))}
+          );
+        })}
       </ul>
       <form
         className="mt-3 space-y-3"
         onSubmit={(e) => {
           e.preventDefault();
-          create.mutate();
+          if (url.trim() && events.length && !create.isPending) create.mutate();
         }}
       >
         <Field label="Endpoint URL" error={create.error?.message}>
-          {(p) => <Input {...p} type="url" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://example.com/crm-webhook" />}
+          {(p) => <Input {...p} type="url" inputMode="url" autoComplete="off" autoCapitalize="none" spellCheck={false} value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://example.com/crm-webhook" />}
         </Field>
         <fieldset>
           <legend className="mb-1 text-xs font-medium text-muted">Events</legend>
           <div className="flex flex-wrap gap-x-4 gap-y-1 text-sm">
             {["*", ...(hooks.data?.events ?? [])].map((ev) => (
               <label key={ev} className="flex items-center gap-1.5">
-                <input type="checkbox" checked={events.includes(ev)} onChange={() => toggle(ev)} />
+                <input type="checkbox" className="size-4 accent-[var(--color-accent)]" checked={events.includes(ev)} onChange={() => toggle(ev)} />
                 {ev === "*" ? "All events" : ev}
               </label>
             ))}
@@ -243,6 +269,7 @@ export function Automations() {
   const { wid, isAdmin } = useWorkspace();
   const qc = useQueryClient();
   const toast = useToast();
+  const confirm = useConfirm();
   const pipelines = usePipelines(wid);
   const members = useMembers(wid);
   const autos = useQuery({ queryKey: ["w", wid, "automations"], queryFn: () => api<{ items: Automation[] }>(`/w/${wid}/automations`) });
@@ -289,7 +316,11 @@ export function Automations() {
       toast({ message: "Automation created", tone: "info" });
     },
   });
-  const remove = useMutation({ mutationFn: (id: string) => api(`/w/${wid}/automations/${id}`, { method: "DELETE" }), onSuccess: refresh });
+  const remove = useMutation({
+    mutationFn: (id: string) => api(`/w/${wid}/automations/${id}`, { method: "DELETE" }),
+    onSuccess: refresh,
+    onError: (e) => toast({ message: e.message, tone: "error" }),
+  });
   const toggle = useMutation({
     mutationFn: (a: Automation) => api(`/w/${wid}/automations/${a.id}`, { method: "PUT", body: { ...a, enabled: !a.enabled } }),
     onSuccess: refresh,
@@ -327,6 +358,8 @@ export function Automations() {
   return (
     <Card title="Automations">
       <p className="mb-3 text-sm text-muted">Let the CRM do the busywork. Use {"{{name}}"} to insert the record's name.</p>
+      {autos.isLoading && <SkeletonList rows={1} />}
+      {autos.error && <QueryError error={autos.error} retry={() => autos.refetch()} title="Couldn't load automations" />}
       <ul className="divide-y divide-border">
         {autos.data?.items.map((a) => (
           <li key={a.id} className="py-2 text-sm">
@@ -335,10 +368,10 @@ export function Automations() {
               {a.last_error ? <Badge tone="warning">last run failed</Badge> : <Badge>{a.run_count} runs</Badge>}
               {isAdmin && (
                 <>
-                  <Button size="sm" variant="ghost" onClick={() => toggle.mutate(a)}>
+                  <Button size="sm" variant="ghost" disabled={toggle.isPending && toggle.variables?.id === a.id} onClick={() => toggle.mutate(a)}>
                     {a.enabled ? "Pause" : "Resume"}
                   </Button>
-                  <Button size="sm" variant="ghost" className="text-danger" onClick={() => confirm(`Delete "${a.name}"?`) && remove.mutate(a.id)}>
+                  <Button size="sm" variant="ghost" className="text-danger" loading={remove.isPending && remove.variables === a.id} onClick={async () => (await confirm({ title: `Delete "${a.name}"?`, body: "It stops running. Tasks and changes it already made stay.", action: "Delete automation", danger: true })) && remove.mutate(a.id)}>
                     Delete
                   </Button>
                 </>
@@ -356,15 +389,15 @@ export function Automations() {
 
       {isAdmin && (
         <form
-          className="mt-4 grid gap-3 sm:grid-cols-2"
+          className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2"
           onSubmit={(e) => {
             e.preventDefault();
-            create.mutate();
+            if (name.trim() && !create.isPending && !(action === "notify_owner" && !message.trim())) create.mutate();
           }}
         >
           <div className="sm:col-span-2">
-            <Field label="Name" error={create.error instanceof ApiError ? create.error.message : undefined}>
-              {(p) => <Input {...p} value={name} onChange={(e) => setName(e.target.value)} placeholder="Chase stalled proposals" />}
+            <Field label="Name" error={create.error ? (create.error instanceof ApiError ? create.error.message : "Couldn't reach the server. Check your connection and try again.") : undefined}>
+              {(p) => <Input {...p} autoComplete="off" maxLength={80} value={name} onChange={(e) => setName(e.target.value)} placeholder="Chase stalled proposals" />}
             </Field>
           </div>
           <Field label="When">
@@ -407,7 +440,7 @@ export function Automations() {
             </Field>
           )}
           <Field label="Wait (days)" hint="0 = right away. With a wait, it only runs if the deal is still in that stage.">
-            {(p) => <Input {...p} type="number" min="0" max="90" step="0.5" value={delayDays} onChange={(e) => setDelayDays(e.target.value)} />}
+            {(p) => <Input {...p} type="number" inputMode="decimal" min="0" max="90" step="0.5" value={delayDays} onChange={(e) => setDelayDays(e.target.value)} />}
           </Field>
           <Field label="Then">
             {(p) => (
@@ -420,9 +453,9 @@ export function Automations() {
           </Field>
           {action === "create_task" && (
             <>
-              <Field label="Task title">{(p) => <Input {...p} value={title} onChange={(e) => setTitle(e.target.value)} />}</Field>
+              <Field label="Task title">{(p) => <Input {...p} autoComplete="off" value={title} onChange={(e) => setTitle(e.target.value)} />}</Field>
               <Field label="Due in (days)">
-                {(p) => <Input {...p} type="number" min="0" max="365" value={dueDays} onChange={(e) => setDueDays(e.target.value)} />}
+                {(p) => <Input {...p} type="number" inputMode="numeric" min="0" max="365" value={dueDays} onChange={(e) => setDueDays(e.target.value)} />}
               </Field>
               <Field label="Assign to">
                 {(p) => (
@@ -450,7 +483,7 @@ export function Automations() {
           )}
           {action === "notify_owner" && (
             <>
-              <Field label="Subject">{(p) => <Input {...p} value={subject} onChange={(e) => setSubject(e.target.value)} />}</Field>
+              <Field label="Subject">{(p) => <Input {...p} autoComplete="off" value={subject} onChange={(e) => setSubject(e.target.value)} />}</Field>
               <div className="sm:col-span-2">
                 <Field label="Message">{(p) => <Textarea {...p} value={message} onChange={(e) => setMessage(e.target.value)} />}</Field>
               </div>
@@ -473,6 +506,7 @@ export function Duplicates() {
   const { wid } = useWorkspace();
   const qc = useQueryClient();
   const toast = useToast();
+  const confirm = useConfirm();
   const [type, setType] = useState<"people" | "companies">("people");
   const dups = useQuery({
     queryKey: ["w", wid, "duplicates", type],
@@ -481,7 +515,7 @@ export function Duplicates() {
   const merge = useMutation({
     mutationFn: ({ keep, drop }: { keep: string; drop: string }) => api(`/w/${wid}/${type}/${keep}/merge`, { body: { duplicate_id: drop } }),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["w", wid] });
+      invalidateRecords(qc, wid);
       toast({ message: "Merged", tone: "info" });
     },
     onError: (e) => toast({ message: e.message, tone: "error" }),
@@ -493,12 +527,14 @@ export function Duplicates() {
     <Card
       title="Duplicates"
       actions={
-        <Select aria-label="Record type" className="h-7 w-32 text-xs" value={type} onChange={(e) => setType(e.target.value as "people" | "companies")}>
+        <Select aria-label="Record type" className="h-8 w-32 text-xs" value={type} onChange={(e) => setType(e.target.value as "people" | "companies")}>
           <option value="people">People</option>
           <option value="companies">Companies</option>
         </Select>
       }
     >
+      {dups.isLoading && <SkeletonList rows={1} />}
+      {dups.error && <QueryError error={dups.error} retry={() => dups.refetch()} title="Couldn't check for duplicates" />}
       {dups.data?.groups.length === 0 && <p className="text-sm text-muted">No likely duplicates found.</p>}
       <ul className="space-y-3">
         {dups.data?.groups.map((g) => (
@@ -508,7 +544,24 @@ export function Duplicates() {
             {g.slice(1).map((r) => (
               <div key={String(r.id)} className="mt-1 flex items-center justify-between gap-2">
                 <span className="truncate text-muted">{label(r)}</span>
-                <Button size="sm" loading={merge.isPending} onClick={() => merge.mutate({ keep: String(g[0].id), drop: String(r.id) })}>
+                <Button
+                  size="sm"
+                  // Only the row being merged spins; the rest wait their turn.
+                  loading={merge.isPending && merge.variables?.drop === String(r.id)}
+                  disabled={merge.isPending}
+                  onClick={async () =>
+                    (await confirm({
+                      title: "Merge these two records?",
+                      body: (
+                        <>
+                          <strong className="text-fg">{label(r)}</strong> is merged into <strong className="text-fg">{label(g[0])}</strong>: its history, deals and tasks move
+                          over and the duplicate is removed. This can't be undone.
+                        </>
+                      ),
+                      action: "Merge",
+                    })) && merge.mutate({ keep: String(g[0].id), drop: String(r.id) })
+                  }
+                >
                   Merge into first
                 </Button>
               </div>

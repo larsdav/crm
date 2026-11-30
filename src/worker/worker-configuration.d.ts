@@ -9,11 +9,13 @@ interface __BaseEnv_Env {
 	EMAIL: SendEmail;
 	METRICS: AnalyticsEngineDataset;
 	EVENTS: Queue;
+	JOBS: Queue;
 	RL_AUTH: RateLimit;
 	RL_API: RateLimit;
 	RL_SEARCH: RateLimit;
 	RL_EMAIL: RateLimit;
 	RL_AI: RateLimit;
+		RL_IP: RateLimit;
 	BROWSER: BrowserRun;
 	AI: Ai;
 	ENVIRONMENT: string;
@@ -41,11 +43,13 @@ declare namespace Cloudflare {
 		EMAIL: SendEmail;
 		METRICS: AnalyticsEngineDataset;
 		EVENTS: Queue;
+		JOBS: Queue;
 		RL_AUTH: RateLimit;
 		RL_API: RateLimit;
 		RL_SEARCH: RateLimit;
 		RL_EMAIL: RateLimit;
 		RL_AI: RateLimit;
+		RL_IP: RateLimit;
 		BROWSER: BrowserRun;
 		AI: Ai;
 		ENVIRONMENT: string;

@@ -1,12 +1,24 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, Navigate, Outlet, useNavigate, useParams } from "@tanstack/react-router";
-import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { Role } from "../lib/api";
-import { api } from "../lib/api";
-import { useHotkey, useLiveUpdates, useMe, useObjects } from "../lib/hooks";
-import { FullPageSpinner } from "../routes/Auth";
+import { api, ApiError } from "../lib/api";
+import { useFeatures, useHotkey, useLiveUpdates, useMe, useObjects } from "../lib/hooks";
 import { CreateDialog, type CreateType } from "./RecordForms";
-import { Button, cx } from "./ui";
+import { Button, cx, FullPageSpinner, QueryError, useToast } from "./ui";
+
+const DESKTOP = "(min-width: 768px)";
+/** True from Tailwind's md breakpoint up, where the sidebar is always visible. */
+function useIsDesktop() {
+  return useSyncExternalStore(
+    (cb) => {
+      const m = window.matchMedia(DESKTOP);
+      m.addEventListener("change", cb);
+      return () => m.removeEventListener("change", cb);
+    },
+    () => window.matchMedia(DESKTOP).matches,
+  );
+}
 
 const CommandPalette = lazy(() => import("./CommandPalette").then((m) => ({ default: m.CommandPalette })));
 
@@ -50,8 +62,11 @@ export function Shell() {
   const [create, setCreate] = useState<{ type: CreateType; defaults?: Record<string, unknown> } | null>(null);
   const [palette, setPalette] = useState(false);
   const [navOpen, setNavOpen] = useState(false);
-
-  useLiveUpdates(wid);
+  const toast = useToast();
+  const isDesktop = useIsDesktop();
+  const drawerHidden = !isDesktop && !navOpen;
+  const navRef = useRef<HTMLElement>(null);
+  const menuButton = useRef<HTMLButtonElement>(null);
   // Keep the user's timezone current so the daily summary arrives at 7am their time.
   const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
   useEffect(() => {
@@ -61,12 +76,37 @@ export function Shell() {
         .catch(() => undefined);
     }
   }, [me.data, browserTz, qc]);
-  const objects = useObjects(wid);
-  useEffect(() => localStorage.setItem("last-workspace", wid), [wid]);
-  useHotkey(isPalette, () => setPalette(true));
-  useHotkey(isCreate, () => setCreate({ type: "people" }));
 
   const ws = me.data?.workspaces.find((w) => w.id === wid);
+  useLiveUpdates(wid, me.data?.user.id);
+  const objects = useObjects(wid);
+  // Warm the feature flags once per workspace so AI panels don't pop in after their page has rendered.
+  useFeatures(wid);
+  useEffect(() => {
+    try {
+      localStorage.setItem("last-workspace", wid);
+    } catch {
+      // Storage can be unavailable (private mode, quota); remembering the workspace is optional.
+    }
+  }, [wid]);
+  useHotkey(isPalette, () => setPalette(true));
+  useHotkey(isCreate, () => ws && ws.role !== "viewer" && setCreate({ type: "people" }));
+
+  // Mobile drawer: Escape closes it, focus moves in when it opens and back to the menu button when it closes.
+  const closeNav = useCallback(() => {
+    setNavOpen(false);
+    menuButton.current?.focus();
+  }, []);
+  useEffect(() => {
+    if (!navOpen || isDesktop) return;
+    navRef.current?.querySelector<HTMLElement>("a")?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !document.querySelector("dialog[open]")) closeNav();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [navOpen, isDesktop, closeNav]);
+
   const openCreate = useCallback((type: CreateType, defaults?: Record<string, unknown>) => setCreate({ type, defaults }), []);
   const ctx = useMemo<WorkspaceCtx | null>(
     () =>
@@ -86,13 +126,26 @@ export function Shell() {
   );
 
   if (me.isLoading) return <FullPageSpinner />;
-  if (me.error) return <Navigate to="/login" search={{ next: location.pathname }} />;
+  if (me.error) {
+    // Only a 401 means "signed out". Anything else is an outage: say so and offer a retry.
+    if (me.error instanceof ApiError && me.error.status === 401) return <Navigate to="/login" search={{ next: location.pathname + location.search, error: undefined }} />;
+    return (
+      <div className="mx-auto max-w-md p-8">
+        <QueryError error={me.error} retry={() => me.refetch()} title="Couldn't reach the CRM" />
+      </div>
+    );
+  }
   if (!ctx || !ws) return <Navigate to="/" />;
 
   const logout = async () => {
-    await api("/auth/logout", { method: "POST" });
+    try {
+      await api("/auth/logout", { method: "POST" });
+    } catch (e) {
+      toast({ message: e instanceof ApiError ? e.message : "Couldn't sign out. Check your connection and try again.", tone: "error" });
+      return;
+    }
     qc.clear();
-    navigate({ to: "/login", search: { next: undefined } });
+    navigate({ to: "/login", search: { next: undefined, error: undefined } });
   };
 
   return (
@@ -102,18 +155,21 @@ export function Shell() {
       </a>
       <div className="flex h-full">
         <aside
+          id="app-nav"
+          // Off-screen on small screens: keep it out of the tab order and the accessibility tree.
+          inert={drawerHidden}
           className={cx(
             "fixed inset-y-0 left-0 z-30 flex w-60 flex-col border-r border-border bg-surface transition-transform md:static md:translate-x-0",
             navOpen ? "translate-x-0" : "-translate-x-full",
           )}
         >
-          <div className="border-b border-border p-3">
+          <div className="flex items-center gap-1 border-b border-border p-3">
             <label className="sr-only" htmlFor="ws-switch">
               Workspace
             </label>
             <select
               id="ws-switch"
-              className="w-full truncate rounded-md bg-transparent px-1 py-1 text-sm font-semibold hover:bg-surface-2"
+              className="h-9 min-w-0 flex-1 truncate rounded-md bg-transparent px-1 text-sm font-semibold hover:bg-surface-2"
               value={wid}
               onChange={(e) => (e.target.value === "__new" ? navigate({ to: "/onboarding" }) : navigate({ to: "/w/$wid", params: { wid: e.target.value } }))}
             >
@@ -124,18 +180,21 @@ export function Shell() {
               ))}
               <option value="__new">+ New workspace</option>
             </select>
+            <Button variant="ghost" className="w-9 shrink-0 px-0 md:hidden" onClick={closeNav} aria-label="Close navigation">
+              ✕
+            </Button>
           </div>
           <div className="p-3">
             <button
               type="button"
               onClick={() => setPalette(true)}
-              className="flex w-full items-center justify-between rounded-md border border-border bg-bg px-2.5 py-1.5 text-sm text-muted hover:border-accent"
+              className="flex h-9 w-full items-center justify-between rounded-md border border-border bg-bg px-2.5 text-sm text-muted hover:border-accent"
             >
               Search or jump to…
               <kbd className="rounded bg-surface-2 px-1 text-xs">⌘K</kbd>
             </button>
           </div>
-          <nav aria-label="Main" className="flex-1 space-y-0.5 px-3">
+          <nav ref={navRef} aria-label="Main" className="min-h-0 flex-1 space-y-0.5 overflow-y-auto px-3">
             {NAV.map((n) => (
               <Link
                 key={n.to}
@@ -175,20 +234,20 @@ export function Shell() {
             <p className="truncate" title={me.data!.user.email}>
               {me.data!.user.name ?? me.data!.user.email}
             </p>
-            <button type="button" onClick={logout} className="mt-1 underline hover:text-fg">
+            <button type="button" onClick={logout} className="-mx-1 mt-1 rounded px-1 py-1 underline hover:text-fg">
               Sign out
             </button>
           </div>
         </aside>
-        {navOpen && <div className="fixed inset-0 z-20 bg-black/30 md:hidden" onClick={() => setNavOpen(false)} aria-hidden />}
+        {navOpen && <div className="fixed inset-0 z-20 bg-black/30 md:hidden" onClick={closeNav} aria-hidden />}
 
         <div className="flex min-w-0 flex-1 flex-col">
           <header className="flex items-center gap-2 border-b border-border px-3 py-2 md:hidden">
-            <Button variant="ghost" size="sm" onClick={() => setNavOpen(true)} aria-label="Open navigation">
+            <Button ref={menuButton} variant="ghost" className="w-10 px-0" onClick={() => setNavOpen(true)} aria-label="Open navigation" aria-expanded={navOpen} aria-controls="app-nav">
               ☰
             </Button>
             <span className="truncate font-semibold">{ws.name}</span>
-            <Button variant="ghost" size="sm" className="ml-auto" onClick={() => setPalette(true)} aria-label="Search">
+            <Button variant="ghost" className="ml-auto w-10 px-0" onClick={() => setPalette(true)} aria-label="Search">
               🔍
             </Button>
           </header>

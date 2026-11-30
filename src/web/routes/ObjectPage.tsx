@@ -2,7 +2,7 @@ import { useParams } from "@tanstack/react-router";
 import { useState } from "react";
 import { type Column, RecordTable } from "../components/RecordTable";
 import { useWorkspace } from "../components/Shell";
-import { Button, EmptyState, Select, Skeleton } from "../components/ui";
+import { Button, EmptyState, QueryError, Select, Skeleton } from "../components/ui";
 import type { FieldDef, Rec } from "../lib/api";
 import { date, relative } from "../lib/format";
 import { useFields, useObjects } from "../lib/hooks";
@@ -25,7 +25,26 @@ export function ObjectListPage() {
   const [sort, setSort] = useState("updated_desc");
   const def = objects.data?.find((o) => o.id === oid);
 
-  if (objects.isLoading) return <Skeleton className="m-6 h-64" />;
+  if (objects.isLoading) {
+    // The page's own header bar and table rows, so nothing jumps when the definition arrives.
+    return (
+      <div aria-busy className="flex h-full flex-col">
+        <div className="flex items-center gap-2 border-b border-border px-4 py-3">
+          <Skeleton className="h-7 w-28" />
+          <Skeleton className="h-9 w-full max-w-xs" />
+          <Skeleton className="ml-auto h-9 w-44" />
+        </div>
+        <div aria-hidden data-skeleton>
+          {Array.from({ length: 8 }, (_, i) => (
+            <div key={i} className="flex h-11 items-center border-b border-border px-4">
+              <Skeleton className="h-3.5 w-1/3" />
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  }
+  if (objects.error && !objects.data) return <QueryError className="m-6" error={objects.error} retry={() => objects.refetch()} />;
   if (!def) return <div className="p-6"><EmptyState title="This custom object doesn't exist">It may have been deleted by an admin.</EmptyState></div>;
 
   const columns: Column[] = [

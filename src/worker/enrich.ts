@@ -5,7 +5,9 @@
  *    with the same SSRF guard as webhooks; bodies are capped; robots.txt is
  *    respected.
  * 2. If the page is a JavaScript shell with almost no text, render it once with
- *    Browser Run (when the BROWSER binding is configured).
+ *    Browser Run (when the BROWSER binding is configured). Every request the
+ *    browser makes goes through the same guard, and images, fonts and media
+ *    are never loaded.
  * 3. Read structured facts (meta tags, Open Graph, schema.org JSON-LD, social
  *    and contact links) with HTMLRewriter. Optionally ask Workers AI for an
  *    industry label and a one-line description, treating site text as data.
@@ -122,7 +124,8 @@ export function robotsDisallowsHome(robots: string): boolean {
       lastWasAgent = false;
     }
   }
-  const mine = groups.find((g) => g.agents.some((a) => a !== "*" && ROBOTS_TOKEN.includes(a)));
+  // Our group is one that names our product token exactly ("CRMEnrichBot", optionally with a version).
+  const mine = groups.find((g) => g.agents.some((a) => a.split("/")[0].trim() === ROBOTS_TOKEN));
   const group = mine ?? groups.find((g) => g.agents.includes("*"));
   if (!group) return false;
   // Longest matching rule wins; an empty Disallow allows everything.
@@ -150,10 +153,14 @@ const clean = (s: string | null | undefined, max: number) => {
   const v = (s ?? "").replace(/\s+/g, " ").trim();
   return v ? decodeEntities(v).slice(0, max) : null;
 };
-function decodeEntities(s: string): string {
+/** Pages contain junk like "&#99999999;": leave it as written instead of throwing. */
+function codePoint(n: number, original: string): string {
+  return Number.isInteger(n) && n > 0 && n <= 0x10ffff && !(n >= 0xd800 && n <= 0xdfff) ? String.fromCodePoint(n) : original;
+}
+export function decodeEntities(s: string): string {
   return s
-    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
-    .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)))
+    .replace(/&#(\d+);/g, (m, n) => codePoint(Number(n), m))
+    .replace(/&#x([0-9a-f]+);/gi, (m, n) => codePoint(parseInt(n, 16), m))
     .replace(/&quot;/g, '"')
     .replace(/&#39;|&apos;/g, "'")
     .replace(/&lt;/g, "<")
@@ -304,18 +311,88 @@ export async function parseHomepage(html: string, url: string): Promise<Parsed> 
 
 // ------------------------------------------------------------------ pipeline
 
+/** Resource types a profile lookup never needs; skipping them keeps renders short and cheap. */
+const SKIP_RESOURCES = new Set(["image", "media", "font", "stylesheet", "websocket", "eventsource", "manifest", "other"]);
+
+/**
+ * What the headless browser may load. Every request it makes (navigations,
+ * redirects, scripts, XHR) passes through here, so the outbound-URL guard
+ * applies to the rendered path exactly as it does to plain fetches.
+ */
+export function browserRequestAllowed(url: string, resourceType: string): boolean {
+  if (/^(data|blob|about):/i.test(url)) return resourceType !== "document";
+  return isSafeOutboundUrl(url) && !SKIP_RESOURCES.has(resourceType);
+}
+
+/** The slice of a puppeteer page that rendering uses (lets tests drive it with a fake). */
+export interface RenderPage {
+  setUserAgent(ua: string): Promise<unknown>;
+  setRequestInterception(on: boolean): Promise<unknown>;
+  on(event: "request", handler: (req: { url(): string; resourceType(): string; abort(): Promise<unknown>; continue(): Promise<unknown> }) => void): unknown;
+  goto(url: string, opts: { waitUntil: "networkidle2"; timeout: number }): Promise<unknown>;
+  content(): Promise<string>;
+}
+
+export async function renderPage(page: RenderPage, url: string): Promise<string> {
+  await page.setUserAgent(USER_AGENT);
+  await page.setRequestInterception(true);
+  page.on("request", (req) => {
+    (browserRequestAllowed(req.url(), req.resourceType()) ? req.continue() : req.abort()).catch(() => {});
+  });
+  try {
+    await page.goto(url, { waitUntil: "networkidle2", timeout: 15_000 });
+  } catch (err) {
+    // Sites with chat widgets or analytics never go idle. The page itself has
+    // usually rendered by then, so read what is there instead of giving up.
+    if (!(err instanceof Error) || !/timeout/i.test(`${err.name} ${err.message}`)) throw err;
+  }
+  return page.content();
+}
+
+/** How long an idle browser stays warm for the next lookup (ms). Starting one is the slow, billed part. */
+const BROWSER_KEEP_ALIVE_MS = 60_000;
+
+/** The parts of @cloudflare/puppeteer that session reuse needs (lets tests drive it with a fake). */
+export interface BrowserLauncher<B> {
+  sessions(binding: unknown): Promise<{ sessionId: string; connectionId?: string | null }[]>;
+  connect(binding: unknown, sessionId: string): Promise<B>;
+  launch(binding: unknown, opts: { keep_alive: number }): Promise<B>;
+}
+
+/**
+ * Get a browser: reconnect to a warm session nobody is using, or start a new
+ * one that stays alive for a minute after we leave. A burst of lookups (an
+ * import, a busy inbox) then shares a few browsers instead of starting one each.
+ */
+export async function openBrowser<B>(launcher: BrowserLauncher<B>, binding: unknown): Promise<{ browser: B; reused: boolean }> {
+  try {
+    const idle = (await launcher.sessions(binding)).filter((s) => !s.connectionId);
+    for (const s of idle.slice(0, 3)) {
+      try {
+        return { browser: await launcher.connect(binding, s.sessionId), reused: true };
+      } catch {
+        // Another invocation took it first, or it just expired: try the next.
+      }
+    }
+  } catch {
+    // Listing sessions is only an optimisation.
+  }
+  return { browser: await launcher.launch(binding, { keep_alive: BROWSER_KEEP_ALIVE_MS }), reused: false };
+}
+
 async function renderWithBrowser(env: Env, url: string): Promise<string | null> {
   const binding = (env as unknown as { BROWSER?: unknown }).BROWSER;
   if (!binding) return null;
   const { default: puppeteer } = await import("@cloudflare/puppeteer");
-  const browser = await puppeteer.launch(binding as never);
+  const { browser } = await openBrowser(puppeteer as unknown as BrowserLauncher<import("@cloudflare/puppeteer").Browser>, binding);
+  // A private context per lookup: a shared browser must not carry one site's cookies or cache to the next.
+  const context = await browser.createBrowserContext();
   try {
-    const page = await browser.newPage();
-    await page.setUserAgent(USER_AGENT);
-    await page.goto(url, { waitUntil: "networkidle2", timeout: 15_000 });
-    return await page.content();
+    return await renderPage((await context.newPage()) as unknown as RenderPage, url);
   } finally {
-    await browser.close();
+    await context.close().catch(() => {});
+    // Leave the browser running for the next lookup; it shuts itself down when idle.
+    await Promise.resolve(browser.disconnect()).catch(() => {});
   }
 }
 

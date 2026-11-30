@@ -57,7 +57,7 @@ export function BarChart({
                 {s.label}
               </span>
             ))}
-          <button type="button" className="text-xs text-accent hover:underline" onClick={() => setTable((t) => !t)} aria-pressed={table}>
+          <button type="button" className="-my-1 h-7 rounded px-2 text-xs text-accent hover:bg-surface-2 hover:underline" onClick={() => setTable((t) => !t)} aria-pressed={table}>
             {table ? "Chart" : "Table"}
           </button>
         </span>

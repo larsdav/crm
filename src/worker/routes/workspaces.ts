@@ -157,6 +157,11 @@ workspaceAdmin.delete("/members/:uid", async (c) => {
     .bind(wid, uid)
     .run();
   if (!res.meta.changes) throw new AppError("not_found", "Member not found (owners can't be removed)");
+  // Their access ends here: API keys they created stop working too, and so do invites they sent.
+  await c.env.DB.batch([
+    c.env.DB.prepare(`UPDATE api_keys SET revoked_at = ? WHERE workspace_id = ? AND created_by = ? AND revoked_at IS NULL`).bind(Date.now(), wid, uid),
+    c.env.DB.prepare(`DELETE FROM invites WHERE workspace_id = ? AND invited_by = ? AND accepted_at IS NULL`).bind(wid, uid),
+  ]);
   await workspaceStub(c.env, wid).disconnectUser(uid);
   return c.body(null, 204);
 });

@@ -152,7 +152,7 @@ npm run deploy
   - **What it picks up:** description, employee count, founding year, a shared contact inbox (never a named person's address), phone, address, and LinkedIn/X/GitHub/etc. links, from meta tags, Open Graph and schema.org data. With AI on, it also suggests an industry label.
   - **Nothing is overwritten:** empty fields become suggestions you accept or dismiss, and a name guessed from an email domain ("Globex") can be replaced by the real one.
   - **Fetching rules:** plain fetch first. Browser Run renders a page only if it comes back as an empty JavaScript shell.
-  - **Safety:** robots.txt is respected, and every redirect is re-checked against the outbound-URL guard (public https hosts only). Pages are capped at 1.5 MB and 8 seconds, and the page text is treated as untrusted data in the AI prompt.
+  - **Safety:** robots.txt is respected, and every redirect is re-checked against the outbound-URL guard (public https hosts only). In Browser Run the same guard is applied to every request the page makes, and images, fonts and media are never loaded. Lookups are capped at 300 per workspace per day. Pages are capped at 1.5 MB and 8 seconds, and the page text is treated as untrusted data in the AI prompt.
   - **Tested** on real homepages (Basecamp, Shopify, Linear), including a prompt-injection attempt in the page text.
   - **Limit:** automatic lookups are capped at 100 per workspace per day, so a big import doesn't fire thousands of fetches. "Look up" on a company page works past the cap.
 
@@ -188,6 +188,18 @@ npm run deploy
 - **Reply capture** (opt-in, Settings → Email capture, admins).
   - **How it works:** emails sent from the CRM (including quotes) get a per-message Reply-To (`<alias>+r<token>@INBOUND_DOMAIN`). Replies are logged on the person, their company and open deals, and passed on to the rep's inbox with attachments. Replying to the passed-on copy goes straight to the customer.
   - **Safety:** only replies whose sender domain passes SPF, DKIM or DMARC are logged; others are still passed on, with a note. Unknown tokens are rejected, and duplicate deliveries are logged once.
+
+## Platform features added after the November 2026 review
+
+- **Two queues.** `crm-events` carries webhook deliveries; `crm-jobs` carries slower background work (website lookups, AI jobs, nightly backups, erasure clean-up). Each has a dead-letter queue. Both must exist before deploying: `npx wrangler queues create crm-jobs` and `crm-jobs-dlq` (already created in production).
+- **Nightly backups fan out** through `crm-jobs`, one message per workspace, so a slow workspace can't hold up the rest.
+- **Browser Run reuse.** Lookups reconnect to an idle browser when one is warm (browsers stay up for 60 seconds after use), each in its own private context.
+- **D1 read replication.** Each request runs in one D1 session, and a `__Host-db` cookie carries the session bookmark so a user always sees their own writes. Read replication is switched on for `crm-control` (`read_replication.mode: auto`).
+- **Rewind (point-in-time recovery).** `POST /api/w/:wid/rewind` with `{ "to": "<ISO time>", "confirm_name": "<workspace name>" }` returns the live workspace to any moment in the last 30 days. Owner-only; the response includes an `undo_bookmark`, and posting `{ "bookmark": ..., "confirm_name": ... }` undoes it. Files and search vectors created after that moment are not removed. Not available in local development.
+- **R2 lifecycle rules** on `crm-files` delete `backups/` after 31 days and `exports/` after 8, as a safety net behind the nightly clean-up (30 and 7 days).
+- **Edge rate limit.** A zone rate-limiting rule blocks an IP for 10 seconds after 30 requests in 10 seconds to `crm.predigg.com/api/auth/*`, before the Worker runs.
+- **Per-IP ceiling.** The zone is on the Free plan, which allows one edge rate-limit rule, so the general cap is in the Worker: 1,500 API requests a minute per IP, checked before any database work.
+- **Daily caps.** Emails sent from the CRM: 100 per user and 500 per workspace per day. Website lookups: 300 per workspace per day.
 
 ## Sign-in methods
 

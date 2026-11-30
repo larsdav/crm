@@ -20,10 +20,17 @@ export interface Signal {
 
 const DAY = 86_400_000;
 
-export function dealSignals(d: DealLike, now = Date.now()): Signal[] {
+/** The calendar date where the code is running: the user's own day in a browser, UTC on the server. */
+export function localDay(now = Date.now()): string {
+  const d = new Date(now);
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+/** `today` (YYYY-MM-DD) is the day a close date is compared with; it defaults to the local day. */
+export function dealSignals(d: DealLike, now = Date.now(), today = localDay(now)): Signal[] {
   if (d.stage_kind !== "open") return [];
   const out: Signal[] = [];
-  const today = new Date(now).toISOString().slice(0, 10);
   const lastTouch = Number(d.last_activity_at ?? d.created_at ?? now);
   const quietDays = Math.floor((now - lastTouch) / DAY);
   if (typeof d.close_date === "string" && d.close_date < today) {

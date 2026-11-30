@@ -2,14 +2,14 @@ import { MutationCache, QueryCache, QueryClient, QueryClientProvider } from "@ta
 import { RouterProvider } from "@tanstack/react-router";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
-import { ToastProvider } from "./components/ui";
+import { ConfirmProvider, ToastProvider } from "./components/ui";
 import { ApiError } from "./lib/api";
 import { router } from "./router";
 import "./styles.css";
 
 const onAuthError = (err: unknown) => {
   if (err instanceof ApiError && err.status === 401 && !location.pathname.startsWith("/login")) {
-    router.navigate({ to: "/login", search: { next: location.pathname } });
+    router.navigate({ to: "/login", search: { next: location.pathname + location.search, error: undefined } });
   }
 };
 
@@ -29,7 +29,9 @@ createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <QueryClientProvider client={queryClient}>
       <ToastProvider>
-        <RouterProvider router={router} />
+        <ConfirmProvider>
+          <RouterProvider router={router} />
+        </ConfirmProvider>
       </ToastProvider>
     </QueryClientProvider>
   </StrictMode>,

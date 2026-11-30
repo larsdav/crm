@@ -53,6 +53,7 @@ intel.post("/companies/:id/enrich", async (c) => {
   const rl = await c.env.RL_AI.limit({ key: `enrich:${c.get("user").id}` });
   if (!rl.success) throw new AppError("rate_limited", "Too many lookups. Try again in a minute.");
   if (!(await stub(c).companyDomain(id))) throw new AppError("validation", "Add the company's website domain first");
+  if (!(await stub(c).reserveDaily("enrich"))) throw new AppError("rate_limited", "This workspace has reached today's limit for website lookups. It resets at midnight UTC.");
   const suggestions = await runEnrichment(c.env, c.get("membership").workspace_id, id);
   return c.json({ suggestions, company: await stub(c).get("companies", id) });
 });

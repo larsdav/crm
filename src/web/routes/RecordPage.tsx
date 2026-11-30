@@ -6,10 +6,10 @@ import { RecordPicker } from "../components/RecordForms";
 import { useWorkspace } from "../components/Shell";
 import { Timeline } from "../components/Timeline";
 import { CatchMeUp, CompanyWebsite, DealHealth, Suggestions } from "../components/Intel";
-import { Button, Card, Dialog, EmptyState, Field, Input, Skeleton, Textarea, TypeToConfirm, useToast } from "../components/ui";
+import { Button, Card, Dialog, EmptyState, Field, Input, QueryError, Skeleton, SkeletonCard, Textarea, TypeToConfirm, useToast } from "../components/ui";
 import { api, ApiError, type FieldDef, type Rec } from "../lib/api";
 import { date, initials, money, personName, recordTitle, relative, TYPE_LABEL } from "../lib/format";
-import { useFields, useMembers, useObjects, usePipelines } from "../lib/hooks";
+import { invalidateConfig, invalidateRecords, useFields, useMembers, useObjects, usePipelines } from "../lib/hooks";
 import { StageBadge } from "./Deals";
 import { TaskRow } from "./Tasks";
 import { formatPhone } from "../../shared/directory";
@@ -34,10 +34,14 @@ export function RecordPage() {
 
   /** Save one field with optimistic concurrency; on conflict, reload and tell the user. */
   const save = useMutation({
-    mutationFn: (patch: Record<string, unknown>) => api<Full>(`/w/${wid}/${type}/${id}`, { method: "PATCH", body: patch, version: rec.data?.version }),
+    // Saves for one record run one after another, each sending the version the previous save
+    // produced. Two quick edits therefore never conflict with each other.
+    scope: { id: `record:${id}` },
+    mutationFn: (patch: Record<string, unknown>) =>
+      api<Full>(`/w/${wid}/${type}/${id}`, { method: "PATCH", body: patch, version: qc.getQueryData<Full>(key)?.version ?? rec.data?.version }),
     onSuccess: (data) => {
       qc.setQueryData(key, (old: Full | undefined) => ({ ...data, related: old?.related ?? data.related }));
-      qc.invalidateQueries({ queryKey: ["w", wid] });
+      invalidateRecords(qc, wid);
     },
     onError: (err) => {
       if (err instanceof ApiError && err.status === 409) qc.invalidateQueries({ queryKey: key });
@@ -49,8 +53,10 @@ export function RecordPage() {
 
   const remove = useMutation({
     mutationFn: () => api(`/w/${wid}/${type}/${id}`, { method: "DELETE" }),
+    onError: (err) => toast({ message: err.message, tone: "error" }),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["w", wid] });
+      invalidateRecords(qc, wid);
+      if (type === "records") invalidateConfig(qc, wid, "objects");
       if (type === "records") navigate({ to: "/w/$wid/o/$oid", params: { wid, oid: String(rec.data?.object_id) } });
       else navigate({ to: type === "deals" ? "/w/$wid/deals" : type === "people" ? "/w/$wid/people" : "/w/$wid/companies", params: { wid } });
       toast({
@@ -59,8 +65,14 @@ export function RecordPage() {
         action: {
           label: "Undo",
           onClick: async () => {
-            await api(`/w/${wid}/${type}/${id}/restore`, { method: "POST" });
-            qc.invalidateQueries({ queryKey: ["w", wid] });
+            try {
+              await api(`/w/${wid}/${type}/${id}/restore`, { method: "POST" });
+            } catch (e) {
+              toast({ message: e instanceof Error ? `Couldn't undo: ${e.message}` : "Couldn't undo", tone: "error" });
+              return;
+            }
+            invalidateRecords(qc, wid);
+            if (type === "records") invalidateConfig(qc, wid, "objects");
             navigate({ to: "/w/$wid/$type/$id", params: { wid, type: type!, id } });
           },
         },
@@ -69,8 +81,16 @@ export function RecordPage() {
   });
 
   if (!type) return <EmptyState title="Unknown record type" />;
-  if (rec.isLoading) return <Skeleton className="m-6 h-96" />;
-  if (rec.error || !rec.data) return <div className="p-6"><EmptyState title="Record not found">{rec.error?.message}</EmptyState></div>;
+  if (rec.isLoading) return <RecordSkeleton />;
+  if (rec.error && !rec.data) {
+    // "Not found" only when the server says so; anything else is a failure you can retry.
+    return rec.error instanceof ApiError && rec.error.status === 404 ? (
+      <div className="p-6"><EmptyState title="Record not found">It may have been deleted, or the link is wrong.</EmptyState></div>
+    ) : (
+      <QueryError className="m-6" error={rec.error} retry={() => rec.refetch()} title="Couldn't load this record" />
+    );
+  }
+  if (!rec.data) return <RecordSkeleton />;
   const r = rec.data;
   const title = recordTitle(type, r);
   const ownerOptions = members.data?.members.map((m) => ({ value: m.id, label: m.name ?? m.email })) ?? [];
@@ -87,8 +107,8 @@ export function RecordPage() {
           .map((o) => ({ def: o, items: (r.related.records ?? []).filter((x) => x.object_id === o.id) }));
 
   return (
-    <div className="mx-auto grid max-w-6xl gap-6 p-4 md:p-8 lg:grid-cols-[360px_1fr]">
-      <div className="space-y-4">
+    <div className="mx-auto grid max-w-6xl grid-cols-1 gap-6 p-4 md:p-8 lg:grid-cols-[360px_minmax(0,1fr)]">
+      <div className="min-w-0 space-y-4">
         <header className="flex items-start gap-3">
           <div aria-hidden className="flex size-11 shrink-0 items-center justify-center rounded-full bg-accent-soft font-semibold text-accent">
             {initials(title)}
@@ -107,7 +127,7 @@ export function RecordPage() {
             {type === "deals" && <StageBadge kind={r.stage_kind as string} name={r.stage_name as string} />}
           </div>
         </header>
-        {type === "people" && canEdit && Boolean(r.email) && <SendEmail wid={wid} personId={id} to={String(r.email)} firstName={String(r.first_name)} />}
+        {type === "people" && canEdit && Boolean(r.email) && <SendEmail wid={wid} personId={id} to={String(r.email)} firstName={r.first_name ? String(r.first_name) : ""} />}
 
         {type === "deals" && <DealHealth deal={r} />}
         <Card title="Details">
@@ -119,11 +139,22 @@ export function RecordPage() {
                 label="Email"
                 kind="email"
                 value={r.email as string}
-                display={<a className="text-accent hover:underline" href={`mailto:${r.email}`} onClick={(e) => e.stopPropagation()}>{String(r.email)}</a>}
+                action={
+                  r.email ? (
+                    <a
+                      className="flex size-8 shrink-0 items-center justify-center rounded-md text-accent hover:bg-surface-2"
+                      href={`mailto:${encodeURIComponent(String(r.email)).replace(/%40/g, "@")}`}
+                      aria-label={`Open your mail app to email ${r.email}`}
+                      title="Open in your mail app"
+                    >
+                      ✉
+                    </a>
+                  ) : undefined
+                }
                 disabled={!canEdit}
                 onSave={set("email")}
               />
-              <EditableField label="Phone" value={r.phone as string} disabled={!canEdit} onSave={set("phone")} />
+              <EditableField label="Phone" kind="tel" value={r.phone as string} disabled={!canEdit} onSave={set("phone")} />
               <EditableField label="Title" value={r.title as string} disabled={!canEdit} onSave={set("title")} />
               <EditableField label="LinkedIn" kind="url" value={r.linkedin_url as string} disabled={!canEdit} onSave={set("linkedin_url")} />
               <LinkField label="Company" wid={wid} type="companies" id={r.company_id as string} name={r.company_name as string} canEdit={canEdit} onSave={set("company_id")} />
@@ -213,6 +244,7 @@ export function RecordPage() {
         </Card>
 
         {canEdit && (
+          // One click, but reversible: the toast that follows offers Undo.
           <Button variant="ghost" className="text-danger" onClick={() => remove.mutate()} loading={remove.isPending}>
             Delete {typeLabel.toLowerCase()}
           </Button>
@@ -263,26 +295,73 @@ function DealFields({ r, wid, canEdit, set }: { r: Rec; wid: string; canEdit: bo
 function LinkField({
   label, wid, type, id, name, canEdit, onSave,
 }: { label: string; wid: string; type: "people" | "companies" | "deals"; id: string | null; name: string | null; canEdit: boolean; onSave: (v: string | null) => Promise<unknown> }) {
+  // The picker (and its two queries) only exists while it's open.
+  const [open, setOpen] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const change = async (v: string | null) => {
+    setSaving(true);
+    try {
+      await onSave(v);
+      setOpen(false);
+    } catch {
+      // The save mutation already showed the error; keep the picker open to try again.
+    } finally {
+      setSaving(false);
+    }
+  };
   return (
-    <details className="group py-1.5 text-sm">
-      <summary className="grid cursor-pointer grid-cols-[110px_1fr] gap-2 list-none">
-        <span className="pt-1 text-muted">{label}</span>
-        <span className="rounded-md px-2 py-1 hover:bg-surface-2">
-          {id ? (
-            <Link to="/w/$wid/$type/$id" params={{ wid, type, id }} className="text-accent hover:underline" onClick={(e) => e.stopPropagation()}>
-              {name ?? "View"}
-            </Link>
-          ) : (
-            <span className="text-muted">{canEdit ? "Add…" : "—"}</span>
+    <div className="py-1.5 text-sm">
+      <div className="grid grid-cols-[110px_1fr] items-start gap-2">
+        <span className="pt-[6px] text-muted">{label}</span>
+        <div className="flex min-w-0 items-start gap-1">
+          <span className={`min-h-8 min-w-0 flex-1 break-words border border-transparent px-2.5 py-[5px] ${saving ? "opacity-50" : ""}`}>
+            {id ? (
+              <Link to="/w/$wid/$type/$id" params={{ wid, type, id }} className="text-accent hover:underline">
+                {name ?? "View"}
+              </Link>
+            ) : (
+              <span className="text-muted">—</span>
+            )}
+          </span>
+          {canEdit && (
+            <Button size="sm" variant="ghost" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
+              {open ? "Done" : id ? "Change" : "Add"}
+              <span className="sr-only"> {label.toLowerCase()}</span>
+            </Button>
           )}
-        </span>
-      </summary>
-      {canEdit && (
+        </div>
+      </div>
+      {open && canEdit && (
         <div className="mt-2 pl-[118px]">
-          <RecordPicker wid={wid} type={type} value={id} onChange={(v) => onSave(v)} />
+          <RecordPicker wid={wid} type={type} value={id} onChange={change} />
         </div>
       )}
-    </details>
+    </div>
+  );
+}
+
+/** Same two columns, header, cards and composer as the loaded page. */
+function RecordSkeleton() {
+  return (
+    <div aria-busy className="mx-auto grid max-w-6xl grid-cols-1 gap-6 p-4 md:p-8 lg:grid-cols-[360px_minmax(0,1fr)]">
+      <div className="min-w-0 space-y-4">
+        <div className="flex items-start gap-3">
+          <Skeleton className="size-11 shrink-0 rounded-full" />
+          <div className="flex-1 space-y-2 pt-1">
+            <Skeleton className="h-3 w-16" />
+            <Skeleton className="h-6 w-48" />
+          </div>
+        </div>
+        <SkeletonCard lines={7} />
+        <SkeletonCard lines={2} />
+        <SkeletonCard lines={2} />
+      </div>
+      <div className="min-w-0 space-y-4">
+        <Skeleton className="h-36 rounded-[var(--radius-card)]" />
+        <Skeleton className="h-28 rounded-[var(--radius-card)]" />
+        <Skeleton className="h-28 rounded-[var(--radius-card)]" />
+      </div>
+    </div>
   );
 }
 
@@ -329,14 +408,15 @@ function SendEmail({ wid, personId, to, firstName }: { wid: string; personId: st
   const toast = useToast();
   const [open, setOpen] = useState(false);
   const [subject, setSubject] = useState("");
-  const [body, setBody] = useState(`Hi ${firstName},\n\n`);
+  const greeting = `Hi${firstName ? ` ${firstName}` : ""},\n\n`;
+  const [body, setBody] = useState(greeting);
   const send = useMutation({
     mutationFn: () => api(`/w/${wid}/emails`, { body: { person_id: personId, subject, body } }),
     onSuccess: () => {
       setOpen(false);
       setSubject("");
-      setBody(`Hi ${firstName},\n\n`);
-      qc.invalidateQueries({ queryKey: ["w", wid] });
+      setBody(greeting);
+      invalidateRecords(qc, wid);
       toast({ message: "Email sent and logged", tone: "info" });
     },
   });
@@ -350,10 +430,10 @@ function SendEmail({ wid, personId, to, firstName }: { wid: string; personId: st
           className="space-y-3"
           onSubmit={(e) => {
             e.preventDefault();
-            send.mutate();
+            if (!send.isPending && subject.trim() && body.trim()) send.mutate();
           }}
         >
-          <Field label="Subject">{(p) => <Input {...p} autoFocus value={subject} onChange={(e) => setSubject(e.target.value)} />}</Field>
+          <Field label="Subject">{(p) => <Input {...p} autoFocus autoComplete="off" maxLength={200} value={subject} onChange={(e) => setSubject(e.target.value)} />}</Field>
           <Field label="Message" hint="Sent as plain text. Replies go to your own inbox. BCC your workspace address on replies to log them.">
             {(p) => <Textarea {...p} className="min-h-48" value={body} onChange={(e) => setBody(e.target.value)} />}
           </Field>
@@ -383,7 +463,7 @@ function PrivacyActions({ wid, id, name }: { wid: string; id: string; name: stri
       await navigate({ to: "/w/$wid/people", params: { wid } });
       qc.removeQueries({ queryKey: ["w", wid, "people", id] });
       qc.removeQueries({ queryKey: ["w", wid, "timeline", "people", id] });
-      qc.invalidateQueries({ queryKey: ["w", wid] });
+      invalidateRecords(qc, wid);
       toast({ message: `Erased. ${r.activities_deleted} private items deleted, ${r.activities_redacted} shared items redacted.`, tone: "info" });
     },
   });
@@ -391,7 +471,7 @@ function PrivacyActions({ wid, id, name }: { wid: string; id: string; name: stri
     <Card title="Privacy">
       <p className="mb-3 text-xs text-muted">For data access and deletion requests (GDPR, CCPA).</p>
       <div className="flex flex-wrap gap-2">
-        <a href={`/api/w/${wid}/people/${id}/privacy-export`} download className="inline-flex h-7 items-center rounded-md border border-border bg-surface px-2.5 text-xs font-medium hover:bg-surface-2">
+        <a href={`/api/w/${wid}/people/${id}/privacy-export`} download className="inline-flex h-8 items-center rounded-md border border-border bg-surface px-2.5 text-xs font-medium hover:bg-surface-2">
           Export their data
         </a>
         <Button size="sm" variant="ghost" className="text-danger" onClick={() => setOpen(true)}>

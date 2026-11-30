@@ -63,7 +63,7 @@ export function toDateInput(ts: number | null | undefined): string {
   const d = new Date(ts);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
-/** End of the chosen local day as epoch ms, or null. */
+/** 5pm (end of the working day) on the chosen local date as epoch ms, or null. */
 export function fromDateInput(v: string): number | null {
   if (!v) return null;
   const [y, m, d] = v.split("-").map(Number);

@@ -10,13 +10,13 @@ import {
   type ReportField,
   type ReportObjectInfo,
   type ReportSpec,
-} from "../../shared/reports";
+} from "../../shared/report-core";
 import { BarChart } from "../components/BarChart";
 import { useWorkspace } from "../components/Shell";
-import { Badge, Button, Card, cx, EmptyState, Field, Input, Select, Skeleton, useToast } from "../components/ui";
+import { Badge, Button, Card, cx, EmptyState, Field, Input, QueryError, Select, Skeleton, useConfirm, useToast } from "../components/ui";
 import { api, ApiError } from "../lib/api";
 import { money } from "../lib/format";
-import { useFeatures, useMembers } from "../lib/hooks";
+import { useDebounced, useFeatures, useMembers } from "../lib/hooks";
 
 interface Result {
   rows: { label: string | null; value: number; count: number }[];
@@ -77,6 +77,7 @@ export function ReportsPage() {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const toast = useToast();
+  const confirm = useConfirm();
   const features = useFeatures(wid);
   const members = useMembers(wid);
   const catalogQ = useQuery({ queryKey: ["w", wid, "reports", "catalog"], queryFn: () => api<{ catalog: ReportObjectInfo[]; currencies: string[] }>(`/w/${wid}/reports/catalog`) });
@@ -105,13 +106,21 @@ export function ReportsPage() {
   const obj = findObject(catalog, spec);
   const ready = runnable(spec);
   const specKey = JSON.stringify(ready);
+  // Run once editing pauses: typing a filter value shouldn't fire a query per keystroke.
+  const runKey = useDebounced(specKey, 300);
+  const runSpec = useMemo(() => JSON.parse(runKey) as ReportSpec, [runKey]);
+  // A deep link to a saved report waits for that report instead of first running (and flashing) the default one.
+  const missingSaved = !!search.report && savedQ.isSuccess && !savedQ.isFetching && !saved;
+  const waitingForSaved = !!search.report && loadedId !== search.report && !savedQ.isError && !missingSaved;
   const result = useQuery({
-    queryKey: ["w", wid, "reports", "run", specKey],
-    queryFn: () => api<Result>(`/w/${wid}/reports/run`, { body: { spec: ready } }),
-    enabled: !!obj,
+    queryKey: ["w", wid, "reports", "run", runKey],
+    queryFn: ({ signal }) => api<Result>(`/w/${wid}/reports/run`, { body: { spec: runSpec }, signal }),
+    // Only once the debounced spec has caught up with what's on screen: never a stale or default spec.
+    enabled: !!findObject(catalog, runSpec) && !waitingForSaved && runKey === specKey,
     placeholderData: keepPreviousData,
     retry: false,
   });
+  const updating = result.isFetching || runKey !== specKey;
 
   const ask = useMutation({
     mutationFn: (question: string) => api<{ spec: ReportSpec; result: Result }>(`/w/${wid}/reports/ask`, { body: { question } }),
@@ -129,6 +138,8 @@ export function ReportsPage() {
         ? api<Saved>(`/w/${wid}/reports/${saved.id}`, { method: "PUT", body: { name, spec: runnable(spec) } })
         : api<Saved>(`/w/${wid}/reports`, { body: { name, spec: runnable(spec) } }),
     onSuccess: (r) => {
+      // What's on screen is already this report: mark it loaded so nothing reloads or flashes.
+      setLoadedId(r.id);
       qc.invalidateQueries({ queryKey: ["w", wid, "reports", "saved"] });
       navigate({ to: "/w/$wid/reports", params: { wid }, search: { report: r.id } });
       toast({ message: "Report saved", tone: "info" });
@@ -148,8 +159,8 @@ export function ReportsPage() {
   const canChange = saved && canEdit && (saved.created_by === userId || isAdmin);
 
   return (
-    <div className="mx-auto grid max-w-6xl gap-6 p-4 md:p-8 lg:grid-cols-[220px_1fr]">
-      <aside aria-label="Saved reports" className="space-y-2">
+    <div className="mx-auto grid max-w-6xl grid-cols-1 gap-6 p-4 md:p-8 lg:grid-cols-[220px_minmax(0,1fr)]">
+      <aside aria-label="Saved reports" className="min-w-0 space-y-2">
         <h1 className="text-xl font-semibold">Reports</h1>
         <Button
           size="sm"
@@ -162,7 +173,14 @@ export function ReportsPage() {
           New report
         </Button>
         <p className="pt-2 text-xs font-medium uppercase tracking-wide text-muted">Saved</p>
-        {savedQ.data?.length ? (
+        {savedQ.isLoading ? (
+          <div aria-hidden data-skeleton className="space-y-2 px-2 py-1.5">
+            <Skeleton className="h-4 w-36" />
+            <Skeleton className="h-4 w-28" />
+          </div>
+        ) : savedQ.error ? (
+          <QueryError error={savedQ.error} retry={() => savedQ.refetch()} title="Couldn't load saved reports" />
+        ) : savedQ.data?.length ? (
           <ul className="space-y-0.5">
             {savedQ.data.map((r) => (
               <li key={r.id}>
@@ -185,26 +203,45 @@ export function ReportsPage() {
       </aside>
 
       <div className="min-w-0 space-y-4">
-        {features.data?.ai && <AskBox onAsk={(q) => ask.mutate(q)} pending={ask.isPending} error={ask.error?.message} />}
+        {features.data?.ai && <AskBox onAsk={(q) => !ask.isPending && ask.mutate(q)} pending={ask.isPending} error={ask.error?.message} />}
+        {missingSaved && (
+          <p role="status" className="rounded-[var(--radius-card)] border border-border bg-surface px-4 py-3 text-sm text-muted">
+            That saved report no longer exists. Here's a new one to start from.
+          </p>
+        )}
 
-        {catalogQ.isLoading ? (
-          <Skeleton className="h-40" />
+        {catalogQ.isLoading || waitingForSaved ? (
+          <BuilderSkeleton />
+        ) : catalogQ.error ? (
+          <QueryError error={catalogQ.error} retry={() => catalogQ.refetch()} title="Couldn't load report settings" />
         ) : (
           <Builder spec={spec} setSpec={setSpec} catalog={catalog} currencies={catalogQ.data?.currencies ?? []} members={members.data?.members ?? []} />
         )}
 
         <Card
-          title={<span className="text-sm font-normal text-muted">{obj ? describeSpec(ready, catalog, memberName) : "Pick what to report on"}</span>}
-          actions={result.isFetching && <span className="text-xs text-muted">Updating…</span>}
+          title={<span className="text-sm font-normal text-muted">{obj && !waitingForSaved ? describeSpec(ready, catalog, memberName) : catalogQ.isLoading || waitingForSaved ? "Loading…" : "Pick what to report on"}</span>}
+          actions={updating && obj && !waitingForSaved && <span className="shrink-0 text-xs text-muted">Updating…</span>}
         >
-          {result.error ? (
+          {catalogQ.error ? (
+            <p className="text-sm text-muted">Report settings didn't load, so there's nothing to run yet.</p>
+          ) : result.error ? (
             <p role="alert" className="text-sm text-danger">
               {result.error instanceof ApiError ? result.error.message : "Couldn't run this report"}
             </p>
-          ) : !result.data ? (
-            <Skeleton className="h-48" />
+          ) : !result.data || waitingForSaved ? (
+            // Headline number, then bars: the shape of a result.
+            <div aria-hidden data-skeleton className="space-y-4">
+              <Skeleton className="h-9 w-32" />
+              <div className="space-y-2">
+                {[100, 85, 70, 45, 30].map((w) => (
+                  <Skeleton key={w} className="h-6" />
+                ))}
+              </div>
+            </div>
           ) : (
-            <ResultView spec={ready} r={result.data} labelOf={(l) => labelText(l, result.data!.label_type, spec, memberName)} />
+            <div className={cx("transition-opacity", result.isPlaceholderData && "opacity-60")}>
+              <ResultView spec={runSpec} r={result.data} labelOf={(l) => labelText(l, result.data!.label_type, runSpec, memberName)} />
+            </div>
           )}
         </Card>
 
@@ -216,16 +253,16 @@ export function ReportsPage() {
               save.mutate(!canChange);
             }}
           >
-            <Field label="Report name">{(p) => <Input {...p} className="w-72" value={name} onChange={(e) => setName(e.target.value)} placeholder="Open pipeline by stage" />}</Field>
+            <Field label="Report name">{(p) => <Input {...p} className="w-72 max-w-full" autoComplete="off" maxLength={120} value={name} onChange={(e) => setName(e.target.value)} placeholder="Open pipeline by stage" />}</Field>
             <Button type="submit" variant="primary" loading={save.isPending} disabled={!name.trim() || !obj}>
               {canChange ? "Save changes" : "Save report"}
             </Button>
             {canChange && (
               <>
-                <Button onClick={() => save.mutate(true)} disabled={!name.trim()}>
+                <Button onClick={() => save.mutate(true)} disabled={!name.trim() || !obj || save.isPending}>
                   Save as new
                 </Button>
-                <Button variant="ghost" className="text-danger" onClick={() => confirm(`Delete "${saved!.name}"?`) && remove.mutate(saved!.id)}>
+                <Button variant="ghost" className="text-danger" loading={remove.isPending} onClick={async () => (await confirm({ title: `Delete "${saved!.name}"?`, body: "The saved report is removed for everyone. Your data isn't affected.", action: "Delete report", danger: true })) && remove.mutate(saved!.id)}>
                   Delete
                 </Button>
               </>
@@ -252,7 +289,7 @@ function AskBox({ onAsk, pending, error }: { onAsk: (q: string) => void; pending
         Ask a question
       </label>
       <div className="flex gap-2">
-        <Input id={id} value={q} onChange={(e) => setQ(e.target.value)} placeholder="e.g. Won revenue by owner this quarter" maxLength={500} />
+        <Input id={id} autoComplete="off" value={q} onChange={(e) => setQ(e.target.value)} placeholder="e.g. Won revenue by owner this quarter" maxLength={500} />
         <Button type="submit" variant="primary" loading={pending} disabled={q.trim().length < 3}>
           Ask
         </Button>
@@ -262,7 +299,8 @@ function AskBox({ onAsk, pending, error }: { onAsk: (q: string) => void; pending
           <button
             key={ex}
             type="button"
-            className="rounded-full border border-border bg-bg px-2.5 py-0.5 text-xs text-muted hover:border-accent hover:text-fg"
+            className="h-7 rounded-full border border-border bg-bg px-3 text-xs text-muted hover:border-accent hover:text-fg disabled:opacity-50"
+            disabled={pending}
             onClick={() => {
               setQ(ex);
               onAsk(ex);
@@ -279,6 +317,29 @@ function AskBox({ onAsk, pending, error }: { onAsk: (q: string) => void; pending
       )}
       <p className="mt-2 text-xs text-muted">The answer is built from the report settings below, so you can check and adjust exactly what's counted.</p>
     </form>
+  );
+}
+
+/** Outline of the settings card: four selects, the Filters label and its button. */
+function BuilderSkeleton() {
+  return (
+    <div aria-hidden data-skeleton className="rounded-[var(--radius-card)] border border-border">
+      <div className="border-b border-border px-4 py-3">
+        <Skeleton className="h-4 w-28" />
+      </div>
+      <div className="p-4">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          {[0, 1, 2, 3].map((i) => (
+            <div key={i} className="space-y-1">
+              <Skeleton className="h-4 w-14" />
+              <Skeleton className="h-9" />
+            </div>
+          ))}
+        </div>
+        <Skeleton className="mb-2 mt-4 h-5 w-12" />
+        <Skeleton className="h-8 w-24" />
+      </div>
+    </div>
   );
 }
 
@@ -321,7 +382,7 @@ function Builder({
 
   return (
     <Card title="Report settings">
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <Field label="Show">
           {(p) => (
             <Select
@@ -482,7 +543,7 @@ function Builder({
                   </Select>
                 )}
                 {f && !["empty", "not_empty"].includes(flt.op) && <FilterValue field={f} value={flt.value} onChange={(value) => update({ value })} members={members} />}
-                <Button size="sm" variant="ghost" aria-label="Remove filter" onClick={() => set({ filters: spec.filters.filter((_, j) => j !== i) })}>
+                <Button variant="ghost" className="w-9 px-0" aria-label="Remove filter" onClick={() => set({ filters: spec.filters.filter((_, j) => j !== i) })}>
                   ✕
                 </Button>
               </li>
@@ -514,7 +575,7 @@ function FilterValue({
 }: {
   field: ReportField;
   value: unknown;
-  onChange: (v: string | number | boolean) => void;
+  onChange: (v: string | number | boolean | undefined) => void;
   members: { id: string; name: string | null; email: string }[];
 }) {
   if (field.type === "user") {
@@ -558,14 +619,16 @@ function FilterValue({
       <Input
         aria-label="Value"
         type="number"
+        inputMode="decimal"
         className="w-32"
         value={value === undefined ? "" : String(value)}
-        onChange={(e) => onChange(Number(e.target.value))}
+        // Empty means "no value yet" (the filter is left out), not zero.
+        onChange={(e) => onChange(e.target.value === "" ? undefined : Number(e.target.value))}
         placeholder={field.type === "money" ? "10000" : ""}
       />
     );
   }
-  return <Input aria-label="Value" className="w-44" value={String(value ?? "")} onChange={(e) => onChange(e.target.value)} />;
+  return <Input aria-label="Value" className="w-44" autoComplete="off" value={String(value ?? "")} onChange={(e) => onChange(e.target.value)} />;
 }
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -631,7 +694,7 @@ function HBars({ rows, format, full, showCount }: { rows: { label: string; value
   return (
     <figure className="min-w-0">
       <figcaption className="mb-2 flex justify-end">
-        <button type="button" className="text-xs text-accent hover:underline" onClick={() => setTable((t) => !t)} aria-pressed={table}>
+        <button type="button" className="h-7 rounded px-2 text-xs text-accent hover:bg-surface-2 hover:underline" onClick={() => setTable((t) => !t)} aria-pressed={table}>
           {table ? "Chart" : "Table"}
         </button>
       </figcaption>

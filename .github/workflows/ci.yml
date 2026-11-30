@@ -39,6 +39,7 @@ jobs:
           CRM_LOCAL_ONLY=1 npx vite preview --port 5173 --strictPort &
           npx wait-on -t 60000 http://localhost:5173/api/health
           E2E_OUT=e2e-artifacts npm run e2e
+          E2E_OUT=e2e-artifacts npm run e2e:regressions
       - if: failure()
         uses: actions/upload-artifact@v4
         with:

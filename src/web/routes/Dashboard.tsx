@@ -1,10 +1,10 @@
-import { useQuery } from "@tanstack/react-query";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useState } from "react";
 import { dealSignals } from "../../shared/health";
 import { BarChart } from "../components/BarChart";
 import { useWorkspace } from "../components/Shell";
-import { Badge, Card, EmptyState, Select, Skeleton } from "../components/ui";
+import { Badge, Card, cx, EmptyState, QueryError, Select, Skeleton, SkeletonCard } from "../components/ui";
 import { api, type Rec } from "../lib/api";
 import { money } from "../lib/format";
 import { useMembers, usePipelines } from "../lib/hooks";
@@ -30,7 +30,12 @@ export function DashboardPage() {
   const [owner, setOwner] = useState<string>("");
   const [currency, setCurrency] = useState<string>("");
   const params = new URLSearchParams(Object.entries({ pipeline_id: pipeline, owner_id: owner, currency }).filter(([, v]) => v) as [string, string][]);
-  const q = useQuery({ queryKey: ["w", wid, "dashboard", params.toString()], queryFn: () => api<DashboardData>(`/w/${wid}/dashboard?${params}`) });
+  const q = useQuery({
+    queryKey: ["w", wid, "dashboard", params.toString()],
+    queryFn: ({ signal }) => api<DashboardData>(`/w/${wid}/dashboard?${params}`, { signal }),
+    // Changing a filter keeps the current numbers on screen (dimmed) until the new ones arrive.
+    placeholderData: keepPreviousData,
+  });
   const d = q.data;
   const cur = d?.currency ?? "USD";
   const fmt = (minor: number) => money(minor, cur, true);
@@ -55,6 +60,7 @@ export function DashboardPage() {
         {/* One row of filters above the charts. */}
         {pipelines.data && pipelines.data.length > 1 && (
           <Select aria-label="Pipeline" className="w-40" value={pipeline} onChange={(e) => setPipeline(e.target.value)}>
+            <option value="">All pipelines</option>
             {pipelines.data.map((p) => (
               <option key={p.id} value={p.id}>
                 {p.name}
@@ -80,9 +86,10 @@ export function DashboardPage() {
         )}
       </header>
 
-      {q.isLoading && <Skeleton className="h-96" />}
+      {q.isLoading && <DashboardSkeleton />}
+      {q.error && <QueryError error={q.error} retry={() => q.refetch()} title="Couldn't load the dashboard" />}
       {d && (
-        <>
+        <div aria-busy={q.isPlaceholderData || undefined} className={cx("space-y-6 transition-opacity", q.isPlaceholderData && "opacity-60")}>
           <section aria-label="Headline numbers" className="grid grid-cols-2 gap-3 md:grid-cols-4">
             <Stat label="Open pipeline" value={money(openAmount, cur, true)} sub={`${openCount} deals`} />
             <Stat label="Weighted pipeline" value={money(openWeighted, cur, true)} sub="by stage probability" />
@@ -98,7 +105,7 @@ export function DashboardPage() {
             />
           </section>
 
-          <div className="grid gap-4 lg:grid-cols-2">
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
             <Card>
               <BarChart
                 title="Open pipeline by stage"
@@ -164,8 +171,34 @@ export function DashboardPage() {
               </ul>
             )}
           </Card>
-        </>
+        </div>
       )}
+    </div>
+  );
+}
+
+/** Four stat tiles, four chart cards and the attention list: the loaded page's outline. */
+function DashboardSkeleton() {
+  return (
+    <div aria-hidden data-skeleton className="space-y-6">
+      <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+        {[0, 1, 2, 3].map((i) => (
+          <div key={i} className="space-y-2 rounded-[var(--radius-card)] border border-border p-4">
+            <Skeleton className="h-3 w-20" />
+            <Skeleton className="h-8 w-24" />
+            <Skeleton className="h-3 w-16" />
+          </div>
+        ))}
+      </div>
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        {[0, 1, 2, 3].map((i) => (
+          <div key={i} className="space-y-3 rounded-[var(--radius-card)] border border-border p-4">
+            <Skeleton className="h-4 w-40" />
+            <Skeleton className="h-[196px] w-full" />
+          </div>
+        ))}
+      </div>
+      <SkeletonCard lines={3} />
     </div>
   );
 }

@@ -399,4 +399,13 @@ export const TENANT_MIGRATIONS: string[] = [
   );
   CREATE INDEX reply_tokens_age ON reply_tokens(created_at);
   `,
+  /* 12: indexes for lookups by activity and by time */ `
+  -- "Which records does this activity belong to?" (deal contact counts, search targets, erasure, webhooks).
+  -- The primary key leads with (object_type, object_id), so without this every such lookup scanned.
+  CREATE INDEX activity_links_activity ON activity_links(activity_id, object_type);
+  -- Dashboard activity chart and reports filter activities by time.
+  CREATE INDEX activities_occurred ON activities(occurred_at);
+  -- Retention clean-up.
+  CREATE INDEX automation_runs_at ON automation_runs(at);
+  `,
 ];

@@ -61,6 +61,17 @@ describe("passkeys", () => {
     expect(unknown.json.detail).toContain("isn't registered");
   });
 
+  it("requires the authenticator to verify the user (PIN or biometric), not just a touch", async () => {
+    const ip = { "cf-connecting-ip": "198.51.100.32" };
+    const login = await api("/auth/passkeys/login/options", { method: "POST", headers: ip });
+    expect(login.json.options.userVerification).toBe("required");
+    // Flags 0x01 = user present only (no verification): must be refused.
+    const touchOnly = await auth.assert(login.json.options, { flags: 0x01 });
+    expect((await api("/auth/passkeys/login/verify", { body: { challenge_id: login.json.challenge_id, response: touchOnly }, headers: ip })).status).toBe(401);
+    const reg = await api("/auth/passkeys/register/options", { method: "POST", session: s });
+    expect(reg.json.options.authenticatorSelection.userVerification).toBe("required");
+  });
+
   it("removes a passkey", async () => {
     const id = (await api("/auth/passkeys", { session: s })).json.items[0].id;
     expect((await api(`/auth/passkeys/${id}`, { method: "DELETE", session: s })).status).toBe(204);
@@ -87,9 +98,9 @@ describe("Google sign-in (OIDC)", () => {
   }
 
   /** Runs start -> (fake Google) -> callback; returns the callback response. */
-  async function flow(claims: (nonce: string) => Record<string, unknown>, opts: { tamperState?: boolean } = {}) {
+  async function flow(claims: (nonce: string) => Record<string, unknown>, opts: { tamperState?: boolean; next?: string } = {}) {
     const ip = { "cf-connecting-ip": `198.51.100.${40 + Math.floor(Math.random() * 100)}` };
-    const start = await exports.default.fetch(`${ORIGIN}/api/auth/oauth/google/start?next=/w/abc`, { headers: ip, redirect: "manual" });
+    const start = await exports.default.fetch(`${ORIGIN}/api/auth/oauth/google/start?next=${encodeURIComponent(opts.next ?? "/w/abc")}`, { headers: ip, redirect: "manual" });
     expect(start.status).toBe(302);
     const loc = new URL(start.headers.get("location")!);
     expect(loc.origin).toBe("https://accounts.google.com");
@@ -133,18 +144,31 @@ describe("Google sign-in (OIDC)", () => {
   });
 
   it("refuses unverified emails, wrong nonce, wrong audience and state mismatches", async () => {
+    // Errors are fixed codes, never free text in the URL (the login page maps them to messages).
     const cases: [string, (n: string) => Record<string, unknown>, { tamperState?: boolean }?][] = [
-      ["unverified", (nonce) => ({ sub: "s2", email: uniqueEmail(), email_verified: false, nonce })],
-      ["nonce", () => ({ sub: "s3", email: uniqueEmail(), email_verified: true, nonce: "other" })],
-      ["audience", (nonce) => ({ sub: "s4", email: uniqueEmail(), email_verified: true, nonce, aud: "someone-else" })],
-      ["state", (nonce) => ({ sub: "s5", email: uniqueEmail(), email_verified: true, nonce }), { tamperState: true }],
+      ["email_unverified", (nonce) => ({ sub: "s2", email: uniqueEmail(), email_verified: false, nonce })],
+      ["unverified", () => ({ sub: "s3", email: uniqueEmail(), email_verified: true, nonce: "other" })],
+      ["unverified", (nonce) => ({ sub: "s4", email: uniqueEmail(), email_verified: true, nonce, aud: "someone-else" })],
+      ["expired", (nonce) => ({ sub: "s5", email: uniqueEmail(), email_verified: true, nonce }), { tamperState: true }],
     ];
     for (const [name, claims, opts] of cases) {
       const res = await flow(claims, opts);
       expect(res.status, name).toBe(302);
-      expect(res.headers.get("location"), name).toMatch(/^\/login\?error=/);
+      expect(res.headers.get("location"), name).toBe(`/login?error=${name}`);
       expect(res.headers.getSetCookie().some((c) => c.startsWith("__Host-sid=")), name).toBe(false);
       vi.restoreAllMocks();
     }
+  });
+
+  it("never redirects off-site after sign-in, whatever `next` says", async () => {
+    // "/\\host" and "//host" are read by browsers as another site.
+    for (const next of ["/\\evil.example/x", "//evil.example/x", "https://evil.example/", "/ok\\..\\evil", "javascript:alert(1)"]) {
+      const res = await flow((nonce) => ({ sub: `redir-${next}`, email: uniqueEmail("r"), email_verified: true, nonce }), { next });
+      expect(res.status, next).toBe(302);
+      expect(res.headers.get("location"), next).toBe("/");
+      vi.restoreAllMocks();
+    }
+    const ok = await flow((nonce) => ({ sub: "redir-ok", email: uniqueEmail("r"), email_verified: true, nonce }), { next: "/w/abc/deals?view=board" });
+    expect(ok.headers.get("location")).toBe("/w/abc/deals?view=board");
   });
 });
