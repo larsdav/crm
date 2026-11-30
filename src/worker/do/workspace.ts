@@ -135,7 +135,7 @@ export interface InboundEmail {
 }
 
 /** Daily caps per workspace (UTC day). Per-user email caps live in the control plane. */
-export const DAILY_LIMITS = { email: 500, enrich: 300 } as const;
+export const DAILY_LIMITS = { email: 500, enrich: 300, records: 300 } as const;
 /** How long history that nobody reads any more is kept. The audit log (events) is kept longest. */
 export const RETENTION_DAYS = { events: 730, automation_runs: 90, suggestions: 90 } as const;
 
@@ -1944,6 +1944,54 @@ export class WorkspaceDO extends DurableObject<Env> {
     return results;
   }
 
+  // ---------------------------------------------------------------- public records
+
+  /** Name and state to search public records with. */
+  async companyIdentity(id: string): Promise<{ name: string; state: string | null } | null> {
+    const co = this.sql.exec(`SELECT name, state FROM companies WHERE id = ? AND deleted_at IS NULL`, id).toArray()[0];
+    return co ? { name: co.name as string, state: (co.state as string) ?? null } : null;
+  }
+
+  /**
+   * Link a public record (SEC filer, nonprofit, federal contractor) to a
+   * company, or unlink one with record = null. Empty company fields become
+   * suggestions; nothing a person entered is overwritten.
+   */
+  async setPublicRecord(id: string, source: string, record: Values | null, actor: { id: string }): Promise<number> {
+    let added = 0;
+    let found = false;
+    this.ctx.storage.transactionSync(() => {
+      const co = this.sql.exec(`SELECT * FROM companies WHERE id = ? AND deleted_at IS NULL`, id).toArray()[0];
+      if (!co) return;
+      found = true;
+      const now = Date.now();
+      const all = (co.public_records ? JSON.parse(co.public_records as string) : {}) as Record<string, Values>;
+      if (record) all[source] = record;
+      else delete all[source];
+      this.sql.exec(
+        `UPDATE companies SET public_records = ?, updated_at = ?, version = version + 1 WHERE id = ?`,
+        Object.keys(all).length ? JSON.stringify(all) : null, now, id,
+      );
+      this.sql.exec(
+        `DELETE FROM suggestions WHERE object_type = 'companies' AND object_id = ? AND status = 'open' AND json_extract(payload, '$.source') = ?`,
+        id, source,
+      );
+      this.event("updated", "companies", id, actor.id, { public_records: { [source]: record ? { id: record.id, name: record.name } : null } });
+      if (!record) return;
+      for (const [field, value] of Object.entries((record.fill ?? {}) as Record<string, unknown>)) {
+        if (typeof value !== "string" || !value.trim() || (co[field] !== null && co[field] !== "")) continue;
+        this.sql.exec(
+          `INSERT INTO suggestions (id, activity_id, object_type, object_id, kind, payload, created_at) VALUES (?, NULL, 'companies', ?, 'update_field', ?, ?)`,
+          ulid(), id, JSON.stringify({ field, value: value.trim(), source }), now,
+        );
+        added++;
+      }
+    });
+    if (!found) throw new AppError("not_found", "Company not found");
+    this.broadcast({ type: "change", object_type: "companies", id, op: "update", actor_id: actor.id });
+    return added;
+  }
+
   // ---------------------------------------------------------------- enrichment
 
   /**
@@ -2806,7 +2854,7 @@ export function ftsQuery(text: string): string | null {
 
 function parseRow(row: Row): Values {
   const out: Values = { ...row };
-  for (const k of ["custom", "metadata", "options", "data", "events", "trigger", "actions", "enrichment", "bill_to"]) {
+  for (const k of ["custom", "metadata", "options", "data", "events", "trigger", "actions", "enrichment", "public_records", "bill_to"]) {
     if (typeof out[k] === "string") {
       try {
         out[k] = JSON.parse(out[k] as string);

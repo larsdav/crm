@@ -16,6 +16,7 @@ import { type AppEnv, type Ctx, jsonBody, workspaceStub } from "../lib/context";
 import { reportSpec } from "../../shared/reports";
 import { AppError, fromUnknown } from "../lib/errors";
 import { hybridSearch } from "../lib/search";
+import { fetchPublicRecord, searchPublicRecords } from "../records";
 import { addInput, addToCrm, searchDirectory, searchQuery } from "./directory";
 import { formatQty } from "../../shared/quotes";
 
@@ -195,6 +196,32 @@ const TOOLS: Record<string, Tool> = {
     input: addInput,
     write: true,
     run: async (c, a) => addToCrm(c.env, c.get("membership").workspace_id, a.ids, c.get("user").id),
+  },
+  search_public_records: {
+    description:
+      "Look a CRM company up in public records: SEC EDGAR (publicly traded companies), IRS nonprofit records (via ProPublica) and SAM.gov (federal contractors, when a SAM.gov key is configured). Searches by the company's name and state unless a query is given. Returns candidates; use link_public_record with the right one.",
+    input: z.object({ company_id: z.string(), query: z.string().min(2).max(120).optional() }),
+    write: true,
+    run: async (c, a) => {
+      const co = await stub(c).companyIdentity(a.company_id);
+      if (!co) throw new AppError("not_found", "Company not found");
+      if (!(await stub(c).reserveDaily("records"))) throw new AppError("rate_limited", "Today's limit for public-record lookups is reached");
+      const name = a.query ?? co.name;
+      return { query: { name, state: co.state }, sources: await searchPublicRecords(c.env, { name, state: co.state }) };
+    },
+  },
+  link_public_record: {
+    description: "Link a public record (a candidate from search_public_records) to a company. Stores its facts on the company and suggests values for empty fields.",
+    input: z.object({ company_id: z.string(), source: z.enum(["sec", "nonprofit", "sam"]), id: z.string().max(20) }),
+    write: true,
+    run: async (c, a) => {
+      if (!(await stub(c).companyIdentity(a.company_id))) throw new AppError("not_found", "Company not found");
+      if (!(await stub(c).reserveDaily("records"))) throw new AppError("rate_limited", "Today's limit for public-record lookups is reached");
+      const record = await fetchPublicRecord(c.env, a.source, a.id);
+      if (!record) throw new AppError("not_found", "That record wasn't found at the source");
+      const suggestions = await stub(c).setPublicRecord(a.company_id, a.source, record as never, actor(c));
+      return { linked: { source: a.source, id: record.id, name: record.name, url: record.url }, facts: record.facts, suggestions };
+    },
   },
   pipeline_overview: {
     description: "Pipeline totals by stage, 6-month weighted forecast, 90-day win rate, and open deals with health warnings.",

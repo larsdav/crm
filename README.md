@@ -199,6 +199,13 @@ npm run deploy
   - `GET /api/w/:wid/warehouse/<table>.csv` streams a whole table.
   - `GET /api/w/:wid/changes?after=<seq>&limit=` is an incremental change feed; keep `next_after` as the cursor.
   - **Excluded:** webhook signing secrets and internal tables. Money is in minor units, and timestamps are Unix milliseconds.
+- **Public records** on each company page, looked up on demand (nothing is bulk-loaded, so no database storage is used beyond the records people link):
+  - **SEC EDGAR:** publicly traded companies (ticker, SIC industry, state of incorporation, latest 10-K/10-Q). The SEC asks for a contact address in each request's user agent: set the `SEC_CONTACT_EMAIL` variable to a monitored mailbox (it falls back to `MAIL_FROM`).
+  - **IRS nonprofit records** via ProPublica Nonprofit Explorer: EIN, 501(c) status, NTEE category, revenue and assets, latest Form 990.
+  - **SAM.gov:** federal contractors (UEI, CAGE, registration status, NAICS). Off until a free SAM.gov API key is added as the `SAM_API_KEY` secret (`npx wrangler secret put SAM_API_KEY --env production`, or Worker → Settings → Variables and Secrets). Points of contact are never requested.
+  - People pick the right match; its facts are stored on the company, and empty fields (industry, phone, address, domain) come back as suggestions. 300 lookups per workspace per day.
+  - API: `GET /api/w/:wid/companies/:id/public-records/search`, `POST .../public-records` `{ source, id }`, `DELETE .../public-records/:source`. MCP tools: `search_public_records`, `link_public_record`.
+- **Nationwide directory (not loaded).** A U.S.-wide Overture extract (17.3M places, release 2026-11-18) is kept in Google Drive. Loaded into D1 it would take roughly 12 GB, beyond one D1 database's 10 GB limit and the plan's included 5 GB, so only Minnesota is loaded for now.
 
 ## Platform features added after the November 2026 review
 

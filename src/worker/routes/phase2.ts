@@ -256,6 +256,21 @@ export function openApiDocument(appUrl: string) {
       "/w/{workspace_id}/directory/add": {
         post: { summary: "Add listings as companies (deduped)", requestBody: { content: { "application/json": { schema: schema(z.object({ ids: z.array(z.string()).max(100) })) } } }, responses: { 200: { description: "{ added, linked, items }" } } },
       },
+      "/w/{workspace_id}/companies/{id}/public-records/search": {
+        get: {
+          summary: "Find a company in public records: SEC EDGAR, IRS nonprofit records (ProPublica) and SAM.gov (when configured). Defaults to the company's name and state.",
+          parameters: [{ name: "q", in: "query" }, { name: "state", in: "query" }],
+          responses: { 200: { description: "{ query, sources: { sec, nonprofit, sam } }, each { items } or { error } or { disabled }" } },
+        },
+      },
+      "/w/{workspace_id}/companies/{id}/public-records": {
+        post: {
+          summary: "Link a public record to the company; empty fields become suggestions",
+          requestBody: { content: { "application/json": { schema: schema(z.object({ source: z.enum(["sec", "nonprofit", "sam"]), id: z.string().max(20) })) } } },
+          responses: { 200: { description: "{ suggestions, company }" } },
+        },
+      },
+      "/w/{workspace_id}/companies/{id}/public-records/{source}": { delete: { summary: "Unlink a public record", responses: { 200: { description: "{ ok }" } } } },
       "/w/{workspace_id}/search": { get: { summary: "Full-text search", parameters: [{ name: "q", in: "query", required: true }], responses: { 200: { description: "Hits" } } } },
       "/w/{workspace_id}/pipelines": { get: { summary: "Pipelines and stages", responses: { 200: { description: "Pipelines" } } } },
       "/w/{workspace_id}/{type}/{id}/timeline": { get: { summary: "Activity timeline for a person, company or deal", responses: { 200: { description: "Activities" } } } },

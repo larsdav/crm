@@ -9,4 +9,8 @@ interface Env {
   MICROSOFT_CLIENT_SECRET?: string;
   /** "off" disables automatic website lookups (the test runner sets this). */
   ENRICHMENT?: string;
+  /** SAM.gov public API key (free, from a SAM.gov account). Turns on federal-contractor lookups. */
+  SAM_API_KEY?: string;
+  /** Contact address sent to SEC EDGAR with each lookup, as the SEC asks. Defaults to MAIL_FROM. */
+  SEC_CONTACT_EMAIL?: string;
 }

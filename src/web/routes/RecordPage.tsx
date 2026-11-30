@@ -5,7 +5,7 @@ import { EditableField } from "../components/EditableField";
 import { RecordPicker } from "../components/RecordForms";
 import { useWorkspace } from "../components/Shell";
 import { Timeline } from "../components/Timeline";
-import { CatchMeUp, CompanyWebsite, DealHealth, Suggestions } from "../components/Intel";
+import { CatchMeUp, CompanyWebsite, DealHealth, PublicRecords, Suggestions } from "../components/Intel";
 import { Button, Card, cx, Dialog, EmptyState, Field, Input, openRowLink, QueryError, ROW_LINK, Skeleton, SkeletonCard, Textarea, TypeToConfirm, useConfirm, useToast } from "../components/ui";
 import { api, ApiError, type FieldDef, type Rec } from "../lib/api";
 import { date, initials, money, personName, recordTitle, relative, TYPE_LABEL } from "../lib/format";
@@ -208,6 +208,7 @@ export function RecordPage() {
         </Card>
 
         {type === "companies" && <CompanyWebsite company={r} />}
+        {type === "companies" && <PublicRecords company={r} />}
         {type === "deals" && <DealQuotes wid={wid} deal={r} items={r.related.quotes ?? []} />}
 
         {r.related.people && (

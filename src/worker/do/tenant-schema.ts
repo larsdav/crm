@@ -408,4 +408,7 @@ export const TENANT_MIGRATIONS: string[] = [
   -- Retention clean-up.
   CREATE INDEX automation_runs_at ON automation_runs(at);
   `,
+  /* 13: public records linked to a company (SEC, IRS nonprofit, SAM.gov), keyed by source */ `
+  ALTER TABLE companies ADD COLUMN public_records TEXT;
+  `,
 ];

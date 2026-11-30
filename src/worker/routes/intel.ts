@@ -4,6 +4,7 @@ import { aiEnabled, summarize, vectorsEnabled } from "../ai";
 import { type AppEnv, type Ctx, jsonBody, parse, requireRole, workspaceStub } from "../lib/context";
 import { AppError } from "../lib/errors";
 import { runEnrichment } from "../queue";
+import { fetchPublicRecord, RECORD_SOURCES, type RecordSource, samEnabled, searchPublicRecords } from "../records";
 
 /** Phase 3 routes, mounted at /api/w/:wid before the generic record routes. */
 export const intel = new Hono<AppEnv>();
@@ -57,6 +58,51 @@ intel.post("/companies/:id/enrich", async (c) => {
   const suggestions = await runEnrichment(c.env, c.get("membership").workspace_id, id);
   return c.json({ suggestions, company: await stub(c).get("companies", id) });
 });
+
+/**
+ * Public records (SEC EDGAR, IRS nonprofit records, SAM.gov), looked up on
+ * demand. Searching shows candidates; linking one stores it on the company.
+ */
+const recordsBudget = async (c: Ctx) => {
+  const rl = await c.env.RL_AI.limit({ key: `records:${c.get("user").id}` });
+  if (!rl.success) throw new AppError("rate_limited", "Too many lookups. Try again in a minute.");
+  if (!(await stub(c).reserveDaily("records"))) throw new AppError("rate_limited", "This workspace has reached today's limit for public-record lookups. It resets at midnight UTC.");
+};
+
+intel.get("/companies/:id/public-records/search", async (c) => {
+  requireRole(c, "member");
+  const id = recordId(c);
+  const q = parse(z.object({ q: z.string().trim().min(2).max(120).optional(), state: z.string().regex(/^[A-Z]{2}$/).optional() }), c.req.query());
+  const co = await stub(c).companyIdentity(id);
+  if (!co) throw new AppError("not_found", "Not found");
+  await recordsBudget(c);
+  const name = q.q ?? co.name;
+  const state = q.state ?? co.state;
+  return c.json({ query: { name, state }, sources: await searchPublicRecords(c.env, { name, state }) });
+});
+
+const SOURCE = z.enum(RECORD_SOURCES as [RecordSource, ...RecordSource[]]);
+intel.post("/companies/:id/public-records", async (c) => {
+  requireRole(c, "member");
+  const id = recordId(c);
+  const body = parse(z.object({ source: SOURCE, id: z.string().trim().min(1).max(20) }), await jsonBody(c, 1000));
+  if (body.source === "sam" && !samEnabled(c.env)) throw new AppError("validation", "SAM.gov lookups need a SAM.gov API key");
+  if (!(await stub(c).companyIdentity(id))) throw new AppError("not_found", "Not found");
+  await recordsBudget(c);
+  const record = await fetchPublicRecord(c.env, body.source, body.id);
+  if (!record) throw new AppError("not_found", "That record wasn't found at the source");
+  const suggestions = await stub(c).setPublicRecord(id, body.source, record as never, { id: c.get("user").id });
+  return c.json({ suggestions, company: await stub(c).get("companies", id) });
+});
+
+intel.delete("/companies/:id/public-records/:source", async (c) => {
+  requireRole(c, "member");
+  const source = parse(SOURCE, c.req.param("source"));
+  await stub(c).setPublicRecord(recordId(c), source, null, { id: c.get("user").id });
+  return c.json({ ok: true });
+});
+
+intel.get("/public-records/sources", (c) => c.json({ sec: true, nonprofit: true, sam: samEnabled(c.env) }));
 
 intel.get("/dashboard", async (c) => {
   const q = parse(

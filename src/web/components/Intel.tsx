@@ -1,10 +1,11 @@
+import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { dealSignals } from "../../shared/health";
 import { api, type Rec } from "../lib/api";
 import { relative } from "../lib/format";
 import { invalidateRecords, useFeatures } from "../lib/hooks";
 import { useWorkspace } from "./Shell";
-import { Badge, Button, Card, Skeleton, useToast } from "./ui";
+import { Badge, Button, Card, Input, Skeleton, useToast } from "./ui";
 
 type RecordType = "people" | "companies" | "deals";
 
@@ -106,12 +107,16 @@ function List({ title, items }: { title: string; items: string[] }) {
   );
 }
 
-const FIELD_LABEL: Record<string, string> = { description: "About", title: "Title", phone: "Phone", industry: "Industry", size: "Size", name: "Name" };
+const FIELD_LABEL: Record<string, string> = {
+  description: "About", title: "Title", phone: "Phone", industry: "Industry", size: "Size", name: "Name",
+  domain: "Domain", street: "Street", city: "City", state: "State", postal_code: "ZIP",
+};
+const SUGGESTION_SOURCE: Record<string, string> = { website: "their website", sec: "SEC EDGAR", nonprofit: "IRS nonprofit records", sam: "SAM.gov" };
 
 interface Suggestion {
   id: string;
   kind: "update_field" | "create_task";
-  payload: { field?: string; value?: string; title?: string; due_in_days?: number | null; source?: "website" };
+  payload: { field?: string; value?: string; title?: string; due_in_days?: number | null; source?: string };
   created_at: number;
 }
 
@@ -140,7 +145,7 @@ export function Suggestions({ type, id }: { type: RecordType; id: string }) {
                 <>
                   Set <strong>{FIELD_LABEL[s.payload.field ?? ""] ?? s.payload.field}</strong> to “
                   <span title={s.payload.value}>{(s.payload.value ?? "").length > 220 ? `${s.payload.value!.slice(0, 220)}…` : s.payload.value}</span>”
-                  <span className="text-xs text-muted"> · from {s.payload.source === "website" ? "their website" : "an email"}</span>
+                  <span className="text-xs text-muted"> · from {SUGGESTION_SOURCE[s.payload.source ?? ""] ?? "an email"}</span>
                 </>
               ) : (
                 <>
@@ -269,6 +274,188 @@ export function CompanyWebsite({ company }: { company: Rec }) {
           )}
         </p>
       )}
+    </Card>
+  );
+}
+
+// ------------------------------------------------------------------ public records
+
+type RecordSource = "sec" | "nonprofit" | "sam";
+const SOURCES: { key: RecordSource; label: string; what: string }[] = [
+  { key: "sec", label: "SEC EDGAR", what: "Publicly traded companies" },
+  { key: "nonprofit", label: "IRS nonprofit records", what: "Tax-exempt organizations, via ProPublica" },
+  { key: "sam", label: "SAM.gov", what: "Federal contractors" },
+];
+interface Candidate {
+  source: RecordSource;
+  id: string;
+  name: string;
+  detail: string;
+  city: string | null;
+  state: string | null;
+}
+interface PublicRecord {
+  id: string;
+  name: string;
+  url: string;
+  facts: { label: string; value: string; href?: string }[];
+  fetched_at: number;
+}
+type SourceResult = { items: Candidate[] } | { error: string } | { disabled: string };
+
+/**
+ * Public records (SEC filings, IRS nonprofit records, federal contractor
+ * registrations), looked up on demand. A person picks the right match; only
+ * that one record is saved on the company.
+ */
+export function PublicRecords({ company }: { company: Rec }) {
+  const { wid, canEdit } = useWorkspace();
+  const qc = useQueryClient();
+  const toast = useToast();
+  const linked = (company.public_records ?? {}) as Partial<Record<RecordSource, PublicRecord>>;
+  const [open, setOpen] = useState(false);
+  const [q, setQ] = useState("");
+  const [submitted, setSubmitted] = useState<string | null>(null);
+  const search = useQuery({
+    queryKey: ["w", wid, "public-records", company.id, submitted],
+    queryFn: () =>
+      api<{ query: { name: string; state: string | null }; sources: Record<RecordSource, SourceResult> }>(
+        `/w/${wid}/companies/${company.id}/public-records/search${submitted ? `?${new URLSearchParams({ q: submitted })}` : ""}`,
+      ),
+    enabled: open,
+    staleTime: 10 * 60_000,
+    retry: false,
+  });
+  const link = useMutation({
+    mutationFn: (c: Candidate) => api<{ suggestions: number }>(`/w/${wid}/companies/${company.id}/public-records`, { body: { source: c.source, id: c.id } }),
+    onSuccess: (r, c) => {
+      invalidateRecords(qc, wid);
+      setOpen(false);
+      toast({ message: `Linked to ${c.name}${r.suggestions ? `: ${r.suggestions} suggestion${r.suggestions === 1 ? "" : "s"} below` : ""}`, tone: "info" });
+    },
+    onError: (err) => toast({ message: err.message, tone: "error" }),
+  });
+  const unlink = useMutation({
+    mutationFn: (source: RecordSource) => api(`/w/${wid}/companies/${company.id}/public-records/${source}`, { method: "DELETE" }),
+    onSuccess: () => invalidateRecords(qc, wid),
+    onError: (err) => toast({ message: err.message, tone: "error" }),
+  });
+  const linkedSources = SOURCES.filter((s) => linked[s.key]);
+  return (
+    <Card
+      title="Public records"
+      actions={
+        canEdit && (
+          <Button size="sm" onClick={() => setOpen((o) => !o)} aria-expanded={open}>
+            {open ? "Close" : linkedSources.length ? "Find more" : "Find"}
+          </Button>
+        )
+      }
+    >
+      {linkedSources.length === 0 && !open && (
+        <p className="text-sm text-muted">Not linked. Find this company in SEC filings, IRS nonprofit records or SAM.gov to see its registrations and filings.</p>
+      )}
+      <div className="space-y-4">
+        {linkedSources.map((s) => {
+          const r = linked[s.key]!;
+          return (
+            <div key={s.key} className="text-sm">
+              <div className="mb-1 flex items-center gap-2">
+                <Badge tone="accent">{s.label}</Badge>
+                <a className="min-w-0 flex-1 truncate font-medium hover:underline" href={r.url} target="_blank" rel="noopener noreferrer">
+                  {r.name} ↗
+                </a>
+                {canEdit && (
+                  <Button size="sm" variant="ghost" loading={unlink.isPending && unlink.variables === s.key} onClick={() => unlink.mutate(s.key)}>
+                    Unlink
+                  </Button>
+                )}
+              </div>
+              <dl className="grid grid-cols-[minmax(90px,140px)_1fr] gap-x-2 gap-y-1">
+                {r.facts.map((f) => (
+                  <div key={f.label} className="contents">
+                    <dt className="text-muted">{f.label}</dt>
+                    <dd className="min-w-0 break-words">
+                      {f.href ? (
+                        <a className="text-accent hover:underline" href={f.href} target="_blank" rel="noopener noreferrer">
+                          {f.value} ↗
+                        </a>
+                      ) : (
+                        f.value
+                      )}
+                    </dd>
+                  </div>
+                ))}
+              </dl>
+              <p className="mt-1 text-xs text-muted">Checked {relative(r.fetched_at)}</p>
+            </div>
+          );
+        })}
+        {open && (
+          <div className={linkedSources.length ? "border-t border-border pt-4" : undefined}>
+            <form
+              className="mb-3 flex gap-2"
+              onSubmit={(e) => {
+                e.preventDefault();
+                setSubmitted(q.trim().length >= 2 ? q.trim() : null);
+              }}
+            >
+              <Input aria-label="Name to search public records for" placeholder={String(company.name)} value={q} onChange={(e) => setQ(e.target.value)} />
+              <Button type="submit" loading={search.isFetching}>
+                Search
+              </Button>
+            </form>
+            {search.isPending ? (
+              <Skeleton className="h-24" />
+            ) : search.error ? (
+              <p role="alert" className="text-sm text-danger">
+                {search.error.message}
+              </p>
+            ) : (
+              <div className="space-y-3">
+                <p className="text-xs text-muted">
+                  Results for “{search.data.query.name}”{search.data.query.state && ` in ${search.data.query.state}`}. Pick the one that is this company.
+                </p>
+                {SOURCES.map((s) => {
+                  const r = search.data.sources[s.key];
+                  return (
+                    <section key={s.key} aria-label={s.label}>
+                      <h3 className="text-xs font-semibold uppercase tracking-wide text-muted">
+                        {s.label} <span className="font-normal normal-case tracking-normal">· {s.what}</span>
+                      </h3>
+                      {"disabled" in r ? (
+                        <p className="text-sm text-muted">{r.disabled}</p>
+                      ) : "error" in r ? (
+                        <p className="text-sm text-danger">{r.error}</p>
+                      ) : r.items.length === 0 ? (
+                        <p className="text-sm text-muted">No matches.</p>
+                      ) : (
+                        <ul className="divide-y divide-border">
+                          {r.items.map((c) => (
+                            <li key={c.id} className="flex items-center gap-2 py-1.5 text-sm">
+                              <span className="min-w-0 flex-1">
+                                <span className="block truncate font-medium">{c.name}</span>
+                                <span className="block truncate text-xs text-muted">{[c.detail, [c.city, c.state].filter(Boolean).join(", ")].filter(Boolean).join(" · ")}</span>
+                              </span>
+                              {linked[s.key]?.id === c.id ? (
+                                <Badge tone="success">Linked</Badge>
+                              ) : (
+                                <Button size="sm" loading={link.isPending && link.variables?.id === c.id} disabled={link.isPending} onClick={() => link.mutate(c)}>
+                                  {linked[s.key] ? "Replace" : "Link"}
+                                </Button>
+                              )}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </section>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
     </Card>
   );
 }
