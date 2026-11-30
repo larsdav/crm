@@ -189,6 +189,17 @@ npm run deploy
   - **How it works:** emails sent from the CRM (including quotes) get a per-message Reply-To (`<alias>+r<token>@INBOUND_DOMAIN`). Replies are logged on the person, their company and open deals, and passed on to the rep's inbox with attachments. Replying to the passed-on copy goes straight to the customer.
   - **Safety:** only replies whose sender domain passes SPF, DKIM or DMARC are logged; others are still passed on, with a note. Unknown tokens are rejected, and duplicate deliveries are logged once.
 
+- **Offline mode**: recently viewed pages open without a connection.
+  - **What's saved:** the app shell is cached by a service worker (`public/sw.js`; it never caches `/api`). Successful workspace reads are kept in IndexedDB for 24 hours; directory, report and search results are not.
+  - **While offline:** a banner shows. Edits wait and are sent on reconnect while the tab stays open.
+  - **Clearing:** saved data is removed on sign-out, sign-out everywhere and account deletion.
+
+- **Warehouse feed** for BI tools (BigQuery, Snowflake, Fivetran/Airbyte HTTP sources, spreadsheets). Use an API key or an admin session.
+  - `GET /api/w/:wid/warehouse/tables` lists the tables.
+  - `GET /api/w/:wid/warehouse/<table>.csv` streams a whole table.
+  - `GET /api/w/:wid/changes?after=<seq>&limit=` is an incremental change feed; keep `next_after` as the cursor.
+  - **Excluded:** webhook signing secrets and internal tables. Money is in minor units, and timestamps are Unix milliseconds.
+
 ## Sign-in methods
 
 - **Email link** (always on) with Turnstile bot protection.

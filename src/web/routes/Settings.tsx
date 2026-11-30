@@ -6,7 +6,8 @@ import { Badge, Button, Card, Field, Input, Select, TypeToConfirm, useToast } fr
 import { api, ApiError, type FieldDef } from "../lib/api";
 import { guessField, IMPORT_FIELDS, parseCsv } from "../lib/csv";
 import { TYPE_LABEL } from "../lib/format";
-import { useFields, useMe, useMembers, useObjects } from "../lib/hooks";
+import { useFields, useMe, useMembers, useObjects, invalidateWorkspace } from "../lib/hooks";
+import { clearOfflineData } from "../lib/offline";
 import type { ObjectDef } from "../lib/api";
 import { ApiKeys, Automations, Duplicates, Webhooks } from "./Automation";
 import { SwitchCrm } from "./Importer";
@@ -285,7 +286,7 @@ function CustomObjects() {
   const [icon, setIcon] = useState(ICONS[1]);
   const [links, setLinks] = useState({ companies: true, people: false, deals: false });
   const [deleting, setDeleting] = useState<ObjectDef | null>(null);
-  const refresh = () => qc.invalidateQueries({ queryKey: ["w", wid] });
+  const refresh = () => invalidateWorkspace(qc, wid, "objects", "fields");
   const create = useMutation({
     mutationFn: () => api<ObjectDef>(`/w/${wid}/objects`, { body: { singular, plural: plural || `${singular}s`, icon, links } }),
     onSuccess: (o) => {
@@ -559,7 +560,7 @@ function Import() {
     onSuccess: (r) => {
       setResult(r);
       setRows(null);
-      qc.invalidateQueries({ queryKey: ["w", wid] });
+      invalidateWorkspace(qc, wid);
     },
   });
 
@@ -792,15 +793,17 @@ function Account() {
   const [deleting, setDeleting] = useState(false);
   const delAccount = useMutation({
     mutationFn: () => api("/me", { method: "DELETE", body: { confirm_email: me.data?.user.email } }),
-    onSuccess: () => {
+    onSuccess: async () => {
       qc.clear();
+      await clearOfflineData();
       navigate({ to: "/login", search: { next: undefined } });
     },
   });
   const logoutAll = useMutation({
     mutationFn: () => api("/auth/logout-all", { method: "POST" }),
-    onSuccess: () => {
+    onSuccess: async () => {
       qc.clear();
+      await clearOfflineData();
       navigate({ to: "/login", search: { next: undefined } });
     },
   });

@@ -1,4 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { invalidateWorkspace } from "../lib/hooks";
 import { useState } from "react";
 import { useWorkspace } from "../components/Shell";
 import { Badge, Button, Card, Field, Input, Select } from "../components/ui";
@@ -49,7 +50,7 @@ export function SwitchCrm() {
     onSuccess: (r) => {
       setResults(r);
       setProgress(null);
-      qc.invalidateQueries({ queryKey: ["w", wid] });
+      invalidateWorkspace(qc, wid, "pipelines");
     },
     onError: () => setProgress(null),
   });

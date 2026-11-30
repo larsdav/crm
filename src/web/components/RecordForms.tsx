@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type FormEvent, useEffect, useState } from "react";
 import { api, ApiError, type Page, type Rec } from "../lib/api";
 import { fromDateInput, personName, TYPE_LABEL } from "../lib/format";
-import { useMembers, useObjects, usePipelines } from "../lib/hooks";
+import { useMembers, useObjects, usePipelines, invalidateWorkspace } from "../lib/hooks";
 import { Button, Dialog, Field, Input, Select, Textarea, useToast } from "./ui";
 
 export type CreateType = "people" | "companies" | "deals" | "tasks" | "records";
@@ -98,7 +98,7 @@ export function CreateDialog({
       return api<Rec>(`/w/${wid}/${type}`, { body });
     },
     onSuccess: (r) => {
-      qc.invalidateQueries({ queryKey: ["w", wid] });
+      invalidateWorkspace(qc, wid);
       // Other types open the new record, which is confirmation enough.
       if (type === "tasks") toast({ message: "Task created", tone: "info" });
       onCreated(type, r.id);

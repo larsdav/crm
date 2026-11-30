@@ -2,7 +2,7 @@ import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-q
 import { useState } from "react";
 import { type Activity, api, type Page } from "../lib/api";
 import { dateTime, relative } from "../lib/format";
-import { useMembers } from "../lib/hooks";
+import { useMembers, invalidateWorkspace } from "../lib/hooks";
 import { useWorkspace } from "./Shell";
 import { Badge, Button, cx, Skeleton, Textarea, useToast } from "./ui";
 
@@ -97,7 +97,7 @@ function Composer({ type, id }: { type: "people" | "companies" | "deals" | "reco
     mutationFn: () => api(`/w/${wid}/notes`, { body: { target_type: type, target_id: id, body, type: kind } }),
     onSuccess: () => {
       setBody("");
-      qc.invalidateQueries({ queryKey: ["w", wid] });
+      invalidateWorkspace(qc, wid);
     },
     onError: (e) => toast({ message: e.message, tone: "error" }),
   });

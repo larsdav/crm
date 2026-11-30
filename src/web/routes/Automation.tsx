@@ -4,7 +4,7 @@ import { useWorkspace } from "../components/Shell";
 import { Badge, Button, Card, Field, Input, Select, Textarea, useToast } from "../components/ui";
 import { api, ApiError } from "../lib/api";
 import { personName, relative } from "../lib/format";
-import { useMembers, useObjects, usePipelines } from "../lib/hooks";
+import { useMembers, useObjects, usePipelines, invalidateWorkspace } from "../lib/hooks";
 
 // ------------------------------------------------------------------ API keys
 
@@ -481,7 +481,7 @@ export function Duplicates() {
   const merge = useMutation({
     mutationFn: ({ keep, drop }: { keep: string; drop: string }) => api(`/w/${wid}/${type}/${keep}/merge`, { body: { duplicate_id: drop } }),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["w", wid] });
+      invalidateWorkspace(qc, wid);
       toast({ message: "Merged", tone: "info" });
     },
     onError: (e) => toast({ message: e.message, tone: "error" }),

@@ -23,15 +23,33 @@ function AuthLayout({ title, children }: { title: string; children: React.ReactN
 /** "/" decides where you belong. */
 export function Home() {
   const me = useMe();
-  if (me.isLoading) return <FullPageSpinner />;
+  if (me.isPending) return <LoadingOrOffline />;
   if (me.error) return <Navigate to="/login" search={{ next: undefined }} />;
   const pending = sessionStorage.getItem(INVITE_KEY);
   if (pending) return <Navigate to="/invite" hash={`token=${pending}`} />;
   const first = me.data?.workspaces[0];
+  // A copy saved for offline use can be out of date: confirm with the server before sending someone to onboarding.
+  if (!first && me.isFetching) return <FullPageSpinner />;
   if (!first) return <Navigate to="/onboarding" />;
   const last = localStorage.getItem("last-workspace");
   const target = me.data!.workspaces.find((w) => w.id === last) ?? first;
   return <Navigate to="/w/$wid" params={{ wid: target.id }} />;
+}
+
+/**
+ * "Pending" (no data yet) rather than "loading": while saved offline data is
+ * being restored nothing is fetching yet, and that must not look like "no
+ * workspaces". Offline with nothing saved, say so instead of spinning forever.
+ */
+export function LoadingOrOffline() {
+  if (typeof navigator !== "undefined" && !navigator.onLine) {
+    return (
+      <div className="flex h-full items-center justify-center p-6 text-center text-sm text-muted">
+        You're offline, and nothing from this workspace is saved on this device yet. Connect once and recently viewed pages will open offline.
+      </div>
+    );
+  }
+  return <FullPageSpinner />;
 }
 
 export function FullPageSpinner() {
@@ -238,7 +256,7 @@ export function InvitePage() {
       navigate({ to: "/w/$wid", params: { wid: r.workspace_id } });
     },
   });
-  if (me.isLoading) return <FullPageSpinner />;
+  if (me.isPending) return <LoadingOrOffline />;
   if (me.error) {
     sessionStorage.setItem(INVITE_KEY, token);
     return (

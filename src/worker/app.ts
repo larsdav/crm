@@ -14,6 +14,7 @@ import { importer } from "./routes/importer";
 import { reports } from "./routes/reports";
 import { quotes } from "./routes/quotes";
 import { directory } from "./routes/directory";
+import { warehouse } from "./routes/warehouse";
 import { mcp } from "./routes/mcp";
 import { sha256 } from "./lib/util";
 import { workspaceAdmin, workspaces } from "./routes/workspaces";
@@ -119,6 +120,7 @@ app.route("/w/:wid", importer);
 app.route("/w/:wid", reports);
 app.route("/w/:wid", quotes);
 app.route("/w/:wid", directory);
+app.route("/w/:wid", warehouse);
 app.route("/w/:wid", crm);
 
 app.notFound(() => problem(new AppError("not_found", "Not found")));

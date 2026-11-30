@@ -9,7 +9,7 @@ import { CatchMeUp, CompanyWebsite, DealHealth, Suggestions } from "../component
 import { Button, Card, Dialog, EmptyState, Field, Input, Skeleton, Textarea, TypeToConfirm, useToast } from "../components/ui";
 import { api, ApiError, type FieldDef, type Rec } from "../lib/api";
 import { date, initials, money, personName, recordTitle, relative, TYPE_LABEL } from "../lib/format";
-import { useFields, useMembers, useObjects, usePipelines } from "../lib/hooks";
+import { useFields, useMembers, useObjects, usePipelines, invalidateWorkspace } from "../lib/hooks";
 import { StageBadge } from "./Deals";
 import { TaskRow } from "./Tasks";
 import { formatPhone } from "../../shared/directory";
@@ -37,7 +37,7 @@ export function RecordPage() {
     mutationFn: (patch: Record<string, unknown>) => api<Full>(`/w/${wid}/${type}/${id}`, { method: "PATCH", body: patch, version: rec.data?.version }),
     onSuccess: (data) => {
       qc.setQueryData(key, (old: Full | undefined) => ({ ...data, related: old?.related ?? data.related }));
-      qc.invalidateQueries({ queryKey: ["w", wid] });
+      invalidateWorkspace(qc, wid);
     },
     onError: (err) => {
       if (err instanceof ApiError && err.status === 409) qc.invalidateQueries({ queryKey: key });
@@ -50,7 +50,7 @@ export function RecordPage() {
   const remove = useMutation({
     mutationFn: () => api(`/w/${wid}/${type}/${id}`, { method: "DELETE" }),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["w", wid] });
+      invalidateWorkspace(qc, wid);
       if (type === "records") navigate({ to: "/w/$wid/o/$oid", params: { wid, oid: String(rec.data?.object_id) } });
       else navigate({ to: type === "deals" ? "/w/$wid/deals" : type === "people" ? "/w/$wid/people" : "/w/$wid/companies", params: { wid } });
       toast({
@@ -60,7 +60,7 @@ export function RecordPage() {
           label: "Undo",
           onClick: async () => {
             await api(`/w/${wid}/${type}/${id}/restore`, { method: "POST" });
-            qc.invalidateQueries({ queryKey: ["w", wid] });
+            invalidateWorkspace(qc, wid);
             navigate({ to: "/w/$wid/$type/$id", params: { wid, type: type!, id } });
           },
         },
@@ -336,7 +336,7 @@ function SendEmail({ wid, personId, to, firstName }: { wid: string; personId: st
       setOpen(false);
       setSubject("");
       setBody(`Hi ${firstName},\n\n`);
-      qc.invalidateQueries({ queryKey: ["w", wid] });
+      invalidateWorkspace(qc, wid);
       toast({ message: "Email sent and logged", tone: "info" });
     },
   });
@@ -383,7 +383,7 @@ function PrivacyActions({ wid, id, name }: { wid: string; id: string; name: stri
       await navigate({ to: "/w/$wid/people", params: { wid } });
       qc.removeQueries({ queryKey: ["w", wid, "people", id] });
       qc.removeQueries({ queryKey: ["w", wid, "timeline", "people", id] });
-      qc.invalidateQueries({ queryKey: ["w", wid] });
+      invalidateWorkspace(qc, wid);
       toast({ message: `Erased. ${r.activities_deleted} private items deleted, ${r.activities_redacted} shared items redacted.`, tone: "info" });
     },
   });

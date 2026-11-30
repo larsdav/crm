@@ -19,7 +19,7 @@ import { useWorkspace } from "../components/Shell";
 import { Badge, Button, cx, EmptyState, Select, Skeleton, useToast } from "../components/ui";
 import { api, type Page, type Rec, type Stage } from "../lib/api";
 import { date, money, relative } from "../lib/format";
-import { usePipelines } from "../lib/hooks";
+import { usePipelines, invalidateWorkspace } from "../lib/hooks";
 import { dealSignals } from "../../shared/health";
 import { ListHeader, useDebouncedState } from "./ListPage";
 
@@ -171,7 +171,7 @@ function Board({ wid, pipelineId, stages, q }: { wid: string; pipelineId: string
       if (ctx?.prev) qc.setQueryData(key, ctx.prev);
       toast({ message: err.message, tone: "error" });
     },
-    onSettled: () => qc.invalidateQueries({ queryKey: ["w", wid] }),
+    onSettled: () => invalidateWorkspace(qc, wid),
   });
 
   const byStage = useMemo(() => {

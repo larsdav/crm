@@ -90,7 +90,7 @@ describe("reply capture", () => {
 
     const box = mailbox();
     const m = message(CUSTOMER, replyTo, reply(replyTo, "reply-1@customer.example", true), authOk(CUSTOMER));
-    await worker.email!(m.msg, box.env, {} as ExecutionContext);
+    await worker.email!(m.msg, box.env);
     expect(m.rejected()).toBeNull();
 
     const tl = (await api(w(`/people/${person}/timeline`), { session: owner })).json.items;
@@ -110,7 +110,7 @@ describe("reply capture", () => {
 
     // The same message delivered twice is logged once.
     const again = message(CUSTOMER, replyTo, reply(replyTo, "reply-1@customer.example"), authOk(CUSTOMER));
-    await worker.email!(again.msg, mailbox().env, {} as ExecutionContext);
+    await worker.email!(again.msg, mailbox().env);
     const after = (await api(w(`/people/${person}/timeline`), { session: owner })).json.items.filter((a: any) => a.subject === "Re: Pricing");
     expect(after).toHaveLength(1);
   });
@@ -120,7 +120,7 @@ describe("reply capture", () => {
     const box = mailbox();
     const before = (await api(w(`/people/${person}/timeline`), { session: owner })).json.items.length;
     const m = message(CUSTOMER, replyTo, reply(replyTo, "reply-2@customer.example"), "mx; spf=fail smtp.mailfrom=pat@customer.example");
-    await worker.email!(m.msg, box.env, {} as ExecutionContext);
+    await worker.email!(m.msg, box.env);
     expect(m.rejected()).toBeNull();
     expect((await api(w(`/people/${person}/timeline`), { session: owner })).json.items.length).toBe(before);
     expect(box.sent[0].text).toContain("Not logged to the CRM");
@@ -131,7 +131,7 @@ describe("reply capture", () => {
     const forged = `${alias}+r${"ab".repeat(10)}@${env.INBOUND_DOMAIN}`;
     const box = mailbox();
     const m = message(CUSTOMER, forged, reply(forged, "reply-3@customer.example"), authOk(CUSTOMER));
-    await worker.email!(m.msg, box.env, {} as ExecutionContext);
+    await worker.email!(m.msg, box.env);
     expect(m.rejected()).toBe("Unknown address");
     expect(box.sent).toEqual([]);
   });

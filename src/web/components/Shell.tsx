@@ -2,9 +2,10 @@ import { useQueryClient } from "@tanstack/react-query";
 import { Link, Navigate, Outlet, useNavigate, useParams } from "@tanstack/react-router";
 import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import type { Role } from "../lib/api";
-import { api } from "../lib/api";
+import { api, ApiError } from "../lib/api";
 import { useHotkey, useLiveUpdates, useMe, useObjects } from "../lib/hooks";
-import { FullPageSpinner } from "../routes/Auth";
+import { clearOfflineData, useOnline } from "../lib/offline";
+import { FullPageSpinner, LoadingOrOffline } from "../routes/Auth";
 import { CreateDialog, type CreateType } from "./RecordForms";
 import { Button, cx } from "./ui";
 
@@ -52,6 +53,7 @@ export function Shell() {
   const [navOpen, setNavOpen] = useState(false);
 
   useLiveUpdates(wid);
+  const online = useOnline();
   // Keep the user's timezone current so the daily summary arrives at 7am their time.
   const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
   useEffect(() => {
@@ -85,13 +87,18 @@ export function Shell() {
     [ws, me.data, wid, openCreate],
   );
 
-  if (me.isLoading) return <FullPageSpinner />;
-  if (me.error) return <Navigate to="/login" search={{ next: location.pathname }} />;
+  if (me.isPending) return <LoadingOrOffline />;
+  // Only a real "signed out" answer sends people to sign in; a network failure keeps them here.
+  if (me.error && me.error instanceof ApiError && me.error.status === 401) return <Navigate to="/login" search={{ next: location.pathname }} />;
+  if (me.error && !me.data) return <LoadingOrOffline />;
+  // The workspace may be missing only from an out-of-date saved copy: wait for the fresh list.
+  if ((!ctx || !ws) && me.isFetching) return <FullPageSpinner />;
   if (!ctx || !ws) return <Navigate to="/" />;
 
   const logout = async () => {
     await api("/auth/logout", { method: "POST" });
     qc.clear();
+    await clearOfflineData();
     navigate({ to: "/login", search: { next: undefined } });
   };
 
@@ -192,6 +199,11 @@ export function Shell() {
               🔍
             </Button>
           </header>
+          {!online && (
+            <div role="status" className="border-b border-border bg-surface-2 px-4 py-2 text-sm">
+              You're offline. Showing data saved on this device; changes will be sent when you reconnect (keep this tab open).
+            </div>
+          )}
           <main id="main" className="min-h-0 flex-1 overflow-auto">
             <Suspense fallback={<FullPageSpinner />}>
               <Outlet />

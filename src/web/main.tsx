@@ -1,10 +1,12 @@
-import { MutationCache, QueryCache, QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MutationCache, onlineManager, QueryCache, QueryClient } from "@tanstack/react-query";
+import { PersistQueryClientProvider } from "@tanstack/react-query-persist-client";
 import { RouterProvider } from "@tanstack/react-router";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { ToastProvider } from "./components/ui";
 import { ApiError } from "./lib/api";
 import { router } from "./router";
+import { PERSIST_MAX_AGE, persister, registerServiceWorker, shouldPersist } from "./lib/offline";
 import "./styles.css";
 
 const onAuthError = (err: unknown) => {
@@ -13,12 +15,17 @@ const onAuthError = (err: unknown) => {
   }
 };
 
+// TanStack Query assumes "online" at startup and only listens for changes; a page opened offline must start offline.
+onlineManager.setOnline(navigator.onLine);
+
 const queryClient = new QueryClient({
   queryCache: new QueryCache({ onError: onAuthError }),
   mutationCache: new MutationCache({ onError: onAuthError }),
   defaultOptions: {
     queries: {
       staleTime: 30_000,
+      // Saved data must outlive the default 5-minute cache to be useful offline.
+      gcTime: PERSIST_MAX_AGE,
       refetchOnWindowFocus: true,
       retry: (count, err) => !(err instanceof ApiError && err.status < 500) && count < 2,
     },
@@ -27,10 +34,19 @@ const queryClient = new QueryClient({
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <QueryClientProvider client={queryClient}>
+    <PersistQueryClientProvider
+      client={queryClient}
+      persistOptions={{ persister, maxAge: PERSIST_MAX_AGE, buster: "v1", dehydrateOptions: { shouldDehydrateQuery: shouldPersist } }}
+      // Saved data is only a stand-in: when online, refresh everything right away.
+      onSuccess={() => {
+        if (navigator.onLine) queryClient.invalidateQueries();
+      }}
+    >
       <ToastProvider>
         <RouterProvider router={router} />
       </ToastProvider>
-    </QueryClientProvider>
+    </PersistQueryClientProvider>
   </StrictMode>,
 );
+
+registerServiceWorker();

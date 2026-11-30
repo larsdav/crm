@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { invalidateWorkspace } from "../lib/hooks";
 import { Link } from "@tanstack/react-router";
 import { useWorkspace } from "../components/Shell";
 import { Badge, Button, Card, EmptyState, Skeleton } from "../components/ui";
@@ -72,7 +73,7 @@ function TaskCard({ title, tasks, wid, tone }: { title: string; tasks: Rec[]; wi
   const { canEdit } = useWorkspace();
   const done = useMutation({
     mutationFn: (t: Rec) => api(`/w/${wid}/tasks/${t.id}`, { method: "PATCH", body: { done: true } }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["w", wid] }),
+    onSuccess: () => invalidateWorkspace(qc, wid),
   });
   return (
     <Card title={<span className="flex items-center gap-2">{title} <Badge tone={tone}>{tasks.length}</Badge></span>}>

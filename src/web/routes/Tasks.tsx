@@ -5,7 +5,7 @@ import { useWorkspace } from "../components/Shell";
 import { Button, cx, EmptyState, Select, Skeleton, useToast } from "../components/ui";
 import { api, type Page, type Rec } from "../lib/api";
 import { relative } from "../lib/format";
-import { useMembers } from "../lib/hooks";
+import { useMembers, invalidateWorkspace } from "../lib/hooks";
 
 export function TasksPage() {
   const { wid, openCreate, canEdit, userId } = useWorkspace();
@@ -71,7 +71,7 @@ export function TaskRow({ task, wid }: { task: Rec; wid: string }) {
   const toggle = useMutation({
     mutationFn: (done: boolean) => api(`/w/${wid}/tasks/${task.id}`, { method: "PATCH", body: { done } }),
     onSuccess: (_d, done) => {
-      qc.invalidateQueries({ queryKey: ["w", wid] });
+      invalidateWorkspace(qc, wid);
       if (done) toast({ message: "Task completed", tone: "info", action: { label: "Undo", onClick: () => toggle.mutate(false) } });
     },
     onError: (e) => toast({ message: e.message, tone: "error" }),

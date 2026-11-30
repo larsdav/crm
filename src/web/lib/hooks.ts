@@ -1,6 +1,23 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { type QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef } from "react";
 import { api, type FieldDef, type Me, type Member, type ObjectDef, type Pipeline } from "./api";
+
+/**
+ * Settings-type data that only changes when someone edits it on purpose. A
+ * record change elsewhere doesn't refetch these; their own editors (and live
+ * updates naming them) refresh them explicitly.
+ */
+const STABLE = new Set(["pipelines", "members", "objects", "fields", "features", "products", "quote-settings", "email-settings", "api-keys", "webhooks", "automations"]);
+
+/** After a record changes: refresh the workspace's data, except settings-type lists (plus any named in `also`). */
+export function invalidateWorkspace(qc: QueryClient, wid: string, ...also: string[]) {
+  return qc.invalidateQueries({
+    predicate: (q) => q.queryKey[0] === "w" && q.queryKey[1] === wid && (!STABLE.has(String(q.queryKey[2])) || also.includes(String(q.queryKey[2]))),
+  });
+}
+
+/** Live change events name what changed; settings-type changes refresh their own list too. */
+const LIVE_STABLE: Record<string, string> = { pipelines: "pipelines", fields: "fields", objects: "objects", products: "products" };
 
 export const useMe = () => useQuery({ queryKey: ["me"], queryFn: () => api<Me>("/me"), staleTime: 60_000, retry: false });
 
@@ -54,9 +71,15 @@ export function useLiveUpdates(wid: string) {
     let stopped = false;
     let reconnect: ReturnType<typeof setTimeout> | undefined;
 
-    const invalidate = () => {
+    // Coalesce bursts of changes into one refresh.
+    const pending = new Set<string>();
+    const invalidate = (objectType?: string) => {
+      if (objectType && LIVE_STABLE[objectType]) pending.add(LIVE_STABLE[objectType]);
       if (timer.current) clearTimeout(timer.current);
-      timer.current = setTimeout(() => qc.invalidateQueries({ queryKey: ["w", wid] }), 150);
+      timer.current = setTimeout(() => {
+        invalidateWorkspace(qc, wid, ...pending);
+        pending.clear();
+      }, 150);
     };
     const connect = () => {
       const proto = location.protocol === "https:" ? "wss" : "ws";
@@ -68,7 +91,14 @@ export function useLiveUpdates(wid: string) {
         ping = setInterval(() => ws?.readyState === WebSocket.OPEN && ws.send("ping"), 30_000);
       };
       ws.onmessage = (e) => {
-        if (e.data !== "pong") invalidate();
+        if (e.data === "pong") return;
+        let type: string | undefined;
+        try {
+          type = JSON.parse(String(e.data)).object_type;
+        } catch {
+          // Unknown message: refresh as usual.
+        }
+        invalidate(type);
       };
       ws.onclose = (e) => {
         clearInterval(ping);
