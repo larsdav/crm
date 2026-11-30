@@ -1,0 +1,66 @@
+import type { Context } from "hono";
+import type { z } from "zod";
+import type { Role } from "../../shared/schema";
+import { AppError } from "./errors";
+
+export interface User {
+  id: string;
+  email: string;
+  name: string | null;
+}
+export interface Membership {
+  workspace_id: string;
+  workspace_name: string;
+  inbound_alias: string;
+  role: Role;
+}
+
+export type AppEnv = {
+  Bindings: Env;
+  Variables: {
+    user: User;
+    sessionHash: string;
+    membership: Membership;
+    requestId: string;
+  };
+};
+export type Ctx = Context<AppEnv>;
+
+/** Parse untrusted input; throws a 422 with field-level messages on failure. */
+export function parse<S extends z.ZodType>(schema: S, data: unknown): z.output<S> {
+  const r = schema.safeParse(data);
+  if (!r.success) {
+    const errors = r.error.issues.map((i) => ({ path: i.path.join("."), message: i.message }));
+    throw new AppError("validation", errors[0]?.message ?? "Invalid input", errors);
+  }
+  return r.data;
+}
+
+export async function jsonBody(c: Ctx, maxBytes = 1_000_000): Promise<unknown> {
+  const len = Number(c.req.header("content-length") ?? "0");
+  if (len > maxBytes) throw new AppError("bad_request", "Request body too large");
+  const text = await c.req.text();
+  if (text.length > maxBytes) throw new AppError("bad_request", "Request body too large");
+  if (!text) return {};
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new AppError("bad_request", "Body must be valid JSON");
+  }
+}
+
+const RANK: Record<Role, number> = { viewer: 0, member: 1, admin: 2, owner: 3 };
+export function hasRole(role: Role, min: Role) {
+  return RANK[role] >= RANK[min];
+}
+export function requireRole(c: Ctx, min: Role) {
+  if (!hasRole(c.get("membership").role, min)) throw new AppError("forbidden", "You don't have permission to do that");
+}
+
+export function workspaceStub(env: Env, workspaceId: string) {
+  return env.WORKSPACE.getByName(workspaceId);
+}
+
+export function clientIp(c: Ctx) {
+  return c.req.header("cf-connecting-ip") ?? "unknown";
+}

@@ -1,0 +1,178 @@
+/**
+ * Shared validation schemas and types used by both the Worker and the web app.
+ * Every request body crossing the API boundary is validated with these.
+ */
+import { z } from "zod";
+
+export const OBJECT_TYPES = ["people", "companies", "deals", "tasks"] as const;
+export type ObjectType = (typeof OBJECT_TYPES)[number];
+export const objectTypeSchema = z.enum(OBJECT_TYPES);
+
+export const ROLES = ["owner", "admin", "member", "viewer"] as const;
+export type Role = (typeof ROLES)[number];
+
+const id = z.string().regex(/^[0-9A-HJKMNP-TV-Z]{26}$/, "Invalid id");
+const optionalId = id.nullable().optional();
+const trimmed = (max: number) => z.string().trim().max(max);
+const optionalText = (max: number) =>
+  trimmed(max)
+    .nullable()
+    .optional()
+    .transform((v) => (v === "" ? null : v));
+const email = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .pipe(z.email().max(254));
+const optionalEmail = z
+  .union([email, z.literal(""), z.null()])
+  .optional()
+  .transform((v) => (v === "" ? null : v));
+const url = z
+  .union([z.url({ protocol: /^https?$/ }).max(2048), z.literal(""), z.null()])
+  .optional()
+  .transform((v) => (v === "" ? null : v));
+const isoDate = z
+  .union([z.iso.date(), z.literal(""), z.null()])
+  .optional()
+  .transform((v) => (v === "" ? null : v));
+
+/** Custom field values: keyed by field key, validated against field defs in the DO. */
+export const customValuesSchema = z
+  .record(z.string().max(64), z.union([z.string().max(5000), z.number(), z.boolean(), z.null()]))
+  .optional();
+
+export const personInput = z.object({
+  first_name: trimmed(120).min(1, "First name is required"),
+  last_name: optionalText(120),
+  email: optionalEmail,
+  phone: optionalText(50),
+  title: optionalText(200),
+  company_id: optionalId,
+  owner_id: optionalId,
+  linkedin_url: url,
+  custom: customValuesSchema,
+});
+
+export const companyInput = z.object({
+  name: trimmed(200).min(1, "Name is required"),
+  domain: z
+    .string()
+    .trim()
+    .toLowerCase()
+    .max(253)
+    .regex(/^([a-z0-9-]+\.)+[a-z]{2,}$/, "Enter a domain like example.com")
+    .nullable()
+    .optional()
+    .or(z.literal("").transform(() => null)),
+  industry: optionalText(120),
+  size: optionalText(40),
+  description: optionalText(5000),
+  owner_id: optionalId,
+  custom: customValuesSchema,
+});
+
+export const dealInput = z.object({
+  name: trimmed(200).min(1, "Name is required"),
+  pipeline_id: id.optional(),
+  stage_id: id.optional(),
+  amount_minor: z.number().int().min(0).max(1e15).nullable().optional(),
+  currency: z
+    .string()
+    .regex(/^[A-Z]{3}$/)
+    .optional(),
+  close_date: isoDate,
+  company_id: optionalId,
+  person_id: optionalId,
+  owner_id: optionalId,
+  custom: customValuesSchema,
+});
+
+export const taskInput = z.object({
+  title: trimmed(300).min(1, "Title is required"),
+  notes: optionalText(5000),
+  due_at: z.number().int().nullable().optional(),
+  done: z.boolean().optional(),
+  assignee_id: optionalId,
+  related_type: z.enum(["people", "companies", "deals"]).nullable().optional(),
+  related_id: optionalId,
+});
+
+export const inputSchemas = {
+  people: personInput,
+  companies: companyInput,
+  deals: dealInput,
+  tasks: taskInput,
+} as const;
+
+export type PersonInput = z.infer<typeof personInput>;
+export type CompanyInput = z.infer<typeof companyInput>;
+export type DealInput = z.infer<typeof dealInput>;
+export type TaskInput = z.infer<typeof taskInput>;
+
+export const noteInput = z.object({
+  target_type: z.enum(["people", "companies", "deals"]),
+  target_id: id,
+  body: trimmed(20000).min(1, "Note can't be empty"),
+  type: z.enum(["note", "call", "meeting"]).default("note"),
+});
+
+export const listQuery = z.object({
+  cursor: z.string().max(200).optional(),
+  limit: z.coerce.number().int().min(1).max(200).default(50),
+  q: z.string().trim().max(200).optional(),
+  owner_id: id.optional(),
+  company_id: id.optional(),
+  pipeline_id: id.optional(),
+  stage_id: id.optional(),
+  status: z.enum(["open", "done", "all"]).optional(),
+  sort: z.enum(["updated_desc", "created_desc", "name_asc", "close_date_asc", "due_asc"]).optional(),
+});
+export type ListQuery = z.infer<typeof listQuery>;
+
+export const FIELD_TYPES = ["text", "number", "date", "select", "checkbox", "url"] as const;
+export const fieldDefInput = z.object({
+  object_type: z.enum(["people", "companies", "deals"]),
+  label: trimmed(80).min(1),
+  type: z.enum(FIELD_TYPES),
+  options: z.array(trimmed(80).min(1)).max(100).optional(),
+});
+export type FieldDefInput = z.infer<typeof fieldDefInput>;
+
+export const stageInput = z.object({
+  name: trimmed(80).min(1),
+  probability: z.number().int().min(0).max(100).default(0),
+  kind: z.enum(["open", "won", "lost"]).default("open"),
+});
+export const pipelineInput = z.object({
+  name: trimmed(80).min(1),
+  stages: z.array(stageInput).min(1).max(30),
+});
+
+export const importInput = z.object({
+  rows: z.array(z.record(z.string(), z.unknown())).min(1).max(1000),
+});
+
+export const magicLinkInput = z.object({
+  email,
+  turnstile_token: z.string().max(4096).optional(),
+});
+export const tokenInput = z.object({ token: z.string().min(20).max(200) });
+export const workspaceInput = z.object({ name: trimmed(80).min(1) });
+export const inviteInput = z.object({ email, role: z.enum(["admin", "member", "viewer"]) });
+export const roleInput = z.object({ role: z.enum(["admin", "member", "viewer"]) });
+export const profileInput = z.object({ name: trimmed(120).min(1) });
+
+/** Live-update message pushed from the workspace Durable Object to browsers. */
+export interface ChangeEvent {
+  type: "change";
+  object_type: ObjectType | "activities" | "pipelines" | "fields";
+  id: string | null;
+  op: "create" | "update" | "delete" | "restore";
+  actor_id: string | null;
+}
+
+export interface Page<T> {
+  items: T[];
+  next_cursor: string | null;
+}

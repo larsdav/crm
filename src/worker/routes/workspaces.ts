@@ -1,0 +1,170 @@
+import { Hono } from "hono";
+import { inviteInput, roleInput, tokenInput, workspaceInput } from "../../shared/schema";
+import { type AppEnv, jsonBody, parse, requireRole, workspaceStub } from "../lib/context";
+import { AppError } from "../lib/errors";
+import { sendActionEmail } from "../lib/mail";
+import { DAY, randomAlias, randomToken, sha256, ulid } from "../lib/util";
+
+/** Routes that don't need an existing membership. */
+export const workspaces = new Hono<AppEnv>();
+
+workspaces.post("/workspaces", async (c) => {
+  const { name } = parse(workspaceInput, await jsonBody(c, 10_000));
+  const user = c.get("user");
+  const count = await c.env.DB.prepare(`SELECT count(*) AS n FROM memberships WHERE user_id = ? AND role = 'owner'`)
+    .bind(user.id)
+    .first<number>("n");
+  if ((count ?? 0) >= 20) throw new AppError("forbidden", "Workspace limit reached");
+
+  const id = ulid();
+  const now = Date.now();
+  // Initialise the tenant database first so a workspace row never points at nothing.
+  await workspaceStub(c.env, id).init(id);
+  await c.env.DB.batch([
+    c.env.DB.prepare(`INSERT INTO workspaces (id, name, inbound_alias, created_by, created_at) VALUES (?, ?, ?, ?, ?)`).bind(
+      id,
+      name,
+      randomAlias(),
+      user.id,
+      now,
+    ),
+    c.env.DB.prepare(`INSERT INTO memberships (workspace_id, user_id, role, created_at) VALUES (?, ?, 'owner', ?)`).bind(
+      id,
+      user.id,
+      now,
+    ),
+  ]);
+  return c.json({ id, name }, 201);
+});
+
+workspaces.post("/invites/accept", async (c) => {
+  const { token } = parse(tokenInput, await jsonBody(c, 10_000));
+  const user = c.get("user");
+  const now = Date.now();
+  const invite = await c.env.DB.prepare(
+    `SELECT id, workspace_id, email, role FROM invites WHERE token_hash = ? AND accepted_at IS NULL AND expires_at > ?`,
+  )
+    .bind(await sha256(token), now)
+    .first<{ id: string; workspace_id: string; email: string; role: string }>();
+  if (!invite) throw new AppError("not_found", "This invite is invalid or has expired");
+  // An invite is bound to the address it was sent to.
+  if (invite.email !== user.email) throw new AppError("forbidden", `This invite was sent to ${invite.email}. Sign in with that address.`);
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      `INSERT INTO memberships (workspace_id, user_id, role, created_at) VALUES (?, ?, ?, ?)
+       ON CONFLICT (workspace_id, user_id) DO NOTHING`,
+    ).bind(invite.workspace_id, user.id, invite.role, now),
+    c.env.DB.prepare(`UPDATE invites SET accepted_at = ? WHERE id = ?`).bind(now, invite.id),
+  ]);
+  return c.json({ workspace_id: invite.workspace_id });
+});
+
+/** Routes mounted under /w/:wid (membership already verified). */
+export const workspaceAdmin = new Hono<AppEnv>();
+
+workspaceAdmin.get("/", (c) => {
+  const m = c.get("membership");
+  return c.json({
+    id: m.workspace_id,
+    name: m.workspace_name,
+    role: m.role,
+    inbound_address: `${m.inbound_alias}@${c.env.INBOUND_DOMAIN}`,
+  });
+});
+
+workspaceAdmin.patch("/", async (c) => {
+  requireRole(c, "admin");
+  const { name } = parse(workspaceInput, await jsonBody(c, 10_000));
+  await c.env.DB.prepare(`UPDATE workspaces SET name = ? WHERE id = ?`).bind(name, c.get("membership").workspace_id).run();
+  return c.json({ ok: true });
+});
+
+workspaceAdmin.get("/members", async (c) => {
+  const wid = c.get("membership").workspace_id;
+  const { results: members } = await c.env.DB.prepare(
+    `SELECT u.id, u.email, u.name, m.role, m.created_at FROM memberships m JOIN users u ON u.id = m.user_id
+     WHERE m.workspace_id = ? ORDER BY m.created_at`,
+  )
+    .bind(wid)
+    .all();
+  let invites: unknown[] = [];
+  if (["owner", "admin"].includes(c.get("membership").role)) {
+    invites = (
+      await c.env.DB.prepare(
+        `SELECT id, email, role, created_at, expires_at FROM invites WHERE workspace_id = ? AND accepted_at IS NULL AND expires_at > ?`,
+      )
+        .bind(wid, Date.now())
+        .all()
+    ).results;
+  }
+  return c.json({ members, invites });
+});
+
+workspaceAdmin.post("/invites", async (c) => {
+  requireRole(c, "admin");
+  const { email, role } = parse(inviteInput, await jsonBody(c, 10_000));
+  const m = c.get("membership");
+  const existing = await c.env.DB.prepare(
+    `SELECT 1 FROM memberships mm JOIN users u ON u.id = mm.user_id WHERE mm.workspace_id = ? AND u.email = ?`,
+  )
+    .bind(m.workspace_id, email)
+    .first();
+  if (existing) throw new AppError("conflict", "That person is already a member");
+
+  const token = randomToken();
+  const id = ulid();
+  const now = Date.now();
+  await c.env.DB.prepare(
+    `INSERT INTO invites (id, workspace_id, email, role, token_hash, invited_by, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  )
+    .bind(id, m.workspace_id, email, role, await sha256(token), c.get("user").id, now, now + 7 * DAY)
+    .run();
+  const url = `${c.env.APP_URL}/invite#token=${token}`;
+  if (c.env.ENVIRONMENT === "development") {
+    console.log(`[dev] invite link for ${email}: ${url}`);
+    return c.json({ id, dev_link: url }, 201);
+  }
+  c.executionCtx.waitUntil(
+    sendActionEmail(c.env, {
+      to: email,
+      subject: `You're invited to ${m.workspace_name}`,
+      intro: `${c.get("user").name ?? c.get("user").email} invited you to join ${m.workspace_name}. The invite expires in 7 days.`,
+      cta: "Accept invite",
+      url,
+    }).catch((err) => console.error("invite email failed", err)),
+  );
+  return c.json({ id }, 201);
+});
+
+workspaceAdmin.delete("/invites/:id", async (c) => {
+  requireRole(c, "admin");
+  await c.env.DB.prepare(`DELETE FROM invites WHERE id = ? AND workspace_id = ?`)
+    .bind(c.req.param("id"), c.get("membership").workspace_id)
+    .run();
+  return c.body(null, 204);
+});
+
+workspaceAdmin.patch("/members/:uid", async (c) => {
+  requireRole(c, "admin");
+  const { role } = parse(roleInput, await jsonBody(c, 10_000));
+  const res = await c.env.DB.prepare(
+    `UPDATE memberships SET role = ? WHERE workspace_id = ? AND user_id = ? AND role <> 'owner'`,
+  )
+    .bind(role, c.get("membership").workspace_id, c.req.param("uid"))
+    .run();
+  if (!res.meta.changes) throw new AppError("not_found", "Member not found (owners can't be changed)");
+  return c.json({ ok: true });
+});
+
+workspaceAdmin.delete("/members/:uid", async (c) => {
+  const uid = c.req.param("uid");
+  const self = uid === c.get("user").id;
+  if (!self) requireRole(c, "admin");
+  const wid = c.get("membership").workspace_id;
+  const res = await c.env.DB.prepare(`DELETE FROM memberships WHERE workspace_id = ? AND user_id = ? AND role <> 'owner'`)
+    .bind(wid, uid)
+    .run();
+  if (!res.meta.changes) throw new AppError("not_found", "Member not found (owners can't be removed)");
+  await workspaceStub(c.env, wid).disconnectUser(uid);
+  return c.body(null, 204);
+});

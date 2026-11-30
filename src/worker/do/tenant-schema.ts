@@ -1,0 +1,175 @@
+/**
+ * Versioned schema migrations for the per-workspace SQLite database.
+ * Applied lazily when a WorkspaceDO instance starts. Append-only: never edit
+ * a migration that has shipped; add a new one.
+ */
+export const TENANT_MIGRATIONS: string[] = [
+  /* 1 */ `
+  CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+
+  CREATE TABLE companies (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    domain TEXT,
+    industry TEXT,
+    size TEXT,
+    description TEXT,
+    owner_id TEXT,
+    custom TEXT NOT NULL DEFAULT '{}',
+    last_activity_at INTEGER,
+    created_by TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    deleted_at INTEGER
+  );
+  CREATE UNIQUE INDEX companies_domain ON companies(domain) WHERE domain IS NOT NULL AND deleted_at IS NULL;
+  CREATE INDEX companies_updated ON companies(updated_at DESC, id DESC);
+  CREATE INDEX companies_name ON companies(lower(name), id);
+
+  CREATE TABLE people (
+    id TEXT PRIMARY KEY,
+    first_name TEXT NOT NULL,
+    last_name TEXT,
+    email TEXT,
+    phone TEXT,
+    title TEXT,
+    company_id TEXT REFERENCES companies(id),
+    owner_id TEXT,
+    linkedin_url TEXT,
+    custom TEXT NOT NULL DEFAULT '{}',
+    last_activity_at INTEGER,
+    created_by TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    deleted_at INTEGER
+  );
+  CREATE UNIQUE INDEX people_email ON people(email) WHERE email IS NOT NULL AND deleted_at IS NULL;
+  CREATE INDEX people_company ON people(company_id);
+  CREATE INDEX people_updated ON people(updated_at DESC, id DESC);
+
+  CREATE TABLE pipelines (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+  CREATE TABLE stages (
+    id TEXT PRIMARY KEY,
+    pipeline_id TEXT NOT NULL REFERENCES pipelines(id),
+    name TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    probability INTEGER NOT NULL DEFAULT 0,
+    kind TEXT NOT NULL DEFAULT 'open' CHECK (kind IN ('open', 'won', 'lost'))
+  );
+  CREATE INDEX stages_pipeline ON stages(pipeline_id, position);
+
+  CREATE TABLE deals (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    pipeline_id TEXT NOT NULL REFERENCES pipelines(id),
+    stage_id TEXT NOT NULL REFERENCES stages(id),
+    amount_minor INTEGER,
+    currency TEXT NOT NULL DEFAULT 'USD',
+    close_date TEXT,
+    company_id TEXT REFERENCES companies(id),
+    person_id TEXT REFERENCES people(id),
+    owner_id TEXT,
+    stage_changed_at INTEGER,
+    closed_at INTEGER,
+    custom TEXT NOT NULL DEFAULT '{}',
+    last_activity_at INTEGER,
+    created_by TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    deleted_at INTEGER
+  );
+  CREATE INDEX deals_stage ON deals(pipeline_id, stage_id);
+  CREATE INDEX deals_company ON deals(company_id);
+  CREATE INDEX deals_person ON deals(person_id);
+  CREATE INDEX deals_updated ON deals(updated_at DESC, id DESC);
+
+  CREATE TABLE tasks (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    notes TEXT,
+    due_at INTEGER,
+    done_at INTEGER,
+    assignee_id TEXT,
+    related_type TEXT CHECK (related_type IN ('people', 'companies', 'deals')),
+    related_id TEXT,
+    created_by TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    deleted_at INTEGER
+  );
+  CREATE INDEX tasks_open ON tasks(assignee_id, done_at, due_at);
+  CREATE INDEX tasks_related ON tasks(related_type, related_id);
+
+  CREATE TABLE activities (
+    id TEXT PRIMARY KEY,
+    type TEXT NOT NULL CHECK (type IN ('note', 'email', 'call', 'meeting', 'system')),
+    subject TEXT,
+    body TEXT,
+    direction TEXT CHECK (direction IN ('inbound', 'outbound')),
+    occurred_at INTEGER NOT NULL,
+    actor_id TEXT,
+    source TEXT NOT NULL DEFAULT 'app',
+    external_id TEXT,
+    metadata TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL,
+    deleted_at INTEGER
+  );
+  CREATE UNIQUE INDEX activities_external ON activities(source, external_id) WHERE external_id IS NOT NULL;
+
+  CREATE TABLE activity_links (
+    activity_id TEXT NOT NULL REFERENCES activities(id),
+    object_type TEXT NOT NULL,
+    object_id TEXT NOT NULL,
+    occurred_at INTEGER NOT NULL,
+    PRIMARY KEY (object_type, object_id, activity_id)
+  ) WITHOUT ROWID;
+  CREATE INDEX activity_links_timeline ON activity_links(object_type, object_id, occurred_at DESC, activity_id DESC);
+
+  CREATE TABLE field_defs (
+    id TEXT PRIMARY KEY,
+    object_type TEXT NOT NULL,
+    key TEXT NOT NULL,
+    label TEXT NOT NULL,
+    type TEXT NOT NULL,
+    options TEXT NOT NULL DEFAULT '[]',
+    position INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE (object_type, key)
+  );
+
+  -- Append-only domain events: audit log + future outbox for webhooks/indexing.
+  CREATE TABLE events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    type TEXT NOT NULL,
+    object_type TEXT NOT NULL,
+    object_id TEXT,
+    actor_id TEXT,
+    data TEXT NOT NULL DEFAULT '{}',
+    at INTEGER NOT NULL
+  );
+  CREATE INDEX events_object ON events(object_type, object_id, seq);
+
+  -- Full-text search. search_keys gives each object a stable integer rowid so
+  -- updates and deletes touch a single FTS row instead of scanning.
+  CREATE TABLE search_keys (
+    rowid INTEGER PRIMARY KEY,
+    object_type TEXT NOT NULL,
+    object_id TEXT NOT NULL,
+    UNIQUE (object_type, object_id)
+  );
+  CREATE VIRTUAL TABLE search USING fts5(
+    title, body,
+    tokenize = 'unicode61 remove_diacritics 2',
+    prefix = '2 3'
+  );
+  `,
+];
