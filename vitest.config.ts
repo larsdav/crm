@@ -23,7 +23,15 @@ export default defineConfig(async () => {
     plugins: [
       cloudflareTest({
         wrangler: { configPath: testWranglerConfig() },
-        miniflare: { bindings: { TEST_MIGRATIONS: migrations, ENVIRONMENT: "test" } },
+        miniflare: {
+          bindings: {
+            TEST_MIGRATIONS: migrations,
+            ENVIRONMENT: "test",
+            // Google sign-in enabled in tests (token + JWKS endpoints are faked); Microsoft left off.
+            GOOGLE_CLIENT_ID: "test-google-client",
+            GOOGLE_CLIENT_SECRET: "test-google-secret",
+          },
+        },
       }),
     ],
     test: {

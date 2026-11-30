@@ -30,14 +30,14 @@ jobs:
       - name: Audit dependencies
         run: npm audit --omit=dev --audit-level=high
       - name: Build
-        run: npm run build
+        run: CRM_LOCAL_ONLY=1 npm run build
       - name: Browser smoke test
         run: |
           npx wrangler d1 migrations apply crm-control --local
           npm i --no-save playwright
           npx playwright install --with-deps chromium
-          npx vite preview --port 4173 --strictPort &
-          npx wait-on -t 60000 http://localhost:4173/api/health
+          CRM_LOCAL_ONLY=1 npx vite preview --port 5173 --strictPort &
+          npx wait-on -t 60000 http://localhost:5173/api/health
           E2E_OUT=e2e-artifacts npm run e2e
       - if: failure()
         uses: actions/upload-artifact@v4

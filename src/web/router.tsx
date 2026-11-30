@@ -8,7 +8,10 @@ const home = createRoute({ getParentRoute: () => root, path: "/", component: Hom
 const login = createRoute({
   getParentRoute: () => root,
   path: "/login",
-  validateSearch: (s: Record<string, unknown>) => ({ next: typeof s.next === "string" && s.next.startsWith("/") ? s.next : undefined }),
+  validateSearch: (s: Record<string, unknown>): { next?: string; error?: string } => ({
+    next: typeof s.next === "string" && s.next.startsWith("/") ? s.next : undefined,
+    error: typeof s.error === "string" ? s.error.slice(0, 200) : undefined,
+  }),
   component: LoginPage,
 });
 const verify = createRoute({ getParentRoute: () => root, path: "/auth/verify", component: VerifyPage });

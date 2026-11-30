@@ -120,6 +120,21 @@ npm run deploy
 
 **Verify after first deploy:** send a real email from a member address to the workspace address and confirm it's logged. Inbound mail is only accepted when the `Authentication-Results` header shows SPF, DKIM or DMARC passing for the sender's own domain. That logic is unit-tested against the RFC 8601 format, but Cloudflare's exact header output hasn't been checked yet.
 
+## Sign-in methods
+
+- **Email link** (always on) with Turnstile bot protection.
+- **Passkeys** (always on): add one in Settings → Passkeys, then use "Sign in with a passkey". Bound to the app's domain, so they're phishing-resistant.
+- **Google / Microsoft** (off until configured). They appear on the sign-in page once both the client ID and secret are set:
+  - **Google:** Google Cloud console → APIs & Services → Credentials → Create OAuth client ID (Web application).
+    - Authorized redirect URI: `https://crm.predigg.com/api/auth/oauth/google/callback`
+    - Then run `npx wrangler secret put GOOGLE_CLIENT_ID --env production` and `npx wrangler secret put GOOGLE_CLIENT_SECRET --env production`.
+  - **Microsoft:** Microsoft Entra → App registrations → New registration.
+    - Supported account types: any organizational directory and personal accounts.
+    - Web redirect URI: `https://crm.predigg.com/api/auth/oauth/microsoft/callback`
+    - Under Token configuration, add the optional ID-token claims `email` and `xms_edov`. Microsoft sign-ins are refused unless Microsoft confirms the email's domain is verified; otherwise anyone could claim any address.
+    - Create a client secret, then set `MICROSOFT_CLIENT_ID` and `MICROSOFT_CLIENT_SECRET` the same way.
+  - A first Google/Microsoft sign-in links to an existing account with the same verified email.
+
 ## Security notes
 
 - Session tokens and invite/sign-in tokens are stored only as SHA-256 hashes. Cookies are `__Host-`, `HttpOnly`, `Secure`, `SameSite=Lax`, with idle and absolute expiry.

@@ -3,7 +3,8 @@
 // Exits non-zero on the first failing step and saves a screenshot to E2E_OUT.
 const { chromium } = require("playwright");
 const OUT = process.env.E2E_OUT || require("node:os").tmpdir();
-const BASE = process.env.E2E_BASE || "http://localhost:4173";
+// Must match APP_URL's origin (http://localhost:5173 in dev): passkeys are bound to it.
+const BASE = process.env.E2E_BASE || "http://localhost:5173";
 (async () => {
   const browser = await chromium.launch();
   const page = await browser.newPage({ viewport: { width: 1360, height: 860 } });
@@ -210,6 +211,20 @@ const BASE = process.env.E2E_BASE || "http://localhost:4173";
     await page.getByText(/Erased\./).waitFor();
     await page.getByRole("heading", { name: "People" }).waitFor();
     await page.getByRole("link", { name: "Livewire" }).waitFor({ state: "detached", timeout: 5000 });
+  });
+  await step("passkeys: add one, sign out, sign back in with it", async () => {
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send("WebAuthn.enable");
+    await cdp.send("WebAuthn.addVirtualAuthenticator", {
+      options: { protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true },
+    });
+    await page.getByRole("link", { name: "Settings" }).click();
+    await page.getByRole("button", { name: "Add a passkey" }).click();
+    await page.getByText("Passkey added").waitFor();
+    await page.getByRole("button", { name: "Sign out", exact: true }).click();
+    await page.waitForURL(/\/login/);
+    await page.getByRole("button", { name: /Sign in with a passkey/ }).click();
+    await page.getByRole("heading", { name: "Today", exact: true }).waitFor();
   });
   await step("mobile layout", async () => {
     await page.setViewportSize({ width: 390, height: 844 });

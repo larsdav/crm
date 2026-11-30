@@ -3,6 +3,7 @@ import { magicLinkInput, profileInput, tokenInput } from "../../shared/schema";
 import { type AppEnv, exposeDevLinks, clientIp, jsonBody, parse } from "../lib/context";
 import { AppError } from "../lib/errors";
 import { sendActionEmail } from "../lib/mail";
+import { enabledProviders } from "./auth-methods";
 import { createSession, destroySession } from "../lib/session";
 import { randomToken, sha256, ulid } from "../lib/util";
 
@@ -11,7 +12,9 @@ const LINK_TTL = 15 * 60 * 1000;
 export const auth = new Hono<AppEnv>();
 
 /** Public client config (no secrets). */
-auth.get("/config", (c) => c.json({ turnstile_site_key: c.env.TURNSTILE_SITE_KEY, inbound_domain: c.env.INBOUND_DOMAIN }));
+auth.get("/config", (c) =>
+  c.json({ turnstile_site_key: c.env.TURNSTILE_SITE_KEY, inbound_domain: c.env.INBOUND_DOMAIN, passkeys: true, sso: enabledProviders(c.env) }),
+);
 
 /**
  * Request a sign-in link. Always answers 202 so the response never reveals

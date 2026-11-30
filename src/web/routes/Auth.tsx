@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Navigate, useNavigate, useSearch } from "@tanstack/react-router";
 import { type FormEvent, useEffect, useRef, useState } from "react";
+import { startAuthentication } from "@simplewebauthn/browser";
 import { Button, Field, Input, Spinner } from "../components/ui";
 import { api, ApiError } from "../lib/api";
 import { useMe } from "../lib/hooks";
@@ -75,12 +76,14 @@ function Turnstile({ siteKey, onToken }: { siteKey: string; onToken: (t: string 
 }
 
 export function LoginPage() {
-  const { next } = useSearch({ from: "/login" });
+  const { next, error: ssoError } = useSearch({ from: "/login" });
+  const navigate = useNavigate();
+  const qc = useQueryClient();
   const [email, setEmail] = useState("");
   const [token, setToken] = useState<string | null>(null);
   const config = useQuery({
     queryKey: ["config"],
-    queryFn: () => api<{ turnstile_site_key: string }>("/config"),
+    queryFn: () => api<{ turnstile_site_key: string; passkeys: boolean; sso: { id: string; name: string }[] }>("/config"),
     staleTime: Infinity,
   });
   const send = useMutation({
@@ -89,6 +92,24 @@ export function LoginPage() {
   useEffect(() => {
     if (next) sessionStorage.setItem("after-login", next);
   }, [next]);
+
+  const passkey = useMutation({
+    mutationFn: async () => {
+      const { challenge_id, options } = await api<{ challenge_id: string; options: never }>("/auth/passkeys/login/options", { method: "POST" });
+      const response = await startAuthentication({ optionsJSON: options });
+      return api("/auth/passkeys/login/verify", { body: { challenge_id, response } });
+    },
+    onSuccess: async () => {
+      await qc.invalidateQueries({ queryKey: ["me"] });
+      const dest = sessionStorage.getItem("after-login") ?? "/";
+      sessionStorage.removeItem("after-login");
+      navigate({ to: dest });
+    },
+  });
+  const passkeyError =
+    passkey.error && !(passkey.error instanceof Error && /NotAllowedError|AbortError|cancel/i.test(`${passkey.error.name} ${passkey.error.message}`))
+      ? passkey.error.message
+      : null;
 
   const submit = (e: FormEvent) => {
     e.preventDefault();
@@ -136,6 +157,32 @@ export function LoginPage() {
         </Button>
         <p className="text-xs text-muted">No password needed. New here? The same link creates your account.</p>
       </form>
+      <div className="my-4 flex items-center gap-3 text-xs text-muted">
+        <span className="h-px flex-1 bg-border" />
+        or
+        <span className="h-px flex-1 bg-border" />
+      </div>
+      <div className="space-y-2">
+        {config.data?.passkeys && (
+          <Button className="w-full" onClick={() => passkey.mutate()} loading={passkey.isPending}>
+            🔑 Sign in with a passkey
+          </Button>
+        )}
+        {config.data?.sso.map((p) => (
+          <a
+            key={p.id}
+            href={`/api/auth/oauth/${p.id}/start${next ? `?next=${encodeURIComponent(next)}` : ""}`}
+            className="flex h-9 w-full items-center justify-center rounded-md border border-border bg-surface text-sm font-medium hover:bg-surface-2"
+          >
+            Continue with {p.name}
+          </a>
+        ))}
+        {(passkeyError || ssoError) && (
+          <p role="alert" className="text-sm text-danger">
+            {passkeyError ?? ssoError}
+          </p>
+        )}
+      </div>
     </AuthLayout>
   );
 }

@@ -4,6 +4,7 @@ import { type AppEnv, type Ctx } from "./lib/context";
 import { AppError, fromUnknown, problem } from "./lib/errors";
 import { loadSession } from "./lib/session";
 import { auth } from "./routes/auth";
+import { authMethods } from "./routes/auth-methods";
 import { crm } from "./routes/crm";
 import { openApiDocument, phase2 } from "./routes/phase2";
 import { intel } from "./routes/intel";
@@ -15,7 +16,8 @@ import { workspaceAdmin, workspaces } from "./routes/workspaces";
 
 export const app = new Hono<AppEnv>().basePath("/api");
 
-const PUBLIC = new Set(["/api/config", "/api/auth/magic-link", "/api/auth/verify", "/api/health", "/api/openapi.json"]);
+const PUBLIC = new Set(["/api/config", "/api/auth/magic-link", "/api/auth/verify", "/api/health", "/api/openapi.json", "/api/auth/passkeys/login/options", "/api/auth/passkeys/login/verify"]);
+const isPublic = (path: string) => PUBLIC.has(path) || /^\/api\/auth\/oauth\/[a-z]+\/(start|callback)$/.test(path);
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
 // Request id, timing, security headers, metrics.
@@ -77,13 +79,14 @@ app.use("*", async (c, next) => {
     c.set("sessionHash", session.hash);
     const rl = await c.env.RL_API.limit({ key: `user:${session.user.id}` });
     if (!rl.success) throw new AppError("rate_limited", "Too many requests. Slow down a little.");
-  } else if (!PUBLIC.has(c.req.path)) {
+  } else if (!isPublic(c.req.path)) {
     throw new AppError("unauthorized", "Please sign in");
   }
   await next();
 });
 
 app.route("/", auth);
+app.route("/", authMethods);
 app.route("/", workspaces);
 app.route("/", account);
 

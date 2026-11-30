@@ -8,6 +8,7 @@ import { guessField, IMPORT_FIELDS, parseCsv } from "../lib/csv";
 import { TYPE_LABEL } from "../lib/format";
 import { useFields, useMe, useMembers } from "../lib/hooks";
 import { ApiKeys, Automations, Duplicates, Webhooks } from "./Automation";
+import { startRegistration } from "@simplewebauthn/browser";
 
 export function SettingsPage() {
   const { isAdmin, canEdit, role } = useWorkspace();
@@ -25,6 +26,7 @@ export function SettingsPage() {
       {role === "owner" && <Backups />}
       {isAdmin && <ApiKeys />}
       {isAdmin && <Webhooks />}
+      <Passkeys />
       <Account />
     </div>
   );
@@ -525,6 +527,53 @@ function Backups() {
           ))}
         </ul>
       )}
+    </Card>
+  );
+}
+
+function Passkeys() {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const list = useQuery({
+    queryKey: ["passkeys"],
+    queryFn: () => api<{ items: { id: string; name: string; created_at: number; last_used_at: number | null }[] }>("/auth/passkeys"),
+  });
+  const add = useMutation({
+    mutationFn: async () => {
+      const { challenge_id, options } = await api<{ challenge_id: string; options: never }>("/auth/passkeys/register/options", { method: "POST" });
+      const response = await startRegistration({ optionsJSON: options });
+      const name = /Mac|iPhone|iPad/.test(navigator.userAgent) ? "Apple device" : /Android/.test(navigator.userAgent) ? "Android" : /Windows/.test(navigator.userAgent) ? "Windows" : "Passkey";
+      return api("/auth/passkeys/register/verify", { body: { challenge_id, response, name } });
+    },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["passkeys"] });
+      toast({ message: "Passkey added. You can now sign in with it.", tone: "info" });
+    },
+    onError: (e) => !/NotAllowedError|AbortError/.test(`${e.name} ${e.message}`) && toast({ message: e.message, tone: "error" }),
+  });
+  const remove = useMutation({
+    mutationFn: (id: string) => api(`/auth/passkeys/${encodeURIComponent(id)}`, { method: "DELETE" }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["passkeys"] }),
+  });
+  return (
+    <Card title="Passkeys">
+      <p className="mb-3 text-sm text-muted">Sign in with your fingerprint, face or device PIN: faster than email links and phishing-resistant.</p>
+      <ul className="mb-3 divide-y divide-border">
+        {list.data?.items.map((p) => (
+          <li key={p.id} className="flex items-center gap-3 py-2 text-sm">
+            <span className="flex-1">
+              🔑 {p.name}
+              <span className="ml-2 text-xs text-muted">{p.last_used_at ? `last used ${new Date(p.last_used_at).toLocaleDateString()}` : "never used"}</span>
+            </span>
+            <Button size="sm" variant="ghost" className="text-danger" onClick={() => confirm(`Remove "${p.name}"?`) && remove.mutate(p.id)}>
+              Remove
+            </Button>
+          </li>
+        ))}
+      </ul>
+      <Button onClick={() => add.mutate()} loading={add.isPending}>
+        Add a passkey
+      </Button>
     </Card>
   );
 }
