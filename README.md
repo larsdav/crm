@@ -86,7 +86,20 @@ Production is `crm.predigg.com` (the `production` environment in `wrangler.jsonc
 - **Email:** sending (DKIM/SPF/DMARC) and inbound MX for `crm.predigg.com`.
 
 **Deploys run from GitHub Actions** on every push to `main`, after the checks pass. One-time setup in the GitHub repo settings:
-1. Create a Cloudflare API token with these permissions: Account › Workers Scripts: Edit, D1: Edit, Workers R2 Storage: Edit, Queues: Edit, Workers Observability: Edit; Zone (predigg.com) › Workers Routes: Edit, DNS: Edit.
+1. Create a Cloudflare API token (My Profile → API Tokens → Create Token → Custom token):
+   - **Account resources:** include only your account.
+   - **Account permissions:**
+     - Workers Scripts: Edit (this also covers Durable Objects and Workflows)
+     - D1: Edit
+     - Workers R2 Storage: Edit
+     - Queues: Edit
+     - Workers Observability: Edit
+     - Account Settings: Read
+   - **Zone resources:** include only predigg.com.
+   - **Zone permissions:**
+     - Workers Routes: Edit
+     - DNS: Edit
+     - Zone: Read
 2. Add it as the repository secret `CLOUDFLARE_API_TOKEN`.
 3. Add the repository variable `CLOUDFLARE_ACCOUNT_ID` = `5d52800e9af3efd357985ee6297e1025`.
 
