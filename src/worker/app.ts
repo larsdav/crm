@@ -5,11 +5,13 @@ import { AppError, fromUnknown, problem } from "./lib/errors";
 import { loadSession } from "./lib/session";
 import { auth } from "./routes/auth";
 import { crm } from "./routes/crm";
+import { openApiDocument, phase2 } from "./routes/phase2";
+import { sha256 } from "./lib/util";
 import { workspaceAdmin, workspaces } from "./routes/workspaces";
 
 export const app = new Hono<AppEnv>().basePath("/api");
 
-const PUBLIC = new Set(["/api/config", "/api/auth/magic-link", "/api/auth/verify", "/api/health"]);
+const PUBLIC = new Set(["/api/config", "/api/auth/magic-link", "/api/auth/verify", "/api/health", "/api/openapi.json"]);
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
 // Request id, timing, security headers, metrics.
@@ -40,7 +42,8 @@ app.use("*", async (c, next) => {
 
 // CSRF: state-changing requests must come from our own origin.
 app.use("*", async (c, next) => {
-  if (!SAFE_METHODS.has(c.req.method)) {
+  // Bearer-token requests carry no ambient credentials, so CSRF doesn't apply.
+  if (!SAFE_METHODS.has(c.req.method) && !c.req.header("authorization")?.startsWith("Bearer ")) {
     const allowed = new Set([new URL(c.env.APP_URL).origin, new URL(c.req.url).origin]);
     const origin = c.req.header("origin");
     const site = c.req.header("sec-fetch-site");
@@ -52,9 +55,18 @@ app.use("*", async (c, next) => {
 });
 
 app.get("/health", (c) => c.json({ ok: true }));
+app.get("/openapi.json", (c) => {
+  c.header("cache-control", "public, max-age=300");
+  return c.json(openApiDocument(c.env.APP_URL));
+});
 
 // Authentication for everything except the public endpoints.
 app.use("*", async (c, next) => {
+  const authz = c.req.header("authorization");
+  if (authz?.startsWith("Bearer ")) {
+    await authenticateApiKey(c, authz.slice(7).trim());
+    return next();
+  }
   const session = await loadSession(c);
   if (session) {
     c.set("user", session.user);
@@ -80,6 +92,7 @@ app.use("/w/:wid", async (c, next) => {
   await next();
 });
 app.route("/w/:wid", workspaceAdmin);
+app.route("/w/:wid", phase2);
 app.route("/w/:wid", crm);
 
 app.notFound(() => problem(new AppError("not_found", "Not found")));
@@ -94,8 +107,36 @@ app.onError((err, c) => {
   );
 });
 
+/** API keys are bound to one workspace and may only call its /api/w/:wid routes. */
+async function authenticateApiKey(c: Ctx, key: string) {
+  if (!/^crm_[A-Za-z0-9_-]{20,80}$/.test(key)) throw new AppError("unauthorized", "Invalid API key");
+  const row = await c.env.DB.prepare(
+    `SELECT id, workspace_id, name, role, last_used_at FROM api_keys WHERE key_hash = ? AND revoked_at IS NULL`,
+  )
+    .bind(await sha256(key))
+    .first<{ id: string; workspace_id: string; name: string; role: "member" | "viewer"; last_used_at: number | null }>();
+  if (!row) throw new AppError("unauthorized", "Invalid API key");
+  if (!c.req.path.startsWith(`/api/w/${row.workspace_id}`)) throw new AppError("forbidden", "This API key can only access its own workspace");
+  const rl = await c.env.RL_API.limit({ key: `key:${row.id}` });
+  if (!rl.success) throw new AppError("rate_limited", "Too many requests. Slow down a little.");
+  c.set("apiKey", { id: row.id, workspace_id: row.workspace_id, role: row.role });
+  c.set("user", { id: `apikey:${row.id}`, email: "", name: row.name });
+  if (!row.last_used_at || Date.now() - row.last_used_at > 60_000) {
+    c.executionCtx.waitUntil(c.env.DB.prepare(`UPDATE api_keys SET last_used_at = ? WHERE id = ?`).bind(Date.now(), row.id).run());
+  }
+}
+
 async function loadMembership(c: Ctx, wid: string | undefined) {
   if (!wid || !/^[0-9A-HJKMNP-TV-Z]{26}$/.test(wid)) throw new AppError("not_found", "Workspace not found");
+  const key = c.get("apiKey");
+  if (key) {
+    const w = await c.env.DB.prepare(`SELECT id, name, inbound_alias FROM workspaces WHERE id = ?`)
+      .bind(wid)
+      .first<{ id: string; name: string; inbound_alias: string }>();
+    if (!w || key.workspace_id !== wid) throw new AppError("not_found", "Workspace not found");
+    c.set("membership", { workspace_id: w.id, workspace_name: w.name, inbound_alias: w.inbound_alias, role: key.role });
+    return;
+  }
   const m = await c.env.DB.prepare(
     `SELECT w.id AS workspace_id, w.name AS workspace_name, w.inbound_alias, m.role
      FROM memberships m JOIN workspaces w ON w.id = m.workspace_id WHERE m.workspace_id = ? AND m.user_id = ?`,

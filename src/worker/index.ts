@@ -1,10 +1,16 @@
 import { app } from "./app";
 import { handleInboundEmail } from "./email/inbound";
+import { handleQueue, type QueueMessage } from "./queue";
 
 export { WorkspaceDO } from "./do/workspace";
+export { AutomationWorkflow } from "./workflows";
 
 export default {
   fetch: app.fetch,
+
+  async queue(batch, env) {
+    await handleQueue(batch as MessageBatch<QueueMessage>, env);
+  },
 
   async email(message, env) {
     try {

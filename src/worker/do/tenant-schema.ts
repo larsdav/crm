@@ -172,4 +172,48 @@ export const TENANT_MIGRATIONS: string[] = [
     prefix = '2 3'
   );
   `,
+  /* 2: outbox dispatch, webhooks, automations */ `
+  ALTER TABLE events ADD COLUMN dispatched INTEGER NOT NULL DEFAULT 0;
+  UPDATE events SET dispatched = 1;
+  CREATE INDEX events_pending ON events(seq) WHERE dispatched = 0;
+
+  CREATE TABLE webhooks (
+    id TEXT PRIMARY KEY,
+    url TEXT NOT NULL,
+    events TEXT NOT NULL,
+    secret TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_by TEXT,
+    created_at INTEGER NOT NULL,
+    last_status INTEGER,
+    last_error TEXT,
+    last_attempt_at INTEGER,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0
+  );
+
+  CREATE TABLE automations (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    trigger TEXT NOT NULL,
+    delay_minutes INTEGER NOT NULL DEFAULT 0,
+    actions TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_by TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    run_count INTEGER NOT NULL DEFAULT 0,
+    last_run_at INTEGER,
+    last_error TEXT
+  );
+
+  -- One row per (automation, triggering event): makes runs idempotent across retries.
+  CREATE TABLE automation_runs (
+    automation_id TEXT NOT NULL,
+    event_seq INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    detail TEXT,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (automation_id, event_seq)
+  ) WITHOUT ROWID;
+  `,
 ];

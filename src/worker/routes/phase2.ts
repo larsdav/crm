@@ -1,0 +1,205 @@
+import { Hono } from "hono";
+import { z } from "zod";
+import {
+  apiKeyInput,
+  automationInput,
+  companyInput,
+  dealInput,
+  mergeInput,
+  personInput,
+  sendEmailInput,
+  taskInput,
+  WEBHOOK_EVENTS,
+  webhookInput,
+} from "../../shared/schema";
+import { type AppEnv, type Ctx, jsonBody, parse, requireRole, workspaceStub } from "../lib/context";
+import { AppError } from "../lib/errors";
+import { isSafeOutboundUrl } from "../lib/net";
+import { randomToken, sha256, ulid } from "../lib/util";
+
+/** Tenant-scoped Phase 2 routes, mounted at /api/w/:wid (before the generic record routes). */
+export const phase2 = new Hono<AppEnv>();
+
+const stub = (c: Ctx) => workspaceStub(c.env, c.get("membership").workspace_id);
+const actor = (c: Ctx) => ({ id: c.get("user").id });
+const ID = /^[0-9A-HJKMNP-TV-Z]{26}$/;
+const idParam = (c: Ctx, name = "id") => {
+  const v = c.req.param(name) ?? "";
+  if (!ID.test(v)) throw new AppError("not_found", "Not found");
+  return v;
+};
+/** API keys can't manage API keys, webhooks or automations: those need a signed-in admin. */
+const requireHumanAdmin = (c: Ctx) => {
+  if (c.get("apiKey")) throw new AppError("forbidden", "API keys can't change workspace settings");
+  requireRole(c, "admin");
+};
+
+// ------------------------------------------------------------- API keys
+phase2.get("/api-keys", async (c) => {
+  requireHumanAdmin(c);
+  const { results } = await c.env.DB.prepare(
+    `SELECT id, name, prefix, role, created_by, created_at, last_used_at FROM api_keys
+     WHERE workspace_id = ? AND revoked_at IS NULL ORDER BY created_at`,
+  )
+    .bind(c.get("membership").workspace_id)
+    .all();
+  return c.json({ items: results });
+});
+
+phase2.post("/api-keys", async (c) => {
+  requireHumanAdmin(c);
+  const { name, role } = parse(apiKeyInput, await jsonBody(c, 10_000));
+  const wid = c.get("membership").workspace_id;
+  const count = await c.env.DB.prepare(`SELECT count(*) AS n FROM api_keys WHERE workspace_id = ? AND revoked_at IS NULL`).bind(wid).first<number>("n");
+  if ((count ?? 0) >= 25) throw new AppError("forbidden", "API key limit reached (25)");
+  const key = `crm_${randomToken(32)}`;
+  const id = ulid();
+  await c.env.DB.prepare(
+    `INSERT INTO api_keys (id, workspace_id, name, prefix, key_hash, role, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  )
+    .bind(id, wid, name, key.slice(0, 10), await sha256(key), role, c.get("user").id, Date.now())
+    .run();
+  // The only time the full key is ever returned.
+  return c.json({ id, name, role, key }, 201);
+});
+
+phase2.delete("/api-keys/:id", async (c) => {
+  requireHumanAdmin(c);
+  const res = await c.env.DB.prepare(`UPDATE api_keys SET revoked_at = ? WHERE id = ? AND workspace_id = ? AND revoked_at IS NULL`)
+    .bind(Date.now(), idParam(c), c.get("membership").workspace_id)
+    .run();
+  if (!res.meta.changes) throw new AppError("not_found", "API key not found");
+  return c.body(null, 204);
+});
+
+// ------------------------------------------------------------- webhooks
+phase2.get("/webhooks", async (c) => {
+  requireHumanAdmin(c);
+  return c.json({ items: await stub(c).listWebhooks(), events: WEBHOOK_EVENTS });
+});
+phase2.post("/webhooks", async (c) => {
+  requireHumanAdmin(c);
+  const input = parse(webhookInput, await jsonBody(c, 10_000));
+  if (!isSafeOutboundUrl(input.url)) throw new AppError("validation", "Use a public https:// URL with a hostname (no IP addresses or internal hosts)");
+  return c.json(await stub(c).createWebhook(input, actor(c)), 201);
+});
+phase2.patch("/webhooks/:id", async (c) => {
+  requireHumanAdmin(c);
+  const { enabled } = parse(z.object({ enabled: z.boolean() }), await jsonBody(c, 1000));
+  await stub(c).setWebhookEnabled(idParam(c), enabled);
+  return c.json({ ok: true });
+});
+phase2.delete("/webhooks/:id", async (c) => {
+  requireHumanAdmin(c);
+  await stub(c).deleteWebhook(idParam(c), actor(c));
+  return c.body(null, 204);
+});
+phase2.post("/webhooks/:id/test", async (c) => {
+  requireHumanAdmin(c);
+  await stub(c).pingWebhook(idParam(c));
+  return c.json({ ok: true }, 202);
+});
+
+// ------------------------------------------------------------- automations
+phase2.get("/automations", async (c) => {
+  requireRole(c, "member");
+  return c.json({ items: await stub(c).listAutomations() });
+});
+phase2.post("/automations", async (c) => {
+  requireHumanAdmin(c);
+  return c.json(await stub(c).saveAutomation(parse(automationInput, await jsonBody(c, 50_000)), actor(c)), 201);
+});
+phase2.put("/automations/:id", async (c) => {
+  requireHumanAdmin(c);
+  return c.json(await stub(c).saveAutomation(parse(automationInput, await jsonBody(c, 50_000)), actor(c), idParam(c)));
+});
+phase2.delete("/automations/:id", async (c) => {
+  requireHumanAdmin(c);
+  await stub(c).deleteAutomation(idParam(c));
+  return c.body(null, 204);
+});
+
+// ------------------------------------------------------------- duplicates
+phase2.get("/duplicates/:type", async (c) => {
+  requireRole(c, "member");
+  const type = c.req.param("type");
+  if (type !== "people" && type !== "companies") throw new AppError("not_found", "Not found");
+  return c.json({ groups: await stub(c).findDuplicates(type) });
+});
+phase2.post("/:type{people|companies}/:id/merge", async (c) => {
+  requireRole(c, "member");
+  const type = c.req.param("type") as "people" | "companies";
+  const { duplicate_id } = parse(mergeInput, await jsonBody(c, 1000));
+  return c.json(await stub(c).merge(type, idParam(c), duplicate_id, actor(c)));
+});
+
+// ------------------------------------------------------------- send email
+phase2.post("/emails", async (c) => {
+  requireRole(c, "member");
+  if (c.get("apiKey")) throw new AppError("forbidden", "Email can only be sent by a signed-in user");
+  const input = parse(sendEmailInput, await jsonBody(c, 100_000));
+  const user = c.get("user");
+  const rl = await c.env.RL_EMAIL.limit({ key: `user:${user.id}` });
+  if (!rl.success) throw new AppError("rate_limited", "You're sending a lot of email. Wait a minute and try again.");
+  const person = (await stub(c).get("people", input.person_id)) as { email?: string | null; first_name?: string };
+  if (!person.email) throw new AppError("validation", "This person has no email address");
+
+  const m = c.get("membership");
+  const fromAddress = `${m.inbound_alias}@${c.env.INBOUND_DOMAIN}`;
+  const fromName = user.name ?? user.email;
+  // Replies go to the rep's own inbox; the copy here is logged automatically.
+  const sent = await c.env.EMAIL.send({
+    from: { email: fromAddress, name: fromName },
+    replyTo: user.email,
+    to: person.email,
+    subject: input.subject,
+    text: input.body,
+  });
+  const messageId = (sent as { messageId?: string } | undefined)?.messageId?.replace(/^<|>$/g, "") ?? null;
+  const activity = await stub(c).logOutboundEmail(
+    { person_id: input.person_id, subject: input.subject, body: input.body, message_id: messageId, from: { email: fromAddress, name: fromName }, to: person.email },
+    actor(c),
+  );
+  return c.json(activity, 201);
+});
+
+// ------------------------------------------------------------- OpenAPI (public)
+export function openApiDocument(appUrl: string) {
+  const schema = (s: z.ZodType) => z.toJSONSchema(s, { io: "input", unrepresentable: "any" });
+  const record = (name: string, input: z.ZodObject) => ({
+    [`/w/{workspace_id}/${name}`]: {
+      get: { summary: `List ${name}`, parameters: [{ name: "cursor", in: "query" }, { name: "limit", in: "query" }, { name: "q", in: "query" }, { name: "sort", in: "query" }], responses: { 200: { description: "A page of records: { items, next_cursor }" } } },
+      post: { summary: `Create`, requestBody: { content: { "application/json": { schema: schema(input) } } }, responses: { 201: { description: "Created" }, 409: { description: "Duplicate" }, 422: { description: "Validation error" } } },
+    },
+    [`/w/{workspace_id}/${name}/{id}`]: {
+      get: { summary: "Get one, with related records", responses: { 200: { description: "Record" }, 404: { description: "Not found" } } },
+      patch: {
+        summary: "Update fields. Send If-Match: \"<version>\" to avoid overwriting someone else's change.",
+        requestBody: { content: { "application/json": { schema: schema(input.partial()) } } },
+        responses: { 200: { description: "Updated" }, 409: { description: "Version conflict" } },
+      },
+      delete: { summary: "Soft-delete (restorable)", responses: { 204: { description: "Deleted" } } },
+    },
+  });
+  return {
+    openapi: "3.1.0",
+    info: { title: "CRM API", version: "1.0.0", description: "Authenticate with `Authorization: Bearer crm_...` (create keys in Settings → API keys). Errors use RFC 9457 problem+json." },
+    servers: [{ url: `${appUrl}/api` }],
+    components: { securitySchemes: { bearer: { type: "http", scheme: "bearer" } } },
+    security: [{ bearer: [] }],
+    paths: {
+      ...record("people", personInput),
+      ...record("companies", companyInput),
+      ...record("deals", dealInput),
+      ...record("tasks", taskInput),
+      "/w/{workspace_id}/search": { get: { summary: "Full-text search", parameters: [{ name: "q", in: "query", required: true }], responses: { 200: { description: "Hits" } } } },
+      "/w/{workspace_id}/pipelines": { get: { summary: "Pipelines and stages", responses: { 200: { description: "Pipelines" } } } },
+      "/w/{workspace_id}/{type}/{id}/timeline": { get: { summary: "Activity timeline for a person, company or deal", responses: { 200: { description: "Activities" } } } },
+    },
+    "x-webhooks": {
+      description:
+        "Deliveries are POSTed as JSON with headers X-CRM-Event, X-CRM-Delivery (unique, use it to dedupe) and X-CRM-Signature: t=<unix>,v1=<hex HMAC-SHA256 of `${t}.${body}` with your whsec_ secret>. Failed deliveries are retried with exponential backoff for about an hour, 8 attempts in total.",
+      events: WEBHOOK_EVENTS,
+    },
+  };
+}

@@ -45,11 +45,67 @@
   "analytics_engine_datasets": [{ "binding": "METRICS", "dataset": "crm_api" }],
 
   "ratelimits": [
-    { "name": "RL_AUTH", "namespace_id": "1001", "simple": { "limit": 10, "period": 60 } },
-    { "name": "RL_API", "namespace_id": "1002", "simple": { "limit": 600, "period": 60 } },
-    { "name": "RL_SEARCH", "namespace_id": "1003", "simple": { "limit": 120, "period": 60 } }
+    { "name": "RL_AUTH", "namespace_id": "730101", "simple": { "limit": 10, "period": 60 } },
+    { "name": "RL_API", "namespace_id": "730102", "simple": { "limit": 600, "period": 60 } },
+    { "name": "RL_SEARCH", "namespace_id": "730103", "simple": { "limit": 120, "period": 60 } },
+    { "name": "RL_EMAIL", "namespace_id": "730104", "simple": { "limit": 20, "period": 60 } }
   ],
 
+  // Webhook deliveries (outbox -> queue -> consumer), with a dead-letter queue.
+  "queues": {
+    "producers": [{ "binding": "EVENTS", "queue": "crm-events" }],
+    "consumers": [
+      { "queue": "crm-events", "max_batch_size": 20, "max_batch_timeout": 2, "max_retries": 10, "dead_letter_queue": "crm-events-dlq" },
+      { "queue": "crm-events-dlq", "max_batch_size": 20 }
+    ]
+  },
+
+  // Delayed automation actions.
+  "workflows": [{ "name": "crm-automations", "binding": "AUTOMATIONS", "class_name": "AutomationWorkflow" }],
+
   // Nightly backup of every workspace to R2 (03:17 UTC).
-  "triggers": { "crons": ["17 3 * * *"] }
+  "triggers": { "crons": ["17 3 * * *"] },
+
+  // Production: build with `CLOUDFLARE_ENV=production npm run build`, then deploy.
+  // Bindings aren't inherited by environments, so they're repeated here.
+  "env": {
+    "production": {
+      "name": "crm",
+      "vars": {
+        "ENVIRONMENT": "production",
+        "APP_URL": "https://crm.predigg.com",
+        "MAIL_FROM": "no-reply@crm.predigg.com",
+        "INBOUND_DOMAIN": "crm.predigg.com",
+        "TURNSTILE_SITE_KEY": "0x4AAAAAAGZ5AHV7YELuK2Ai"
+      },
+      "routes": [{ "pattern": "crm.predigg.com", "custom_domain": true }],
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "crm-control",
+          "database_id": "5d63b4d7-2e66-4ec1-a4a8-ea3116887ac1",
+          "migrations_dir": "migrations"
+        }
+      ],
+      "durable_objects": { "bindings": [{ "name": "WORKSPACE", "class_name": "WorkspaceDO" }] },
+      "r2_buckets": [{ "binding": "FILES", "bucket_name": "crm-files" }],
+      "send_email": [{ "name": "EMAIL" }],
+      "analytics_engine_datasets": [{ "binding": "METRICS", "dataset": "crm_api" }],
+      "ratelimits": [
+        { "name": "RL_AUTH", "namespace_id": "730101", "simple": { "limit": 10, "period": 60 } },
+        { "name": "RL_API", "namespace_id": "730102", "simple": { "limit": 600, "period": 60 } },
+        { "name": "RL_SEARCH", "namespace_id": "730103", "simple": { "limit": 120, "period": 60 } },
+        { "name": "RL_EMAIL", "namespace_id": "730104", "simple": { "limit": 20, "period": 60 } }
+      ],
+      "queues": {
+        "producers": [{ "binding": "EVENTS", "queue": "crm-events" }],
+        "consumers": [
+          { "queue": "crm-events", "max_batch_size": 20, "max_batch_timeout": 2, "max_retries": 10, "dead_letter_queue": "crm-events-dlq" },
+          { "queue": "crm-events-dlq", "max_batch_size": 20 }
+        ]
+      },
+      "workflows": [{ "name": "crm-automations", "binding": "AUTOMATIONS", "class_name": "AutomationWorkflow" }],
+      "triggers": { "crons": ["17 3 * * *"] }
+    }
+  }
 }

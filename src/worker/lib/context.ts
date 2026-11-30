@@ -22,6 +22,8 @@ export type AppEnv = {
     sessionHash: string;
     membership: Membership;
     requestId: string;
+    /** Set when the request authenticated with an API key instead of a session. */
+    apiKey?: { id: string; workspace_id: string; role: "member" | "viewer" };
   };
 };
 export type Ctx = Context<AppEnv>;

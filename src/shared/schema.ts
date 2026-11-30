@@ -176,3 +176,60 @@ export interface Page<T> {
   items: T[];
   next_cursor: string | null;
 }
+
+// ---------------------------------------------------------------- Phase 2
+
+export const apiKeyInput = z.object({
+  name: trimmed(80).min(1, "Name is required"),
+  role: z.enum(["member", "viewer"]).default("member"),
+});
+
+/** Event names a webhook can subscribe to ("*" = everything). */
+export const WEBHOOK_EVENTS = [
+  "people.created", "people.updated", "people.deleted", "people.merged",
+  "companies.created", "companies.updated", "companies.deleted", "companies.merged",
+  "deals.created", "deals.updated", "deals.deleted", "deals.stage_changed",
+  "tasks.created", "tasks.updated", "tasks.deleted",
+  "activities.created",
+] as const;
+
+export const webhookInput = z.object({
+  url: z.url({ protocol: /^https$/, hostname: z.regexes.domain }).max(2048),
+  events: z.array(z.enum([...WEBHOOK_EVENTS, "*"])).min(1).max(WEBHOOK_EVENTS.length + 1),
+});
+
+const automationTrigger = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("record_created"), object_type: z.enum(["people", "companies", "deals"]) }),
+  z.object({ type: z.literal("stage_changed"), stage_id: id }),
+  z.object({ type: z.literal("deal_won") }),
+  z.object({ type: z.literal("deal_lost") }),
+]);
+const automationAction = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("create_task"),
+    title: trimmed(300).min(1),
+    due_in_days: z.number().int().min(0).max(365).default(0),
+    assign_to: z.enum(["owner", "actor", "unassigned"]).default("owner"),
+  }),
+  z.object({ type: z.literal("set_owner"), user_id: id }),
+  z.object({ type: z.literal("notify_owner"), subject: trimmed(200).min(1), message: trimmed(5000).min(1) }),
+]);
+export const automationInput = z.object({
+  name: trimmed(120).min(1, "Name is required"),
+  trigger: automationTrigger,
+  /** Wait this long before acting; with a delay, actions only run if the record still matches. */
+  delay_minutes: z.number().int().min(0).max(60 * 24 * 90).default(0),
+  actions: z.array(automationAction).min(1).max(5),
+  enabled: z.boolean().default(true),
+});
+export type AutomationInput = z.infer<typeof automationInput>;
+export type AutomationTrigger = z.infer<typeof automationTrigger>;
+export type AutomationAction = z.infer<typeof automationAction>;
+
+export const mergeInput = z.object({ duplicate_id: id });
+
+export const sendEmailInput = z.object({
+  person_id: id,
+  subject: trimmed(300).min(1, "Subject is required"),
+  body: trimmed(20000).min(1, "Message can't be empty"),
+});

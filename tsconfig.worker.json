@@ -3,7 +3,7 @@
   "compilerOptions": {
     "composite": true,
     "tsBuildInfoFile": "node_modules/.tmp/worker.tsbuildinfo",
-    "lib": ["ES2024"],
+    "lib": ["ES2024", "ESNext.Disposable"],
     "types": ["./src/worker/worker-configuration.d.ts", "@cloudflare/vitest-pool-workers/types"]
   },
   "include": ["src/worker", "src/shared", "src/web/lib/csv.ts", "test"]

@@ -10,9 +10,19 @@
  * object is only reachable through the Worker's binding.
  */
 import { DurableObject } from "cloudflare:workers";
-import type { ChangeEvent, FieldDefInput, ListQuery, ObjectType, Page } from "../../shared/schema";
+import type {
+  AutomationAction,
+  AutomationInput,
+  AutomationTrigger,
+  ChangeEvent,
+  FieldDefInput,
+  ListQuery,
+  ObjectType,
+  Page,
+} from "../../shared/schema";
 import { AppError } from "../lib/errors";
-import { DAY, ulid } from "../lib/util";
+import { DAY, randomToken, ulid } from "../lib/util";
+import type { QueueMessage, WebhookEvent } from "../queue";
 import { TENANT_MIGRATIONS } from "./tenant-schema";
 
 type Row = Record<string, SqlStorageValue>;
@@ -83,6 +93,7 @@ export interface InboundEmail {
 
 export class WorkspaceDO extends DurableObject<Env> {
   private sql: SqlStorage;
+  private dispatchScheduled = false;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -570,6 +581,412 @@ export class WorkspaceDO extends DurableObject<Env> {
     this.broadcast({ type: "change", object_type: "fields", id, op: "delete", actor_id: actor.id });
   }
 
+  // ---------------------------------------------------------------- outbox, webhooks, automations
+
+  /**
+   * Drain undispatched events: fan out webhook deliveries to the queue and run
+   * (or schedule) matching automations. At-least-once: if this fails midway the
+   * alarm retries, so receivers should dedupe on the event id.
+   */
+  async alarm(): Promise<void> {
+    const wid = this.workspaceId();
+    if (!wid) return;
+    const pending = this.sql.exec(`SELECT * FROM events WHERE dispatched = 0 ORDER BY seq LIMIT 100`).toArray();
+    if (!pending.length) return;
+    const hooks = this.rows(`SELECT id, url, secret, events FROM webhooks WHERE enabled = 1`);
+    const autos = this.rows(`SELECT * FROM automations WHERE enabled = 1`);
+
+    const messages: { body: QueueMessage }[] = [];
+    const immediate: [Values, Row][] = [];
+    const delayed: [Values, Row][] = [];
+    for (const e of pending) {
+      const name = `${e.object_type}.${e.type}`;
+      const subscribed = hooks.filter((h) => (h.events as string[]).some((x) => x === "*" || x === name));
+      if (subscribed.length) {
+        const event = this.webhookEvent(wid, e, name);
+        for (const h of subscribed) {
+          messages.push({ body: { kind: "webhook", workspace_id: wid, webhook_id: h.id as string, url: h.url as string, secret: h.secret as string, event } });
+        }
+      }
+      for (const a of autos) {
+        if (!automationMatches(a.trigger as AutomationTrigger, e)) continue;
+        ((a.delay_minutes as number) > 0 ? delayed : immediate).push([a, e]);
+      }
+    }
+
+    for (let i = 0; i < messages.length; i += 100) await this.env.EVENTS.sendBatch(messages.slice(i, i + 100));
+    for (const [a, e] of delayed) {
+      try {
+        await this.env.AUTOMATIONS.create({
+          id: `${wid}-${a.id}-${e.seq}`,
+          params: { workspace_id: wid, automation_id: a.id as string, event_seq: e.seq as number, delay_minutes: a.delay_minutes as number },
+        });
+      } catch (err) {
+        // Same id already created on an earlier attempt: fine.
+        if (!/already exists/i.test(String(err))) throw err;
+      }
+    }
+    const last = pending[pending.length - 1].seq as number;
+    this.sql.exec(`UPDATE events SET dispatched = 1 WHERE dispatched = 0 AND seq <= ?`, last);
+    for (const [a, e] of immediate) await this.runAutomation(a, e, false);
+
+    if (this.sql.exec(`SELECT 1 FROM events WHERE dispatched = 0 LIMIT 1`).toArray().length) {
+      await this.ctx.storage.setAlarm(Date.now() + 50);
+    }
+  }
+
+  /** Called by the AutomationWorkflow after its delay. */
+  async runDelayedAutomation(automationId: string, eventSeq: number): Promise<string> {
+    const a = this.rows(`SELECT * FROM automations WHERE id = ?`, automationId)[0];
+    const e = this.sql.exec(`SELECT * FROM events WHERE seq = ?`, eventSeq).toArray()[0];
+    if (!a || !a.enabled) return "skipped: automation removed or disabled";
+    if (!e) return "skipped: event not found";
+    return this.runAutomation(a, e, true);
+  }
+
+  private async runAutomation(a: Values, e: Row, recheck: boolean): Promise<string> {
+    const claimed = this.sql.exec(
+      `INSERT OR IGNORE INTO automation_runs (automation_id, event_seq, status, at) VALUES (?, ?, 'running', ?)`,
+      a.id as string,
+      e.seq,
+      Date.now(),
+    );
+    if (claimed.rowsWritten === 0) return "skipped: already ran";
+    const finish = (status: string, detail: string | null) => {
+      this.sql.exec(`UPDATE automation_runs SET status = ?, detail = ? WHERE automation_id = ? AND event_seq = ?`, status, detail, a.id as string, e.seq);
+      this.sql.exec(
+        `UPDATE automations SET run_count = run_count + ?, last_run_at = ?, last_error = ? WHERE id = ?`,
+        status === "done" ? 1 : 0,
+        Date.now(),
+        status === "failed" ? detail : null,
+        a.id as string,
+      );
+      return `${status}${detail ? `: ${detail}` : ""}`;
+    };
+
+    const type = e.object_type as ObjectType;
+    const record = this.sql.exec(`SELECT * FROM ${type} WHERE id = ? AND deleted_at IS NULL`, e.object_id).toArray()[0];
+    if (!record) return finish("skipped", "record no longer exists");
+    if (recheck && e.type === "stage_changed") {
+      const data = JSON.parse(e.data as string);
+      if (record.stage_id !== data.to) return finish("skipped", "deal moved on before the delay ended");
+    }
+
+    const actor = { id: `automation:${a.id}` };
+    const title = recordTitle(type, record);
+    try {
+      for (const action of a.actions as AutomationAction[]) {
+        if (action.type === "create_task") {
+          const assignee =
+            action.assign_to === "owner" ? (record.owner_id as string | null) : action.assign_to === "actor" && !String(e.actor_id).includes(":") ? (e.actor_id as string) : null;
+          this.ctx.storage.transactionSync(() =>
+            this.insertRecord(
+              "tasks",
+              {
+                title: fill(action.title, title),
+                due_at: Date.now() + action.due_in_days * DAY,
+                assignee_id: assignee,
+                related_type: type === "tasks" ? null : type,
+                related_id: type === "tasks" ? null : (record.id as string),
+              },
+              actor,
+            ),
+          );
+          this.broadcast({ type: "change", object_type: "tasks", id: null, op: "create", actor_id: actor.id });
+        } else if (action.type === "set_owner") {
+          if (type !== "tasks") await this.update(type, record.id as string, { owner_id: action.user_id }, actor);
+        } else if (action.type === "notify_owner") {
+          const owner = record.owner_id
+            ? await this.env.DB.prepare(
+                `SELECT u.email FROM users u JOIN memberships m ON m.user_id = u.id WHERE u.id = ? AND m.workspace_id = ?`,
+              )
+                .bind(record.owner_id as string, this.workspaceId())
+                .first<{ email: string }>()
+            : null;
+          if (!owner) continue; // No owner to notify: nothing to do.
+          await this.env.EMAIL.send({
+            from: { email: this.env.MAIL_FROM, name: "CRM automations" },
+            to: owner.email,
+            subject: fill(action.subject, title),
+            text: `${fill(action.message, title)}\n\n${this.env.APP_URL}/w/${this.workspaceId()}/${type}/${record.id}`,
+          });
+        }
+      }
+      return finish("done", null);
+    } catch (err) {
+      return finish("failed", err instanceof AppError ? err.detail : String(err).slice(0, 300));
+    }
+  }
+
+  private webhookEvent(wid: string, e: Row, name: string): WebhookEvent {
+    const type = e.object_type as string;
+    let record: Values | null = null;
+    if (!String(e.type).match(/deleted/) && e.object_id) {
+      if (["people", "companies", "deals", "tasks"].includes(type)) {
+        const r = this.sql.exec(`${SELECT[type as ObjectType]} WHERE t.id = ?`, e.object_id).toArray()[0];
+        record = r ? parseRow(r) : null;
+      } else if (type === "activities") {
+        const r = this.sql.exec(`SELECT * FROM activities WHERE id = ?`, e.object_id).toArray()[0];
+        if (r) {
+          record = parseRow(r);
+          record.links = this.rows(`SELECT object_type, object_id FROM activity_links WHERE activity_id = ?`, e.object_id);
+        }
+      }
+    }
+    return {
+      id: `evt_${wid}_${e.seq}`,
+      type: name,
+      occurred_at: new Date(e.at as number).toISOString(),
+      workspace_id: wid,
+      object_id: e.object_id as string | null,
+      actor_id: e.actor_id as string | null,
+      changes: JSON.parse(e.data as string),
+      record,
+    };
+  }
+
+  async listWebhooks(): Promise<Values[]> {
+    return this.rows(
+      `SELECT id, url, events, enabled, created_at, last_status, last_error, last_attempt_at, consecutive_failures FROM webhooks ORDER BY created_at`,
+    );
+  }
+
+  /** Returns the signing secret once; it is never readable again through the API. */
+  async createWebhook(input: { url: string; events: string[] }, actor: Actor): Promise<Values> {
+    if ((this.sql.exec(`SELECT count(*) AS n FROM webhooks`).one().n as number) >= 20) throw new AppError("forbidden", "Webhook limit reached (20)");
+    const id = ulid();
+    const secret = `whsec_${randomToken(24)}`;
+    this.sql.exec(
+      `INSERT INTO webhooks (id, url, events, secret, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+      id,
+      input.url,
+      JSON.stringify(input.events),
+      secret,
+      actor.id,
+      Date.now(),
+    );
+    this.event("created", "webhooks", id, actor.id, { url: input.url });
+    return { id, url: input.url, events: input.events, secret };
+  }
+
+  async deleteWebhook(id: string, actor: Actor): Promise<void> {
+    if (this.sql.exec(`DELETE FROM webhooks WHERE id = ?`, id).rowsWritten === 0) throw new AppError("not_found", "Webhook not found");
+    this.event("deleted", "webhooks", id, actor.id);
+  }
+
+  async setWebhookEnabled(id: string, enabled: boolean): Promise<void> {
+    const r = this.sql.exec(`UPDATE webhooks SET enabled = ?, consecutive_failures = 0 WHERE id = ?`, enabled ? 1 : 0, id);
+    if (r.rowsWritten === 0) throw new AppError("not_found", "Webhook not found");
+  }
+
+  /** A one-off test delivery, bypassing the outbox. */
+  async pingWebhook(id: string): Promise<void> {
+    const h = this.rows(`SELECT id, url, secret FROM webhooks WHERE id = ?`, id)[0];
+    if (!h) throw new AppError("not_found", "Webhook not found");
+    const wid = this.workspaceId()!;
+    await this.env.EVENTS.send({
+      kind: "webhook",
+      workspace_id: wid,
+      webhook_id: id,
+      url: h.url as string,
+      secret: h.secret as string,
+      event: {
+        id: `evt_${wid}_ping_${ulid()}`,
+        type: "ping",
+        occurred_at: new Date().toISOString(),
+        workspace_id: wid,
+        object_id: null,
+        actor_id: null,
+        changes: {},
+        record: null,
+      },
+    });
+  }
+
+  /** Delivery outcome from the queue consumer. Auto-disables after 25 straight failures. */
+  async recordWebhookResult(id: string, result: { ok: boolean; status: number | null; error: string | null }): Promise<void> {
+    if (result.ok) {
+      this.sql.exec(
+        `UPDATE webhooks SET last_status = ?, last_error = NULL, last_attempt_at = ?, consecutive_failures = 0 WHERE id = ?`,
+        result.status,
+        Date.now(),
+        id,
+      );
+    } else {
+      this.sql.exec(
+        `UPDATE webhooks SET last_status = ?, last_error = ?, last_attempt_at = ?, consecutive_failures = consecutive_failures + 1,
+         enabled = CASE WHEN consecutive_failures + 1 >= 25 THEN 0 ELSE enabled END WHERE id = ?`,
+        result.status,
+        result.error,
+        Date.now(),
+        id,
+      );
+    }
+  }
+
+  async listAutomations(): Promise<Values[]> {
+    return this.rows(`SELECT * FROM automations ORDER BY created_at`);
+  }
+
+  async saveAutomation(input: AutomationInput, actor: Actor, id?: string): Promise<Values> {
+    if (input.trigger.type === "stage_changed" && !this.sql.exec(`SELECT 1 FROM stages WHERE id = ?`, input.trigger.stage_id).toArray().length) {
+      throw new AppError("validation", "Stage not found");
+    }
+    for (const a of input.actions) {
+      if (a.type === "set_owner") {
+        const m = await this.env.DB.prepare(`SELECT 1 FROM memberships WHERE workspace_id = ? AND user_id = ?`).bind(this.workspaceId(), a.user_id).first();
+        if (!m) throw new AppError("validation", "Owner must be a workspace member");
+      }
+    }
+    const now = Date.now();
+    if (id) {
+      const r = this.sql.exec(
+        `UPDATE automations SET name = ?, trigger = ?, delay_minutes = ?, actions = ?, enabled = ?, updated_at = ? WHERE id = ?`,
+        input.name,
+        JSON.stringify(input.trigger),
+        input.delay_minutes,
+        JSON.stringify(input.actions),
+        input.enabled ? 1 : 0,
+        now,
+        id,
+      );
+      if (r.rowsWritten === 0) throw new AppError("not_found", "Automation not found");
+    } else {
+      if ((this.sql.exec(`SELECT count(*) AS n FROM automations`).one().n as number) >= 50) throw new AppError("forbidden", "Automation limit reached (50)");
+      id = ulid();
+      this.sql.exec(
+        `INSERT INTO automations (id, name, trigger, delay_minutes, actions, enabled, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        id,
+        input.name,
+        JSON.stringify(input.trigger),
+        input.delay_minutes,
+        JSON.stringify(input.actions),
+        input.enabled ? 1 : 0,
+        actor.id,
+        now,
+        now,
+      );
+    }
+    return this.rows(`SELECT * FROM automations WHERE id = ?`, id)[0];
+  }
+
+  async deleteAutomation(id: string): Promise<void> {
+    if (this.sql.exec(`DELETE FROM automations WHERE id = ?`, id).rowsWritten === 0) throw new AppError("not_found", "Automation not found");
+  }
+
+  // ---------------------------------------------------------------- duplicates
+
+  /** Likely duplicates: same name at the same company (people) or same name (companies). */
+  async findDuplicates(type: "people" | "companies", limit = 50): Promise<Values[][]> {
+    const key =
+      type === "people"
+        ? `lower(trim(first_name || ' ' || coalesce(last_name, ''))) || '|' || coalesce(company_id, '')`
+        : `lower(trim(name))`;
+    const groups = this.sql
+      .exec(
+        `SELECT ${key} AS k, group_concat(id) AS ids FROM ${type} WHERE deleted_at IS NULL
+         GROUP BY k HAVING count(*) > 1 ORDER BY max(updated_at) DESC LIMIT ?`,
+        limit,
+      )
+      .toArray();
+    return groups.map((g) => {
+      const ids = String(g.ids).split(",");
+      return this.rows(`${SELECT[type]} WHERE t.id IN (${ids.map(() => "?").join(",")}) ORDER BY t.created_at`, ...ids);
+    });
+  }
+
+  /**
+   * Merge `loserId` into `winnerId`: relationships, timeline and tasks move over,
+   * empty fields are filled from the duplicate, and the duplicate is soft-deleted.
+   */
+  async merge(type: "people" | "companies", winnerId: string, loserId: string, actor: Actor): Promise<Values> {
+    if (winnerId === loserId) throw new AppError("validation", "Can't merge a record with itself");
+    this.ctx.storage.transactionSync(() => {
+      const winner = this.sql.exec(`SELECT * FROM ${type} WHERE id = ? AND deleted_at IS NULL`, winnerId).toArray()[0];
+      const loser = this.sql.exec(`SELECT * FROM ${type} WHERE id = ? AND deleted_at IS NULL`, loserId).toArray()[0];
+      if (!winner || !loser) throw new AppError("not_found", "Record not found");
+      const now = Date.now();
+      // Free unique keys on the duplicate first so they can move to the winner.
+      const uniqueCol = type === "people" ? "email" : "domain";
+      this.sql.exec(`UPDATE ${type} SET deleted_at = ?, updated_at = ?, version = version + 1, ${uniqueCol} = NULL WHERE id = ?`, now, now, loserId);
+
+      const fill: Values = {};
+      for (const col of WRITABLE[type]) if ((winner[col] === null || winner[col] === "") && loser[col] !== null) fill[col] = loser[col];
+      const custom = { ...JSON.parse(loser.custom as string), ...JSON.parse(winner.custom as string) };
+      const sets = [...Object.keys(fill).map((k) => `${k} = ?`), "custom = ?", "updated_at = ?", "version = version + 1"];
+      this.sql.exec(`UPDATE ${type} SET ${sets.join(", ")} WHERE id = ?`, ...(Object.values(fill) as SqlStorageValue[]), JSON.stringify(custom), now, winnerId);
+
+      if (type === "people") {
+        this.sql.exec(`UPDATE deals SET person_id = ? WHERE person_id = ?`, winnerId, loserId);
+      } else {
+        this.sql.exec(`UPDATE people SET company_id = ? WHERE company_id = ?`, winnerId, loserId);
+        this.sql.exec(`UPDATE deals SET company_id = ? WHERE company_id = ?`, winnerId, loserId);
+      }
+      this.sql.exec(`UPDATE tasks SET related_id = ? WHERE related_type = ? AND related_id = ?`, winnerId, type, loserId);
+      this.sql.exec(
+        `INSERT OR IGNORE INTO activity_links (activity_id, object_type, object_id, occurred_at)
+         SELECT activity_id, object_type, ?, occurred_at FROM activity_links WHERE object_type = ? AND object_id = ?`,
+        winnerId,
+        type,
+        loserId,
+      );
+      this.sql.exec(`DELETE FROM activity_links WHERE object_type = ? AND object_id = ?`, type, loserId);
+      this.sql.exec(
+        `UPDATE ${type} SET last_activity_at = max(coalesce(last_activity_at, 0), ?) WHERE id = ?`,
+        (loser.last_activity_at as number) ?? 0,
+        winnerId,
+      );
+      this.insertActivity(
+        { type: "system", subject: `Merged duplicate "${recordTitle(type, loser)}" into this record`, actor_id: actor.id, metadata: { merged_id: loserId } },
+        [[type, winnerId]],
+      );
+      this.event("merged", type, winnerId, actor.id, { merged_id: loserId });
+      this.unindex(type, loserId);
+      this.index(type, winnerId);
+    });
+    this.broadcast({ type: "change", object_type: type, id: winnerId, op: "update", actor_id: actor.id });
+    return this.get(type, winnerId);
+  }
+
+  // ---------------------------------------------------------------- outbound email
+
+  /** Log an email sent from the CRM to a person (and their company and open deals). */
+  async logOutboundEmail(
+    input: { person_id: string; subject: string; body: string; message_id: string | null; from: { email: string; name: string | null }; to: string },
+    actor: Actor,
+  ): Promise<Values> {
+    const id = this.ctx.storage.transactionSync(() => {
+      const person = this.sql.exec(`SELECT id, company_id FROM people WHERE id = ? AND deleted_at IS NULL`, input.person_id).toArray()[0];
+      if (!person) throw new AppError("not_found", "Person not found");
+      const links: [string, string][] = [["people", input.person_id]];
+      if (person.company_id) links.push(["companies", person.company_id as string]);
+      for (const d of this.sql
+        .exec(`SELECT d.id FROM deals d JOIN stages s ON s.id = d.stage_id WHERE d.person_id = ? AND d.deleted_at IS NULL AND s.kind = 'open'`, input.person_id)
+        .toArray()) {
+        links.push(["deals", d.id as string]);
+      }
+      return this.insertActivity(
+        {
+          type: "email",
+          subject: input.subject,
+          body: input.body,
+          direction: "outbound",
+          actor_id: actor.id,
+          source: input.message_id ? "email" : "app",
+          external_id: input.message_id,
+          metadata: { from: input.from, to: [{ email: input.to }], sent_from_crm: true },
+        },
+        links,
+      );
+    });
+    this.broadcast({ type: "change", object_type: "activities", id, op: "create", actor_id: actor.id });
+    return parseRow(this.sql.exec(`SELECT * FROM activities WHERE id = ?`, id).one());
+  }
+
+  private workspaceId(): string | null {
+    return (this.sql.exec(`SELECT value FROM meta WHERE key = 'workspace_id'`).toArray()[0]?.value as string) ?? null;
+  }
+
   // ---------------------------------------------------------------- live updates
 
   async fetch(request: Request): Promise<Response> {
@@ -621,6 +1038,18 @@ export class WorkspaceDO extends DurableObject<Env> {
       JSON.stringify(data),
       Date.now(),
     );
+    // Outbox: the event row commits with the change; the alarm delivers it later.
+    // Scheduled after the current synchronous transaction finishes.
+    if (!this.dispatchScheduled) {
+      this.dispatchScheduled = true;
+      queueMicrotask(() => {
+        this.dispatchScheduled = false;
+        this.ctx.storage
+          .getAlarm()
+          .then((at) => (at === null ? this.ctx.storage.setAlarm(Date.now() + 200) : undefined))
+          .catch((err) => console.error("schedule dispatch failed", err));
+      });
+    }
   }
 
   private insertRecord(type: ObjectType, input: Values, actor: Actor): string {
@@ -763,6 +1192,7 @@ export class WorkspaceDO extends DurableObject<Env> {
       { type: "system", subject: `Stage changed from ${from} to ${to.name}`, actor_id: actorId, metadata: { from: fromId, to: toId } },
       [["deals", dealId]],
     );
+    this.event("stage_changed", "deals", dealId, actorId, { from: fromId, to: toId, to_kind: to.kind });
   }
 
   private insertActivity(
@@ -881,6 +1311,30 @@ export class WorkspaceDO extends DurableObject<Env> {
 
 // ------------------------------------------------------------------ helpers
 
+function automationMatches(t: AutomationTrigger, e: Row): boolean {
+  switch (t.type) {
+    case "record_created":
+      return e.type === "created" && e.object_type === t.object_type;
+    case "stage_changed":
+      return e.type === "stage_changed" && JSON.parse(e.data as string).to === t.stage_id;
+    case "deal_won":
+    case "deal_lost":
+      return e.type === "stage_changed" && JSON.parse(e.data as string).to_kind === (t.type === "deal_won" ? "won" : "lost");
+  }
+}
+
+function recordTitle(type: string, r: Row): string {
+  const s = (v: SqlStorageValue) => (v == null ? "" : String(v));
+  if (type === "people") return `${s(r.first_name)} ${s(r.last_name)}`.trim();
+  if (type === "tasks") return s(r.title);
+  return s(r.name);
+}
+
+/** Template placeholders for automation text: {{name}}. */
+function fill(template: string, name: string): string {
+  return template.replace(/\{\{\s*name\s*\}\}/g, name);
+}
+
 function searchDoc(type: ObjectType, r: Row): { title: string; body: string } {
   const s = (v: SqlStorageValue) => (v == null ? "" : String(v));
   switch (type) {
@@ -909,7 +1363,7 @@ export function ftsQuery(text: string): string | null {
 
 function parseRow(row: Row): Values {
   const out: Values = { ...row };
-  for (const k of ["custom", "metadata", "options", "data"]) {
+  for (const k of ["custom", "metadata", "options", "data", "events", "trigger", "actions"]) {
     if (typeof out[k] === "string") {
       try {
         out[k] = JSON.parse(out[k] as string);
