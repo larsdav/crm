@@ -9,6 +9,7 @@ import { browserRequestAllowed, decodeEntities, parseHomepage, renderPage, type 
 import { enqueueBackups, purgeExpired } from "../src/worker/index";
 import { batchesBySize, fitWebhookEvent, jsonBytes, MAX_BATCH_BYTES, MAX_MESSAGE_BYTES } from "../src/worker/lib/batch";
 import { safeNextPath } from "../src/worker/lib/net";
+import { dealSignals, localDay } from "../src/shared/health";
 import { takeUserDaily, USER_DAILY_LIMITS } from "../src/worker/lib/usage";
 import { describeForLog, enqueuePurge, runPurge } from "../src/worker/queue";
 import { MAX_BATCH } from "../src/worker/routes/mcp";
@@ -303,6 +304,17 @@ describe("workspace data", () => {
     expect((await api(`/w/${ws}/today?tz_offset=360`, { session: owner })).status).toBe(200);
     expect((await api(`/w/${ws}/today?tz_offset=99999`, { session: owner })).status).toBe(200);
     expect(t.status).toBe(201);
+  });
+
+  it("judges a passed close date by the viewer's day, not the UTC day", () => {
+    // 7 pm on 30 Nov in Chicago is already 1 Dec in UTC: a deal closing 30 Nov is not late yet.
+    const now = Date.parse("2026-12-01T01:00:00Z");
+    const deal = { stage_kind: "open", close_date: "2026-11-30", last_activity_at: now, stage_changed_at: now, open_tasks: 1, contact_count: 2 };
+    expect(dealSignals(deal, now, "2026-11-30")).toEqual([]);
+    expect(dealSignals(deal, now, "2026-12-01").map((s) => s.code)).toEqual(["past_close_date"]);
+    // The default is the local calendar day of wherever the code runs (UTC on the server).
+    expect(localDay(now)).toBe("2026-12-01");
+    expect(localDay(Date.parse("2026-01-05T12:00:00Z"))).toBe("2026-01-05");
   });
 
   it("has indexes for activity lookups and time ranges, and uses them", async () => {

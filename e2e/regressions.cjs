@@ -724,7 +724,7 @@ function assert(cond, message) {
     };
     page.on("response", onResponse);
     await page.goto(W("/reports"));
-    await page.getByText("Report settings").waitFor();
+    await page.getByText("Report settings").first().waitFor();
     await page.waitForLoadState("networkidle");
     page.off("response", onResponse);
     const app = scripts.filter((s) => !/@vite|@react-refresh|vite\/dist\/client/.test(s.url));
