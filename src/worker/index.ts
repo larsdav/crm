@@ -57,7 +57,7 @@ export async function enqueueBackups(env: Env, date: string): Promise<number> {
   for (;;) {
     const { results } = await env.DB.prepare(`SELECT id FROM workspaces WHERE id > ? ORDER BY id LIMIT 100`).bind(after).all<{ id: string }>();
     if (!results.length) return queued;
-    await env.EVENTS.sendBatch(results.map((w) => ({ body: { kind: "backup", workspace_id: w.id, date } satisfies QueueMessage })));
+    await env.JOBS.sendBatch(results.map((w) => ({ body: { kind: "backup", workspace_id: w.id, date } satisfies QueueMessage })));
     queued += results.length;
     after = results[results.length - 1].id;
   }

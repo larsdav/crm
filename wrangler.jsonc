@@ -68,12 +68,20 @@
   "browser": { "binding": "BROWSER" },
   "vectorize": [{ "binding": "VECTORS", "index_name": "crm-activities" }],
 
-  // Webhook deliveries (outbox -> queue -> consumer), with a dead-letter queue.
+  // Two queues, each with a dead-letter queue: crm-events for webhook deliveries
+  // (outbox -> queue -> consumer) and crm-jobs for slower background work.
   "queues": {
-    "producers": [{ "binding": "EVENTS", "queue": "crm-events" }],
+    "producers": [
+      { "binding": "EVENTS", "queue": "crm-events" },
+      { "binding": "JOBS", "queue": "crm-jobs" }
+    ],
     "consumers": [
       { "queue": "crm-events", "max_batch_size": 20, "max_batch_timeout": 2, "max_retries": 10, "dead_letter_queue": "crm-events-dlq" },
-      { "queue": "crm-events-dlq", "max_batch_size": 20 }
+      { "queue": "crm-events-dlq", "max_batch_size": 20 },
+      // Slow background work (website lookups, AI, backups, purges) has its own queue so it
+      // never sits in a batch with webhook deliveries, which should go out within seconds.
+      { "queue": "crm-jobs", "max_batch_size": 5, "max_batch_timeout": 1, "max_concurrency": 5, "max_retries": 8, "dead_letter_queue": "crm-jobs-dlq" },
+      { "queue": "crm-jobs-dlq", "max_batch_size": 20 }
     ]
   },
 
@@ -125,10 +133,15 @@
       "browser": { "binding": "BROWSER" },
       "vectorize": [{ "binding": "VECTORS", "index_name": "crm-activities" }],
       "queues": {
-        "producers": [{ "binding": "EVENTS", "queue": "crm-events" }],
+        "producers": [
+          { "binding": "EVENTS", "queue": "crm-events" },
+          { "binding": "JOBS", "queue": "crm-jobs" }
+        ],
         "consumers": [
           { "queue": "crm-events", "max_batch_size": 20, "max_batch_timeout": 2, "max_retries": 10, "dead_letter_queue": "crm-events-dlq" },
-          { "queue": "crm-events-dlq", "max_batch_size": 20 }
+          { "queue": "crm-events-dlq", "max_batch_size": 20 },
+          { "queue": "crm-jobs", "max_batch_size": 5, "max_batch_timeout": 1, "max_concurrency": 5, "max_retries": 8, "dead_letter_queue": "crm-jobs-dlq" },
+          { "queue": "crm-jobs-dlq", "max_batch_size": 20 }
         ]
       },
       "workflows": [

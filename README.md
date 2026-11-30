@@ -154,6 +154,17 @@ npm run deploy
   - **Safety:** robots.txt is respected, and every redirect is re-checked against the outbound-URL guard (public https hosts only). In Browser Run the same guard is applied to every request the page makes, and images, fonts and media are never loaded. Lookups are capped at 300 per workspace per day. Pages are capped at 1.5 MB and 8 seconds, and the page text is treated as untrusted data in the AI prompt.
   - **Tested** on real homepages (Basecamp, Shopify, Linear), including a prompt-injection attempt in the page text.
 
+## Platform features added after the November 2026 review
+
+- **Two queues.** `crm-events` carries webhook deliveries; `crm-jobs` carries slower background work (website lookups, AI jobs, nightly backups, erasure clean-up). Each has a dead-letter queue. Both must exist before deploying: `npx wrangler queues create crm-jobs` and `crm-jobs-dlq` (already created in production).
+- **Nightly backups fan out** through `crm-jobs`, one message per workspace, so a slow workspace can't hold up the rest.
+- **Browser Run reuse.** Lookups reconnect to an idle browser when one is warm (browsers stay up for 60 seconds after use), each in its own private context.
+- **D1 read replication.** Each request runs in one D1 session, and a `__Host-db` cookie carries the session bookmark so a user always sees their own writes. Read replication is switched on for `crm-control` (`read_replication.mode: auto`).
+- **Rewind (point-in-time recovery).** `POST /api/w/:wid/rewind` with `{ "to": "<ISO time>", "confirm_name": "<workspace name>" }` returns the live workspace to any moment in the last 30 days. Owner-only; the response includes an `undo_bookmark`, and posting `{ "bookmark": ..., "confirm_name": ... }` undoes it. Files and search vectors created after that moment are not removed. Not available in local development.
+- **R2 lifecycle rules** on `crm-files` delete `backups/` after 31 days and `exports/` after 8, as a safety net behind the nightly clean-up (30 and 7 days).
+- **Edge rate limit.** A zone rate-limiting rule blocks an IP for 10 seconds after 30 requests in 10 seconds to `crm.predigg.com/api/auth/*`, before the Worker runs.
+- **Daily caps.** Emails sent from the CRM: 100 per user and 500 per workspace per day. Website lookups: 300 per workspace per day.
+
 ## Sign-in methods
 
 - **Email link** (always on) with Turnstile bot protection.

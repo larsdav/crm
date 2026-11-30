@@ -1143,7 +1143,10 @@ export class WorkspaceDO extends DurableObject<Env> {
       }
     }
 
-    for (const batch of batchesBySize(messages)) await this.env.EVENTS.sendBatch(batch);
+    // Webhook deliveries and background jobs travel on separate queues.
+    const isWebhook = (m: { body: QueueMessage }) => m.body.kind === "webhook";
+    for (const batch of batchesBySize(messages.filter(isWebhook))) await this.env.EVENTS.sendBatch(batch);
+    for (const batch of batchesBySize(messages.filter((m) => !isWebhook(m)))) await this.env.JOBS.sendBatch(batch);
     for (const [a, e] of delayed) {
       try {
         await this.env.AUTOMATIONS.create({
@@ -1856,6 +1859,42 @@ export class WorkspaceDO extends DurableObject<Env> {
       activity,
       open_deals: at_risk,
     };
+  }
+
+  // ---------------------------------------------------------------- point-in-time recovery
+
+  /**
+   * Step 1 of rewinding this workspace: choose the point to return to. `to`
+   * is a time within the last 30 days, or a bookmark from an earlier rewind
+   * (to undo it). Nothing changes until `restart()`; the returned bookmark is
+   * the state right now, which undoes the rewind.
+   */
+  async prepareRewind(to: number | string): Promise<{ undo_bookmark: string }> {
+    const storage = this.ctx.storage;
+    let target: string;
+    try {
+      target = typeof to === "number" ? await storage.getBookmarkForTime(to) : to;
+      return { undo_bookmark: await storage.onNextSessionRestoreBookmark(target) };
+    } catch (err) {
+      if (/not supported|not implemented|local/i.test(String(err))) throw new AppError("unavailable", "Rewinding isn't available in local development");
+      throw new AppError("validation", "That point in time can't be restored. Pick a time within the last 30 days.");
+    }
+  }
+
+  /** Step 2: restart so the chosen point is loaded. The caller's request fails by design. */
+  async restart(): Promise<void> {
+    for (const ws of this.ctx.getWebSockets()) ws.close(4409, "Workspace restored to an earlier time");
+    this.ctx.abort("rewind");
+  }
+
+  /**
+   * Step 3, on the restored data: history that was waiting to be delivered
+   * back then must not go out again now (webhooks, automations, lookups).
+   */
+  async afterRewind(actor: Actor, to: number | string): Promise<void> {
+    this.sql.exec(`UPDATE events SET dispatched = 1 WHERE dispatched = 0`);
+    this.sql.exec(`INSERT INTO events (type, object_type, object_id, actor_id, data, at, dispatched) VALUES ('rewound', 'workspace', NULL, ?, ?, ?, 1)`, actor.id, JSON.stringify({ to }), Date.now());
+    this.broadcast({ type: "change", object_type: "activities", id: null, op: "update", actor_id: actor.id });
   }
 
   // ---------------------------------------------------------------- quotas and retention

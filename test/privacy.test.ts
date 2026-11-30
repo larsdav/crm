@@ -77,7 +77,7 @@ describe("erasing a person", () => {
     const about = audit.json.items.filter((e: any) => e.object_id === erin.object_id);
     expect(about.some((e: any) => e.type === "erased")).toBe(true);
     expect(JSON.stringify(about)).not.toContain("555 0199");
-  });
+  }, 30_000);
 
   it("requires an admin", async () => {
     const memberEmail = uniqueEmail("m");

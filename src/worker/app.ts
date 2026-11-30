@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import type { Role } from "../shared/schema";
 import { type AppEnv, type Ctx } from "./lib/context";
 import { AppError, fromUnknown, problem } from "./lib/errors";
+import { withDbSession } from "./lib/db";
 import { loadSession } from "./lib/session";
 import { auth } from "./routes/auth";
 import { authMethods } from "./routes/auth-methods";
@@ -48,6 +49,9 @@ app.use("*", async (c, next) => {
     // Metrics must never break a request.
   }
 });
+
+// One D1 session per request (read replicas, with read-your-own-writes per browser).
+app.use("*", (c, next) => withDbSession(c, next, !c.req.header("authorization")?.startsWith("Bearer ")));
 
 // CSRF: state-changing requests must come from our own origin.
 app.use("*", async (c, next) => {

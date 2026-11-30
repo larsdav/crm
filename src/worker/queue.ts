@@ -113,7 +113,7 @@ export async function enqueuePurge(env: Env, workspaceId: string, r2Keys: string
     if (r2Keys.length) messages.push({ body: { kind: "purge", workspace_id: workspaceId, r2_keys: r2Keys.slice(i, i + 200), vector_ids: [] } });
   }
   for (let i = 0; i < vectorIds.length; i += 400) messages.push({ body: { kind: "purge", workspace_id: workspaceId, r2_keys: [], vector_ids: vectorIds.slice(i, i + 400) } });
-  for (const batch of batchesBySize(messages)) await env.EVENTS.sendBatch(batch);
+  for (const batch of batchesBySize(messages)) await env.JOBS.sendBatch(batch);
   return messages.length;
 }
 

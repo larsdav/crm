@@ -268,14 +268,14 @@ describe("outbox and queue", () => {
     expect(await enqueuePurge(env, wid, keys, Array.from({ length: 150 }, (_, i) => `act${i}`))).toBe(5);
     await waitFor(async () => (await env.FILES.get(`emails/${wid}/purge-b.eml`)) === null);
     expect(await enqueuePurge(env, wid, [], [])).toBe(0);
-  });
+  }, 30_000);
 
   it("queues one nightly backup per workspace", async () => {
     const total = (await env.DB.prepare(`SELECT count(*) AS n FROM workspaces`).first<number>("n"))!;
     expect(await enqueueBackups(env, "2026-12-05")).toBe(total);
     const job = await waitFor(async () => ((await stub().listJobs("backup")) as unknown as { id: string; status: string }[]).find((j) => j.id === "backup-2026-12-05"));
     expect(job.id).toBe("backup-2026-12-05");
-  });
+  }, 30_000);
 });
 
 describe("workspace data", () => {

@@ -349,15 +349,50 @@ export async function renderPage(page: RenderPage, url: string): Promise<string>
   return page.content();
 }
 
+/** How long an idle browser stays warm for the next lookup (ms). Starting one is the slow, billed part. */
+const BROWSER_KEEP_ALIVE_MS = 60_000;
+
+/** The parts of @cloudflare/puppeteer that session reuse needs (lets tests drive it with a fake). */
+export interface BrowserLauncher<B> {
+  sessions(binding: unknown): Promise<{ sessionId: string; connectionId?: string | null }[]>;
+  connect(binding: unknown, sessionId: string): Promise<B>;
+  launch(binding: unknown, opts: { keep_alive: number }): Promise<B>;
+}
+
+/**
+ * Get a browser: reconnect to a warm session nobody is using, or start a new
+ * one that stays alive for a minute after we leave. A burst of lookups (an
+ * import, a busy inbox) then shares a few browsers instead of starting one each.
+ */
+export async function openBrowser<B>(launcher: BrowserLauncher<B>, binding: unknown): Promise<{ browser: B; reused: boolean }> {
+  try {
+    const idle = (await launcher.sessions(binding)).filter((s) => !s.connectionId);
+    for (const s of idle.slice(0, 3)) {
+      try {
+        return { browser: await launcher.connect(binding, s.sessionId), reused: true };
+      } catch {
+        // Another invocation took it first, or it just expired: try the next.
+      }
+    }
+  } catch {
+    // Listing sessions is only an optimisation.
+  }
+  return { browser: await launcher.launch(binding, { keep_alive: BROWSER_KEEP_ALIVE_MS }), reused: false };
+}
+
 async function renderWithBrowser(env: Env, url: string): Promise<string | null> {
   const binding = (env as { BROWSER?: Fetcher }).BROWSER;
   if (!binding) return null;
   const { default: puppeteer } = await import("@cloudflare/puppeteer");
-  const browser = await puppeteer.launch(binding as never);
+  const { browser } = await openBrowser(puppeteer as unknown as BrowserLauncher<import("@cloudflare/puppeteer").Browser>, binding);
+  // A private context per lookup: a shared browser must not carry one site's cookies or cache to the next.
+  const context = await browser.createBrowserContext();
   try {
-    return await renderPage((await browser.newPage()) as unknown as RenderPage, url);
+    return await renderPage((await context.newPage()) as unknown as RenderPage, url);
   } finally {
-    await browser.close();
+    await context.close().catch(() => {});
+    // Leave the browser running for the next lookup; it shuts itself down when idle.
+    await Promise.resolve(browser.disconnect()).catch(() => {});
   }
 }
 
