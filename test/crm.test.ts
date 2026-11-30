@@ -193,11 +193,4 @@ describe("import and export", () => {
     expect(cos.json.items).toHaveLength(1);
   });
 
-  it("exports the full workspace as JSON", async () => {
-    const res = await api(w("/export"), { session: s });
-    expect(res.status).toBe(200);
-    expect(res.headers.get("content-disposition")).toMatch(/attachment/);
-    expect(res.json.format).toBe("crm-export/v1");
-    expect(res.json.people.length).toBeGreaterThan(0);
-  });
 });

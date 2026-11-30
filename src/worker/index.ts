@@ -4,6 +4,8 @@ import { handleQueue, type QueueMessage } from "./queue";
 
 export { WorkspaceDO } from "./do/workspace";
 export { AutomationWorkflow } from "./workflows";
+export { ExportWorkflow, RestoreWorkflow } from "./jobs";
+import { deletePrefix } from "./jobs";
 
 export default {
   fetch: app.fetch,
@@ -34,21 +36,35 @@ export default {
   },
 } satisfies ExportedHandler<Env>;
 
+/**
+ * Start one backup Workflow per workspace (idempotent per day) and remove
+ * backups older than 30 days and exports older than 7 days.
+ */
 export async function backupAll(env: Env, date: string): Promise<number> {
   let after = "";
-  let count = 0;
+  let started = 0;
+  const now = Date.now();
   for (;;) {
-    const { results } = await env.DB.prepare(`SELECT id FROM workspaces WHERE id > ? ORDER BY id LIMIT 50`)
-      .bind(after)
-      .all<{ id: string }>();
-    if (!results.length) return count;
+    const { results } = await env.DB.prepare(`SELECT id FROM workspaces WHERE id > ? ORDER BY id LIMIT 50`).bind(after).all<{ id: string }>();
+    if (!results.length) return started;
     for (const w of results) {
       try {
-        const data = await env.WORKSPACE.getByName(w.id).exportAll();
-        await env.FILES.put(`backups/${w.id}/${date}.json`, JSON.stringify(data), {
-          httpMetadata: { contentType: "application/json" },
-        });
-        count++;
+        const stub = env.WORKSPACE.getByName(w.id);
+        const jobId = `backup-${date}`;
+        const prefix = `backups/${w.id}/${date}`;
+        await stub.startJob(jobId, "backup", prefix, null);
+        try {
+          await env.EXPORTS.create({ id: `backup-${w.id}-${date}`, params: { workspace_id: w.id, job_id: jobId, prefix } });
+          started++;
+        } catch (err) {
+          if (!/already exists/i.test(String(err))) throw err;
+        }
+        for (const [kind, days] of [["backup", 30], ["export", 7]] as const) {
+          for (const j of (await stub.expiredJobs(kind, now - days * 86_400_000)) as unknown as { id: string; r2_prefix: string }[]) {
+            await deletePrefix(env.FILES, `${j.r2_prefix}/`);
+            await stub.deleteJob(j.id);
+          }
+        }
       } catch (err) {
         console.error(JSON.stringify({ level: "error", where: "backup", workspace: w.id, error: String(err) }));
       }

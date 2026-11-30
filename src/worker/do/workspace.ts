@@ -32,6 +32,21 @@ export interface Actor {
   id: string;
 }
 
+/** Tables included in exports/backups, with their primary-key columns (for keyset paging). */
+export const EXPORT_TABLES: Record<string, string[]> = {
+  pipelines: ["id"],
+  stages: ["id"],
+  companies: ["id"],
+  people: ["id"],
+  deals: ["id"],
+  tasks: ["id"],
+  activities: ["id"],
+  activity_links: ["object_type", "object_id", "activity_id"],
+  field_defs: ["id"],
+  automations: ["id"],
+  events: ["seq"],
+};
+
 /** Columns a client may write, per object type. Anything else is ignored. */
 const WRITABLE: Record<ObjectType, readonly string[]> = {
   people: ["first_name", "last_name", "email", "phone", "title", "company_id", "owner_id", "linkedin_url"],
@@ -122,11 +137,11 @@ export class WorkspaceDO extends DurableObject<Env> {
   }
 
   /** Idempotent workspace bootstrap: records the id and seeds a default pipeline. */
-  async init(workspaceId: string): Promise<void> {
+  async init(workspaceId: string, opts: { seed?: boolean } = {}): Promise<void> {
     this.ctx.storage.transactionSync(() => {
       this.sql.exec(`INSERT OR IGNORE INTO meta (key, value) VALUES ('workspace_id', ?)`, workspaceId);
       const has = this.sql.exec(`SELECT 1 FROM pipelines LIMIT 1`).toArray().length > 0;
-      if (!has) {
+      if (!has && opts.seed !== false) {
         this.insertPipeline("Sales", [
           { name: "Lead", probability: 10, kind: "open" },
           { name: "Qualified", probability: 25, kind: "open" },
@@ -327,12 +342,99 @@ export class WorkspaceDO extends DurableObject<Env> {
       .map(parseRow);
   }
 
-  /** Full export of workspace data, relationships included. */
-  async exportAll(): Promise<Values> {
-    const tables = ["companies", "people", "pipelines", "stages", "deals", "tasks", "activities", "activity_links", "field_defs"];
-    const out: Values = { format: "crm-export/v1", exported_at: new Date().toISOString() };
-    for (const t of tables) out[t] = this.rows(`SELECT * FROM ${t}`);
-    return out;
+  // ---------------------------------------------------------------- export / backup / restore
+
+  /**
+   * One page of a table in primary-key order, capped by row count and by
+   * serialized size so a page always fits comfortably in one Workflow step.
+   */
+  async exportPage(table: string, after: SqlStorageValue[] | null, maxRows = 5000, maxBytes = 4_000_000): Promise<{ rows: Row[]; next: SqlStorageValue[] | null }> {
+    const pk = EXPORT_TABLES[table];
+    if (!pk) throw new AppError("bad_request", "Unknown table");
+    const cols = pk.join(", ");
+    const where = after ? `WHERE (${cols}) > (${pk.map(() => "?").join(", ")})` : "";
+    const cursor = this.sql.exec(`SELECT * FROM ${table} ${where} ORDER BY ${cols}`, ...(after ?? []));
+    const rows: Row[] = [];
+    let bytes = 0;
+    for (const r of cursor) {
+      rows.push(r);
+      bytes += JSON.stringify(r).length;
+      if (rows.length >= maxRows || bytes >= maxBytes) break;
+    }
+    const last = rows[rows.length - 1];
+    const full = rows.length >= maxRows || bytes >= maxBytes;
+    return { rows, next: full && last ? pk.map((c) => last[c]) : null };
+  }
+
+  /** Insert raw rows from a backup into this (new, empty) workspace. Columns are checked against the schema. */
+  async restoreRows(table: string, rows: Values[]): Promise<number> {
+    if (!EXPORT_TABLES[table]) throw new AppError("bad_request", "Unknown table");
+    const known = new Set(this.sql.exec(`SELECT name FROM pragma_table_info(?)`, table).toArray().map((r) => r.name as string));
+    let n = 0;
+    this.ctx.storage.transactionSync(() => {
+      for (const r of rows) {
+        const cols = Object.keys(r).filter((c) => known.has(c));
+        if (!cols.length) continue;
+        const values = cols.map((c) => {
+          const v = r[c];
+          // Restored history must never be re-dispatched to webhooks or automations.
+          if (table === "events" && c === "dispatched") return 1;
+          return v !== null && typeof v === "object" ? JSON.stringify(v) : (v as SqlStorageValue);
+        });
+        this.sql.exec(`INSERT OR REPLACE INTO ${table} (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`, ...values);
+        n++;
+      }
+    });
+    return n;
+  }
+
+  /** Rebuild the full-text index one page at a time (after a restore). Returns the next cursor. */
+  async rebuildSearchPage(table: "people" | "companies" | "deals" | "tasks" | "activities", afterId: string | null, limit = 2000): Promise<string | null> {
+    if (table === "people" && afterId === null) {
+      this.sql.exec(`DELETE FROM search`);
+      this.sql.exec(`DELETE FROM search_keys`);
+    }
+    const filter = table === "activities" ? "AND type <> 'system'" : "";
+    const ids = this.sql
+      .exec(`SELECT id FROM ${table} WHERE deleted_at IS NULL ${filter} AND id > ? ORDER BY id LIMIT ?`, afterId ?? "", limit)
+      .toArray()
+      .map((r) => r.id as string);
+    this.ctx.storage.transactionSync(() => ids.forEach((id) => this.index(table, id)));
+    return ids.length === limit ? ids[ids.length - 1] : null;
+  }
+
+  async startJob(id: string, kind: "export" | "backup" | "restore", prefix: string, actorId: string | null): Promise<void> {
+    this.sql.exec(
+      `INSERT OR IGNORE INTO exports (id, kind, status, r2_prefix, created_by, created_at) VALUES (?, ?, 'running', ?, ?, ?)`,
+      id, kind, prefix, actorId, Date.now(),
+    );
+  }
+
+  async finishJob(id: string, result: { ok: boolean; rows?: number; bytes?: number; error?: string }): Promise<void> {
+    this.sql.exec(
+      `UPDATE exports SET status = ?, rows = ?, bytes = ?, error = ?, finished_at = ? WHERE id = ?`,
+      result.ok ? "done" : "failed", result.rows ?? 0, result.bytes ?? 0, result.error ?? null, Date.now(), id,
+    );
+    this.broadcast({ type: "change", object_type: "activities", id: null, op: "update", actor_id: null });
+  }
+
+  async listJobs(kind?: string): Promise<Values[]> {
+    return kind
+      ? this.rows(`SELECT * FROM exports WHERE kind = ? ORDER BY created_at DESC LIMIT 50`, kind)
+      : this.rows(`SELECT * FROM exports ORDER BY created_at DESC LIMIT 50`);
+  }
+
+  /** Jobs of a kind created before `before` (for retention clean-up). */
+  async expiredJobs(kind: string, before: number): Promise<Values[]> {
+    return this.rows(`SELECT id, r2_prefix FROM exports WHERE kind = ? AND created_at < ?`, kind, before);
+  }
+
+  async deleteJob(id: string): Promise<void> {
+    this.sql.exec(`DELETE FROM exports WHERE id = ?`, id);
+  }
+
+  async getJob(id: string): Promise<Values | null> {
+    return this.rows(`SELECT * FROM exports WHERE id = ?`, id)[0] ?? null;
   }
 
   // ---------------------------------------------------------------- writes

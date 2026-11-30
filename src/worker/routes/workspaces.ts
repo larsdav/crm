@@ -10,32 +10,24 @@ export const workspaces = new Hono<AppEnv>();
 
 workspaces.post("/workspaces", async (c) => {
   const { name } = parse(workspaceInput, await jsonBody(c, 10_000));
-  const user = c.get("user");
-  const count = await c.env.DB.prepare(`SELECT count(*) AS n FROM memberships WHERE user_id = ? AND role = 'owner'`)
-    .bind(user.id)
-    .first<number>("n");
-  if ((count ?? 0) >= 20) throw new AppError("forbidden", "Workspace limit reached");
+  const id = await createWorkspaceFor(c.env, c.get("user").id, name);
+  return c.json({ id, name }, 201);
+});
 
+/** Create a workspace owned by `userId`. `seed: false` leaves it empty (used for restores). */
+export async function createWorkspaceFor(env: Env, userId: string, name: string, opts: { seed?: boolean } = {}): Promise<string> {
+  const count = await env.DB.prepare(`SELECT count(*) AS n FROM memberships WHERE user_id = ? AND role = 'owner'`).bind(userId).first<number>("n");
+  if ((count ?? 0) >= 20) throw new AppError("forbidden", "Workspace limit reached");
   const id = ulid();
   const now = Date.now();
   // Initialise the tenant database first so a workspace row never points at nothing.
-  await workspaceStub(c.env, id).init(id);
-  await c.env.DB.batch([
-    c.env.DB.prepare(`INSERT INTO workspaces (id, name, inbound_alias, created_by, created_at) VALUES (?, ?, ?, ?, ?)`).bind(
-      id,
-      name,
-      randomAlias(),
-      user.id,
-      now,
-    ),
-    c.env.DB.prepare(`INSERT INTO memberships (workspace_id, user_id, role, created_at) VALUES (?, ?, 'owner', ?)`).bind(
-      id,
-      user.id,
-      now,
-    ),
+  await workspaceStub(env, id).init(id, opts);
+  await env.DB.batch([
+    env.DB.prepare(`INSERT INTO workspaces (id, name, inbound_alias, created_by, created_at) VALUES (?, ?, ?, ?, ?)`).bind(id, name.slice(0, 80), randomAlias(), userId, now),
+    env.DB.prepare(`INSERT INTO memberships (workspace_id, user_id, role, created_at) VALUES (?, ?, 'owner', ?)`).bind(id, userId, now),
   ]);
-  return c.json({ id, name }, 201);
-});
+  return id;
+}
 
 workspaces.post("/invites/accept", async (c) => {
   const { token } = parse(tokenInput, await jsonBody(c, 10_000));

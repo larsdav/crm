@@ -1,4 +1,4 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { type FormEvent, useState } from "react";
 import { useWorkspace } from "../components/Shell";
@@ -10,7 +10,7 @@ import { useFields, useMe, useMembers } from "../lib/hooks";
 import { ApiKeys, Automations, Duplicates, Webhooks } from "./Automation";
 
 export function SettingsPage() {
-  const { isAdmin, canEdit } = useWorkspace();
+  const { isAdmin, canEdit, role } = useWorkspace();
   return (
     <div className="mx-auto max-w-3xl space-y-6 p-4 md:p-8">
       <h1 className="text-xl font-semibold">Settings</h1>
@@ -22,6 +22,7 @@ export function SettingsPage() {
       {canEdit && <Duplicates />}
       {canEdit && <Import />}
       {isAdmin && <Export />}
+      {role === "owner" && <Backups />}
       {isAdmin && <ApiKeys />}
       {isAdmin && <Webhooks />}
       <Account />
@@ -380,14 +381,100 @@ function Import() {
   );
 }
 
+interface Job {
+  id: string;
+  status: "running" | "done" | "failed";
+  rows: number;
+  bytes: number;
+  created_at: number;
+  error: string | null;
+}
+
 function Export() {
   const { wid } = useWorkspace();
+  const qc = useQueryClient();
+  const toast = useToast();
+  const jobs = useQuery({
+    queryKey: ["w", wid, "exports"],
+    queryFn: () => api<{ items: Job[] }>(`/w/${wid}/exports`),
+    refetchInterval: (q) => (q.state.data?.items.some((j) => j.status === "running") ? 2000 : false),
+  });
+  const start = useMutation({
+    mutationFn: () => api(`/w/${wid}/exports`, { method: "POST" }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["w", wid, "exports"] }),
+    onError: (e) => toast({ message: e.message, tone: "error" }),
+  });
   return (
     <Card title="Export">
-      <p className="mb-3 text-sm text-muted">Download everything (records, relationships, activities, custom fields) as JSON. Your data is always yours.</p>
-      <a href={`/api/w/${wid}/export`} download className="inline-flex h-9 items-center rounded-md border border-border bg-surface px-3.5 text-sm font-medium hover:bg-surface-2">
-        Download export
-      </a>
+      <p className="mb-3 text-sm text-muted">
+        Everything (records, relationships, timeline, custom fields, automations and the audit log) as one NDJSON file: one JSON object per line.
+        Large workspaces are exported in the background. Exports are kept for 7 days.
+      </p>
+      <Button onClick={() => start.mutate()} loading={start.isPending} disabled={jobs.data?.items.some((j) => j.status === "running")}>
+        Start export
+      </Button>
+      <ul className="mt-3 divide-y divide-border">
+        {jobs.data?.items.map((j) => (
+          <li key={j.id} className="flex items-center gap-3 py-2 text-sm">
+            <span className="flex-1">{new Date(j.created_at).toLocaleString()}</span>
+            {j.status === "running" && <Badge tone="accent">preparing…</Badge>}
+            {j.status === "failed" && <Badge tone="danger">failed</Badge>}
+            {j.status === "done" && (
+              <>
+                <span className="text-xs text-muted">{j.rows.toLocaleString()} rows · {(j.bytes / 1_048_576).toFixed(1)} MB</span>
+                <a className="text-accent hover:underline" href={`/api/w/${wid}/exports/${j.id}/download`} download>
+                  Download
+                </a>
+              </>
+            )}
+          </li>
+        ))}
+      </ul>
+    </Card>
+  );
+}
+
+function Backups() {
+  const { wid } = useWorkspace();
+  const navigate = useNavigate();
+  const qc = useQueryClient();
+  const toast = useToast();
+  const backups = useQuery({ queryKey: ["w", wid, "backups"], queryFn: () => api<{ items: Job[] }>(`/w/${wid}/backups`) });
+  const restore = useMutation({
+    mutationFn: (id: string) => api<{ workspace_id: string }>(`/w/${wid}/backups/${id}/restore`, { method: "POST" }),
+    onSuccess: async (r) => {
+      await qc.invalidateQueries({ queryKey: ["me"] });
+      toast({ message: "Restoring into a new workspace. Data appears as it's copied.", tone: "info" });
+      navigate({ to: "/w/$wid", params: { wid: r.workspace_id } });
+    },
+    onError: (e) => toast({ message: e.message, tone: "error" }),
+  });
+  const done = backups.data?.items.filter((b) => b.status === "done") ?? [];
+  return (
+    <Card title="Backups">
+      <p className="mb-3 text-sm text-muted">
+        Automatic nightly backups, kept for 30 days. Restoring creates a <strong>new</strong> workspace from the backup, so your live data is never
+        overwritten. Compare the two, then keep whichever you need.
+      </p>
+      {done.length === 0 ? (
+        <p className="text-sm text-muted">The first backup runs tonight.</p>
+      ) : (
+        <ul className="divide-y divide-border">
+          {done.slice(0, 30).map((b) => (
+            <li key={b.id} className="flex items-center gap-3 py-2 text-sm">
+              <span className="flex-1">{new Date(b.created_at).toLocaleDateString(undefined, { dateStyle: "full" })}</span>
+              <span className="text-xs text-muted">{b.rows.toLocaleString()} rows</span>
+              <Button
+                size="sm"
+                loading={restore.isPending && restore.variables === b.id}
+                onClick={() => confirm("Restore this backup into a new workspace?") && restore.mutate(b.id)}
+              >
+                Restore…
+              </Button>
+            </li>
+          ))}
+        </ul>
+      )}
     </Card>
   );
 }

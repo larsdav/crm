@@ -93,18 +93,6 @@ crm.get("/audit", async (c) => {
   return c.json({ items: await stub(c).auditLog(100, before) });
 });
 
-crm.get("/export", async (c) => {
-  requireRole(c, "admin");
-  const data = await stub(c).exportAll();
-  const date = new Date().toISOString().slice(0, 10);
-  return new Response(JSON.stringify(data), {
-    headers: {
-      "content-type": "application/json",
-      "content-disposition": `attachment; filename="crm-export-${date}.json"`,
-    },
-  });
-});
-
 /** Import pre-mapped rows (the browser parses CSV and maps columns). */
 crm.post("/import/:type", async (c) => {
   requireRole(c, "member");

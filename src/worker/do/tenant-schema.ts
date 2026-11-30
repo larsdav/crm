@@ -233,4 +233,18 @@ export const TENANT_MIGRATIONS: string[] = [
 
   CREATE TABLE ai_cache (key TEXT PRIMARY KEY, value TEXT NOT NULL, created_at INTEGER NOT NULL);
   `,
+  /* 4: export jobs */ `
+  CREATE TABLE exports (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('export', 'backup', 'restore')),
+    status TEXT NOT NULL CHECK (status IN ('running', 'done', 'failed')),
+    r2_prefix TEXT NOT NULL,
+    rows INTEGER NOT NULL DEFAULT 0,
+    bytes INTEGER NOT NULL DEFAULT 0,
+    error TEXT,
+    created_by TEXT,
+    created_at INTEGER NOT NULL,
+    finished_at INTEGER
+  );
+  `,
 ];

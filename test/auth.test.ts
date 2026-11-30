@@ -120,7 +120,7 @@ describe("workspaces and permissions", () => {
     expect((await api(`/w/${wid}/people`, { session: viewer })).status).toBe(200);
     expect((await api(`/w/${wid}/people`, { body: { first_name: "Nope" }, session: viewer })).status).toBe(403);
     expect((await api(`/w/${wid}/invites`, { body: { email: uniqueEmail(), role: "member" }, session: viewer })).status).toBe(403);
-    expect((await api(`/w/${wid}/export`, { session: viewer })).status).toBe(403);
+    expect((await api(`/w/${wid}/exports`, { method: "POST", session: viewer })).status).toBe(403);
   });
 
   it("blocks cross-site WebSocket connections", async () => {

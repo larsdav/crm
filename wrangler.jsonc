@@ -76,7 +76,11 @@
   },
 
   // Delayed automation actions.
-  "workflows": [{ "name": "crm-automations", "binding": "AUTOMATIONS", "class_name": "AutomationWorkflow" }],
+  "workflows": [
+    { "name": "crm-automations", "binding": "AUTOMATIONS", "class_name": "AutomationWorkflow" },
+    { "name": "crm-exports", "binding": "EXPORTS", "class_name": "ExportWorkflow" },
+    { "name": "crm-restores", "binding": "RESTORES", "class_name": "RestoreWorkflow" }
+  ],
 
   // Nightly backup of every workspace to R2 (03:17 UTC).
   "triggers": { "crons": ["17 3 * * *"] },
@@ -123,7 +127,11 @@
           { "queue": "crm-events-dlq", "max_batch_size": 20 }
         ]
       },
-      "workflows": [{ "name": "crm-automations", "binding": "AUTOMATIONS", "class_name": "AutomationWorkflow" }],
+      "workflows": [
+        { "name": "crm-automations", "binding": "AUTOMATIONS", "class_name": "AutomationWorkflow" },
+        { "name": "crm-exports", "binding": "EXPORTS", "class_name": "ExportWorkflow" },
+        { "name": "crm-restores", "binding": "RESTORES", "class_name": "RestoreWorkflow" }
+      ],
       "triggers": { "crons": ["17 3 * * *"] }
     }
   }
