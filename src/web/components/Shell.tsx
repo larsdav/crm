@@ -4,6 +4,8 @@ import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useM
 import type { Role } from "../lib/api";
 import { api, ApiError } from "../lib/api";
 import { useFeatures, useHotkey, useLiveUpdates, useMe, useObjects } from "../lib/hooks";
+import { clearOfflineData, useOnline } from "../lib/offline";
+import { LoadingOrOffline } from "../routes/Home";
 import { CreateDialog, type CreateType } from "./RecordForms";
 import { Button, cx, FullPageSpinner, QueryError, useToast } from "./ui";
 
@@ -67,6 +69,7 @@ export function Shell() {
   const drawerHidden = !isDesktop && !navOpen;
   const navRef = useRef<HTMLElement>(null);
   const menuButton = useRef<HTMLButtonElement>(null);
+  const online = useOnline();
   // Keep the user's timezone current so the daily summary arrives at 7am their time.
   const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
   useEffect(() => {
@@ -125,16 +128,21 @@ export function Shell() {
     [ws, me.data, wid, openCreate],
   );
 
-  if (me.isLoading) return <FullPageSpinner />;
+  if (me.isPending) return <LoadingOrOffline />;
   if (me.error) {
-    // Only a 401 means "signed out". Anything else is an outage: say so and offer a retry.
+    // Only a 401 means "signed out". Anything else is an outage: keep using a saved copy if there is one.
     if (me.error instanceof ApiError && me.error.status === 401) return <Navigate to="/login" search={{ next: location.pathname + location.search, error: undefined }} />;
-    return (
-      <div className="mx-auto max-w-md p-8">
-        <QueryError error={me.error} retry={() => me.refetch()} title="Couldn't reach the CRM" />
-      </div>
-    );
+    if (!me.data) {
+      if (!navigator.onLine) return <LoadingOrOffline />;
+      return (
+        <div className="mx-auto max-w-md p-8">
+          <QueryError error={me.error} retry={() => me.refetch()} title="Couldn't reach the CRM" />
+        </div>
+      );
+    }
   }
+  // The workspace may be missing only from an out-of-date saved copy: wait for the fresh list.
+  if ((!ctx || !ws) && me.isFetching) return <FullPageSpinner />;
   if (!ctx || !ws) return <Navigate to="/" />;
 
   const logout = async () => {
@@ -145,6 +153,7 @@ export function Shell() {
       return;
     }
     qc.clear();
+    await clearOfflineData();
     navigate({ to: "/login", search: { next: undefined, error: undefined } });
   };
 
@@ -252,6 +261,11 @@ export function Shell() {
               🔍
             </Button>
           </header>
+          {!online && (
+            <div role="status" className="border-b border-border bg-surface-2 px-4 py-2 text-sm">
+              You're offline. Showing data saved on this device; changes will be sent when you reconnect (keep this tab open).
+            </div>
+          )}
           <main id="main" className="min-h-0 flex-1 overflow-auto">
             <Suspense fallback={<FullPageSpinner />}>
               <Outlet />

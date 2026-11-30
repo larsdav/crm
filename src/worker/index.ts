@@ -5,10 +5,8 @@ import { backupWorkspace, handleQueue, type QueueMessage } from "./queue";
 export { WorkspaceDO } from "./do/workspace";
 export { AutomationWorkflow } from "./workflows";
 export { ExportWorkflow, RestoreWorkflow, WorkspaceDeletionWorkflow } from "./jobs";
-import { dueDigests } from "./digest";
-
-// Not exported: the Workers runtime only accepts handlers and classes as exports of the entry module.
-const DIGEST_CRON = "7 * * * *";
+// The entry module may only export handlers and classes (Workers runtime rule), so constants live elsewhere.
+import { DIGEST_CRON, dueDigests } from "./digest";
 
 export default {
   fetch: app.fetch,

@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { invalidateRecords } from "../lib/hooks";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { type FormEvent, useEffect, useMemo, useState } from "react";
 // Before the shared quote schemas are created: zod's JIT probes eval(), which the CSP forbids.
@@ -156,7 +157,7 @@ export function QuotePage() {
     mutationFn: (s: "accepted" | "declined" | "sent") => api<QuoteFull>(`/w/${wid}/quotes/${qid}/status`, { body: { status: s } }),
     onSuccess: (data) => {
       qc.setQueryData(key, data);
-      qc.invalidateQueries({ queryKey: ["w", wid] });
+      invalidateRecords(qc, wid);
       toast({ message: data.status === "accepted" ? "Accepted. The deal's amount now matches this quote." : `Marked ${data.status}`, tone: "info" });
     },
     onError: (e) => toast({ message: e.message, tone: "error" }),
@@ -164,7 +165,7 @@ export function QuotePage() {
   const duplicate = useMutation({
     mutationFn: () => api<QuoteFull>(`/w/${wid}/quotes/${qid}/duplicate`, { method: "POST" }),
     onSuccess: (data) => {
-      qc.invalidateQueries({ queryKey: ["w", wid] });
+      invalidateRecords(qc, wid);
       navigate({ to: "/w/$wid/quotes/$qid", params: { wid, qid: data.id } });
     },
     onError: (e) => toast({ message: e.message, tone: "error" }),
@@ -185,7 +186,7 @@ export function QuotePage() {
   const remove = useMutation({
     mutationFn: () => api(`/w/${wid}/quotes/${qid}`, { method: "DELETE" }),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["w", wid] });
+      invalidateRecords(qc, wid);
       navigate({ to: "/w/$wid/$type/$id", params: { wid, type: "deals", id: q.data!.deal_id } });
     },
     onError: (e) => toast({ message: e.message, tone: "error" }),
@@ -525,7 +526,7 @@ function SendDialog({ wid, quote, onClose, onSent }: { wid: string; quote: Quote
     mutationFn: () => api<QuoteFull>(`/w/${wid}/quotes/${quote.id}/send`, { body: { subject, message } }),
     onSuccess: (d) => {
       onSent(d);
-      qc.invalidateQueries({ queryKey: ["w", wid] });
+      invalidateRecords(qc, wid);
       toast({ message: `Sent to ${d.sent_to}`, tone: "info" });
       onClose();
     },

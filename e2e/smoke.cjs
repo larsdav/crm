@@ -237,6 +237,9 @@ const BASE = process.env.E2E_BASE || "http://localhost:5173";
     await page.waitForURL(/\/login/);
     await page.getByRole("button", { name: /Sign in with a passkey/ }).click();
     await page.getByRole("heading", { name: "Today", exact: true }).waitFor();
+    // A leftover CDP session stops Playwright's offline emulation from reaching navigator.onLine.
+    await cdp.send("WebAuthn.disable");
+    await cdp.detach();
   });
   await step("switch from HubSpot via the import wizard", async () => {
     await openSettings("Data");
@@ -401,6 +404,22 @@ const BASE = process.env.E2E_BASE || "http://localhost:5173";
     await page.getByText(/\(507\) \d{3}-\d{4}/).first().waitFor();
     await page.screenshot({ path: `${OUT}/15-company-from-directory.png` });
   });
+  await step("offline: the app and recently viewed data open without a connection", async () => {
+    await page.getByRole("link", { name: "People" }).click();
+    await page.getByRole("link", { name: "Hank Scorpio" }).first().waitFor();
+    // Let the service worker take control and the saved data be written (throttled to 2s).
+    await page.waitForFunction(() => navigator.serviceWorker && navigator.serviceWorker.controller !== null, null, { timeout: 15000 });
+    await page.waitForTimeout(2500);
+    await page.context().setOffline(true);
+    await page.reload();
+    await page.getByText("You're offline.").waitFor();
+    await page.getByRole("link", { name: "Hank Scorpio" }).first().waitFor();
+    await page.screenshot({ path: `${OUT}/16-offline.png` });
+    await page.context().setOffline(false);
+    await page.reload();
+    await page.getByRole("link", { name: "Hank Scorpio" }).first().waitFor();
+    if (await page.getByText("You're offline.").count()) throw new Error("offline banner still showing");
+  });
   await step("mobile layout", async () => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.getByRole("button", { name: "Open navigation" }).click();
@@ -409,7 +428,7 @@ const BASE = process.env.E2E_BASE || "http://localhost:5173";
   });
   // The only expected error is the 401 from /api/me before signing in.
   // Also ignore sandbox proxies refusing third-party hosts (the Turnstile script).
-  const unexpected = problems.filter((p) => !/status of 401|ERR_TUNNEL_CONNECTION_FAILED/.test(p));
+  const unexpected = problems.filter((p) => !/status of 401|ERR_TUNNEL_CONNECTION_FAILED|ERR_INTERNET_DISCONNECTED|WebSocket connection/.test(p));
   console.log(unexpected.length ? "PROBLEMS:\n" + unexpected.join("\n") : "no unexpected console errors");
   if (unexpected.length) process.exitCode = 1;
   await browser.close();

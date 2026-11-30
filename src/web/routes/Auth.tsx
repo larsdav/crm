@@ -1,11 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Navigate, useNavigate, useSearch } from "@tanstack/react-router";
 import { type FormEvent, useEffect, useRef, useState } from "react";
-import { Button, Field, FullPageSpinner, Input } from "../components/ui";
+import { Button, Field, Input } from "../components/ui";
 import { api, ApiError } from "../lib/api";
 import { useMe } from "../lib/hooks";
 import { rememberNext, takeNext } from "../lib/nav";
-import { INVITE_KEY } from "./Home";
+import { INVITE_KEY, LoadingOrOffline } from "./Home";
 
 /** Fixed text for the error codes the OAuth callback redirects with. The raw query value is never rendered. */
 const SSO_ERRORS: Record<string, string> = {
@@ -279,7 +279,7 @@ export function InvitePage() {
   useEffect(() => {
     if (signedOut && token) sessionStorage.setItem(INVITE_KEY, token);
   }, [signedOut, token]);
-  if (me.isLoading) return <FullPageSpinner />;
+  if (me.isPending) return <LoadingOrOffline />;
   if (me.error) {
     return (
       <AuthLayout title="You've been invited">

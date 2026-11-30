@@ -8,6 +8,7 @@ import { guessField, IMPORT_FIELDS } from "../lib/csv";
 import { parseCsvFile } from "../lib/parseCsvFile";
 import { TYPE_LABEL } from "../lib/format";
 import { invalidateConfig, invalidateRecords, useFields, useMe, useMembers, useObjects } from "../lib/hooks";
+import { clearOfflineData } from "../lib/offline";
 import type { ObjectDef } from "../lib/api";
 import { ApiKeys, Automations, Duplicates, Webhooks } from "./Automation";
 import { SwitchCrm } from "./Importer";
@@ -1177,15 +1178,17 @@ function Account() {
   const [deleting, setDeleting] = useState(false);
   const delAccount = useMutation({
     mutationFn: () => api("/me", { method: "DELETE", body: { confirm_email: me.data?.user.email } }),
-    onSuccess: () => {
+    onSuccess: async () => {
       qc.clear();
+      await clearOfflineData();
       navigate({ to: "/login", search: { next: undefined, error: undefined } });
     },
   });
   const logoutAll = useMutation({
     mutationFn: () => api("/auth/logout-all", { method: "POST" }),
-    onSuccess: () => {
+    onSuccess: async () => {
       qc.clear();
+      await clearOfflineData();
       navigate({ to: "/login", search: { next: undefined, error: undefined } });
     },
     onError: (e) => toast({ message: e.message, tone: "error" }),

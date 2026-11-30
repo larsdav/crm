@@ -599,6 +599,23 @@ export class WorkspaceDO extends DurableObject<Env> {
     return { rows, next: full && last ? pk.map((c) => last[c]) : null };
   }
 
+  /** Column names of an exportable table (for a CSV header when the table is empty). */
+  async tableColumns(table: string): Promise<string[]> {
+    if (!EXPORT_TABLES[table]) throw new AppError("bad_request", "Unknown table");
+    return this.sql.exec(`SELECT name FROM pragma_table_info(?)`, table).toArray().map((r) => r.name as string);
+  }
+
+  /** Change feed for warehouses: every event after a sequence number, oldest first. */
+  async changesSince(after: number, limit: number): Promise<{ items: Values[]; next_after: number; has_more: boolean }> {
+    const rows = this.rows(
+      `SELECT seq, type, object_type, object_id, actor_id, data AS changes, at FROM events WHERE seq > ? ORDER BY seq LIMIT ?`,
+      after,
+      limit + 1,
+    ).map((r) => ({ ...r, changes: typeof r.changes === "string" ? JSON.parse(r.changes) : r.changes }) as Values);
+    const items = rows.slice(0, limit);
+    return { items, next_after: items.length ? (items[items.length - 1].seq as number) : after, has_more: rows.length > limit };
+  }
+
   /** Insert raw rows from a backup into this (new, empty) workspace. Columns are checked against the schema. */
   async restoreRows(table: string, rows: Values[]): Promise<number> {
     if (!EXPORT_TABLES[table]) throw new AppError("bad_request", "Unknown table");

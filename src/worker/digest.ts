@@ -10,6 +10,8 @@
 import { escapeHtml, randomToken } from "./lib/util";
 
 export const DIGEST_HOUR = 7;
+/** Must match the hourly entry in wrangler.jsonc "triggers.crons". */
+export const DIGEST_CRON = "7 * * * *";
 
 /** Local date and hour for a timezone; null for an invalid zone. */
 export function localTime(now: number, timeZone: string): { date: string; hour: number } | null {

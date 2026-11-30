@@ -1,0 +1,63 @@
+/**
+ * Offline support for the browser: recently viewed workspace data is kept in
+ * IndexedDB (for 24 hours) so pages still open when the app starts without a
+ * connection. It's
+ * removed on sign-out. While offline, edits wait and are sent on reconnect.
+ */
+import { createAsyncStoragePersister } from "@tanstack/query-async-storage-persister";
+import type { Query } from "@tanstack/react-query";
+import { del, get, set } from "idb-keyval";
+import { useSyncExternalStore } from "react";
+
+const KEY = "crm-query-cache";
+export const PERSIST_MAX_AGE = 24 * 60 * 60 * 1000;
+
+const storePersister = createAsyncStoragePersister({
+  storage: { getItem: (k) => get(k), setItem: (k, v) => set(k, v), removeItem: (k) => del(k) },
+  key: KEY,
+  throttleTime: 2000,
+});
+
+/**
+ * Always saves; only restores when the app starts without a connection. Online,
+ * pages load fresh as usual (no day-old data flashing up before the real thing).
+ */
+export const persister: typeof storePersister = {
+  ...storePersister,
+  restoreClient: () => (navigator.onLine ? Promise.resolve(undefined) : storePersister.restoreClient()),
+};
+
+/** Only successful workspace and profile reads are kept; never search, directory or report runs. */
+export function shouldPersist(query: Query): boolean {
+  if (query.state.status !== "success") return false;
+  const [scope, , kind] = query.queryKey as unknown[];
+  if (scope === "me") return true;
+  if (scope !== "w") return false;
+  return !["directory", "reports", "search", "palette"].includes(String(kind));
+}
+
+/** Forget everything saved in this browser (sign-out, account deletion). */
+export async function clearOfflineData(): Promise<void> {
+  try {
+    await del(KEY);
+  } catch {
+    // IndexedDB can be unavailable (private mode): nothing was saved then.
+  }
+}
+
+const subscribe = (cb: () => void) => {
+  window.addEventListener("online", cb);
+  window.addEventListener("offline", cb);
+  return () => {
+    window.removeEventListener("online", cb);
+    window.removeEventListener("offline", cb);
+  };
+};
+export const useOnline = () => useSyncExternalStore(subscribe, () => navigator.onLine, () => true);
+
+export function registerServiceWorker() {
+  if (!import.meta.env.PROD || !("serviceWorker" in navigator)) return;
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("/sw.js").catch(() => undefined);
+  });
+}
