@@ -10,7 +10,7 @@ import {
   type ReportField,
   type ReportObjectInfo,
   type ReportSpec,
-} from "../../shared/reports";
+} from "../../shared/report-core";
 import { BarChart } from "../components/BarChart";
 import { useWorkspace } from "../components/Shell";
 import { Badge, Button, Card, cx, EmptyState, Field, Input, Select, Skeleton, useToast } from "../components/ui";

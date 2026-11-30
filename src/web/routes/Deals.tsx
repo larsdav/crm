@@ -16,10 +16,10 @@ import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { useMemo, useState } from "react";
 import { type Column, RecordTable } from "../components/RecordTable";
 import { useWorkspace } from "../components/Shell";
-import { Badge, Button, cx, EmptyState, Select, Skeleton, useToast } from "../components/ui";
+import { Badge, Button, cx, EmptyState, QueryError, Select, Skeleton, useToast } from "../components/ui";
 import { api, type Page, type Rec, type Stage } from "../lib/api";
 import { date, money, relative } from "../lib/format";
-import { usePipelines } from "../lib/hooks";
+import { invalidateRecords, usePipelines } from "../lib/hooks";
 import { dealSignals } from "../../shared/health";
 import { ListHeader, useDebouncedState } from "./ListPage";
 
@@ -68,14 +68,14 @@ export function DealsPage() {
             ))}
           </Select>
         )}
-        <div role="group" aria-label="View" className="flex rounded-md border border-border p-0.5">
+        <div role="group" aria-label="View" className="flex h-9 items-stretch rounded-md border border-border p-0.5">
           {(["board", "table"] as const).map((v) => (
             <button
               key={v}
               type="button"
               aria-pressed={search.view === v}
               onClick={() => navigate({ search: (s) => ({ ...s, view: v }) })}
-              className={cx("rounded px-2.5 py-1 text-xs capitalize", search.view === v ? "bg-accent-soft text-accent" : "text-muted")}
+              className={cx("rounded px-3 text-xs capitalize", search.view === v ? "bg-accent-soft text-accent" : "text-muted hover:text-fg")}
             >
               {v}
             </button>
@@ -88,8 +88,10 @@ export function DealsPage() {
         )}
       </ListHeader>
       <div className="min-h-0 flex-1">
-        {!pipeline ? (
-          <Skeleton className="m-4 h-64" />
+        {pipelines.error ? (
+          <QueryError className="m-4" error={pipelines.error} retry={() => pipelines.refetch()} title="Couldn't load your pipelines" />
+        ) : !pipeline ? (
+          search.view === "board" ? <BoardSkeleton /> : <Skeleton className="m-4 h-64" />
         ) : search.view === "board" ? (
           <Board wid={wid} pipelineId={pipeline.id} stages={pipeline.stages} q={dq} />
         ) : (
@@ -126,7 +128,7 @@ function DealsTable({ wid, pipelineId, q }: { wid: string; pipelineId: string; q
           params={{ pipeline_id: pipelineId, q: q || undefined, sort }}
           columns={columns}
           linkTo={(r) => ({ type: "deals", id: r.id })}
-          empty={<EmptyState title="No deals in this pipeline" />}
+          empty={<EmptyState title={q ? "No matches" : "No deals in this pipeline"} />}
         />
       </div>
     </div>
@@ -137,6 +139,34 @@ export function StageBadge({ kind, name }: { kind: string; name: string }) {
   return <Badge tone={kind === "won" ? "success" : kind === "lost" ? "danger" : "accent"}>{name}</Badge>;
 }
 
+/** Board-shaped placeholder: the same columns, headers and cards the board renders. */
+function BoardSkeleton({ columns = 5 }: { columns?: number }) {
+  return (
+    <div aria-hidden data-skeleton className="flex h-full gap-3 overflow-hidden p-4">
+      {Array.from({ length: columns }, (_, i) => (
+        <div key={i} className="flex w-72 shrink-0 flex-col rounded-[var(--radius-card)] border border-border bg-surface">
+          <div className="space-y-1.5 border-b border-border px-3 py-2">
+            <Skeleton className="h-4 w-24" />
+            <Skeleton className="h-3 w-16" />
+          </div>
+          <div className="space-y-2 p-2">
+            {Array.from({ length: i % 2 ? 1 : 2 }, (_, j) => (
+              <div key={j} className="space-y-2 rounded-md border border-border bg-bg p-2.5">
+                <Skeleton className="h-4 w-4/5" />
+                <Skeleton className="h-3 w-1/2" />
+                <Skeleton className="h-3 w-full" />
+              </div>
+            ))}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** The board shows at most this many deals (most recently updated first). */
+const BOARD_LIMIT = 200;
+
 function Board({ wid, pipelineId, stages, q }: { wid: string; pipelineId: string; stages: Stage[]; q: string }) {
   const qc = useQueryClient();
   const toast = useToast();
@@ -144,7 +174,8 @@ function Board({ wid, pipelineId, stages, q }: { wid: string; pipelineId: string
   const key = ["w", wid, "deals", "board", pipelineId, q];
   const deals = useQuery({
     queryKey: key,
-    queryFn: () => api<Page<Rec>>(`/w/${wid}/deals?pipeline_id=${pipelineId}&limit=200&sort=updated_desc${q ? `&q=${encodeURIComponent(q)}` : ""}`),
+    queryFn: ({ signal }) =>
+      api<Page<Rec>>(`/w/${wid}/deals?pipeline_id=${pipelineId}&limit=${BOARD_LIMIT}&sort=updated_desc${q ? `&q=${encodeURIComponent(q)}` : ""}`, { signal }),
     placeholderData: (p) => p,
   });
   const sensors = useSensors(
@@ -154,24 +185,32 @@ function Board({ wid, pipelineId, stages, q }: { wid: string; pipelineId: string
     useSensor(KeyboardSensor, { coordinateGetter: columnKeyboardCoordinates }),
   );
 
+  const patchDeal = (id: string, patch: Record<string, unknown>) =>
+    qc.setQueryData<Page<Rec>>(key, (old) => old && { ...old, items: old.items.map((d) => (d.id === id ? { ...d, ...patch } : d)) });
+
   const move = useMutation({
-    mutationFn: ({ deal, stageId }: { deal: Rec; stageId: string }) =>
-      api<Rec>(`/w/${wid}/deals/${deal.id}`, { method: "PATCH", body: { stage_id: stageId }, version: deal.version }),
+    // Moves run one at a time, each with the version the previous one produced, so dragging
+    // the same card twice in a row never trips the optimistic-concurrency check.
+    scope: { id: `deal-moves:${wid}` },
+    mutationFn: ({ deal, stageId }: { deal: Rec; stageId: string }) => {
+      const current = qc.getQueryData<Page<Rec>>(key)?.items.find((d) => d.id === deal.id);
+      return api<Rec>(`/w/${wid}/deals/${deal.id}`, { method: "PATCH", body: { stage_id: stageId }, version: current?.version ?? deal.version });
+    },
     // Optimistic: move the card immediately, roll back on error.
     onMutate: async ({ deal, stageId }) => {
       await qc.cancelQueries({ queryKey: key });
-      const prev = qc.getQueryData<Page<Rec>>(key);
+      const before = qc.getQueryData<Page<Rec>>(key)?.items.find((d) => d.id === deal.id) ?? deal;
       const stage = stages.find((s) => s.id === stageId)!;
-      qc.setQueryData<Page<Rec>>(key, (old) =>
-        old && { ...old, items: old.items.map((d) => (d.id === deal.id ? { ...d, stage_id: stageId, stage_name: stage.name, stage_kind: stage.kind } : d)) },
-      );
-      return { prev };
+      patchDeal(deal.id, { stage_id: stageId, stage_name: stage.name, stage_kind: stage.kind });
+      return { prev: { stage_id: before.stage_id, stage_name: before.stage_name, stage_kind: before.stage_kind } };
     },
-    onError: (err, _v, ctx) => {
-      if (ctx?.prev) qc.setQueryData(key, ctx.prev);
+    onSuccess: (saved, { deal }) => patchDeal(deal.id, { version: saved.version, updated_at: saved.updated_at }),
+    onError: (err, { deal }, ctx) => {
+      // Put back only this card, so a failure doesn't undo other moves made meanwhile.
+      if (ctx?.prev) patchDeal(deal.id, ctx.prev);
       toast({ message: err.message, tone: "error" });
     },
-    onSettled: () => qc.invalidateQueries({ queryKey: ["w", wid] }),
+    onSettled: () => invalidateRecords(qc, wid),
   });
 
   const byStage = useMemo(() => {
@@ -186,7 +225,10 @@ function Board({ wid, pipelineId, stages, q }: { wid: string; pipelineId: string
     if (deal && stageId && stageId !== deal.stage_id) move.mutate({ deal, stageId });
   };
 
-  if (deals.isLoading) return <Skeleton className="m-4 h-96" />;
+  if (deals.isLoading) return <BoardSkeleton columns={Math.max(1, stages.length)} />;
+  if (deals.error && !deals.data) return <QueryError className="m-4" error={deals.error} retry={() => deals.refetch()} title="Couldn't load deals" />;
+  // More deals exist than the board loaded: counts and totals are lower bounds.
+  const partial = !!deals.data?.next_cursor;
 
   return (
     <DndContext
@@ -204,23 +246,51 @@ function Board({ wid, pipelineId, stages, q }: { wid: string; pipelineId: string
         },
       }}
     >
-      <div className="flex h-full gap-3 overflow-x-auto p-4">
-        {stages.map((s) => (
-          <StageColumn key={s.id} stage={s} deals={byStage.get(s.id) ?? []} wid={wid} canEdit={canEdit} />
-        ))}
+      <div className={cx("flex h-full flex-col transition-opacity", deals.isPlaceholderData && "opacity-60")}>
+        {partial && (
+          <p role="status" className="border-b border-border bg-surface px-4 py-2 text-xs text-muted">
+            Showing the {BOARD_LIMIT} most recently updated deals; this pipeline has more ({BOARD_LIMIT}+). Counts and totals below cover only the deals
+            shown. Filter, or use the Table view to see every deal.
+          </p>
+        )}
+        {deals.error && (
+          <p role="alert" className="border-b border-border px-4 py-2 text-xs text-danger">
+            Couldn't refresh deals: {deals.error.message}
+          </p>
+        )}
+        <div className="flex min-h-0 flex-1 gap-3 overflow-x-auto p-4">
+          {stages.map((s) => (
+            <StageColumn key={s.id} stage={s} deals={byStage.get(s.id) ?? []} wid={wid} canEdit={canEdit} partial={partial} />
+          ))}
+        </div>
       </div>
     </DndContext>
   );
 }
 
-function StageColumn({ stage, deals, wid, canEdit }: { stage: Stage; deals: Rec[]; wid: string; canEdit: boolean }) {
+/** Sum per currency: money in different currencies is never added together. */
+function totalsByCurrency(deals: Rec[]): string {
+  const sums = new Map<string, number>();
+  for (const d of deals) {
+    if (d.amount_minor == null) continue;
+    const c = (d.currency as string) ?? "USD";
+    sums.set(c, (sums.get(c) ?? 0) + (d.amount_minor as number));
+  }
+  if (!sums.size) return money(0, "USD", true);
+  return [...sums.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .map(([c, v]) => money(v, c, true))
+    .join(" + ");
+}
+
+function StageColumn({ stage, deals, wid, canEdit, partial }: { stage: Stage; deals: Rec[]; wid: string; canEdit: boolean; partial: boolean }) {
   const { setNodeRef, isOver } = useDroppable({ id: stage.id });
-  const total = deals.reduce((sum, d) => sum + ((d.amount_minor as number) ?? 0), 0);
-  const currency = (deals[0]?.currency as string) ?? "USD";
+  // On a truncated board every number is "at least".
+  const more = partial ? "+" : "";
   return (
     <section
       ref={setNodeRef}
-      aria-label={`${stage.name}, ${deals.length} deals`}
+      aria-label={`${stage.name}, ${deals.length}${more} deals`}
       className={cx(
         "flex w-72 shrink-0 flex-col rounded-[var(--radius-card)] border border-border bg-surface",
         isOver && "ring-2 ring-accent",
@@ -229,10 +299,14 @@ function StageColumn({ stage, deals, wid, canEdit }: { stage: Stage; deals: Rec[
       <header className="border-b border-border px-3 py-2">
         <div className="flex items-center justify-between">
           <h2 className="text-sm font-semibold">{stage.name}</h2>
-          <Badge>{deals.length}</Badge>
+          <Badge>
+            {deals.length}
+            {more}
+          </Badge>
         </div>
         <p className="text-xs tabular-nums text-muted">
-          {money(total, currency, true)} · {stage.probability}%
+          {totalsByCurrency(deals)}
+          {more} · {stage.probability}%
         </p>
       </header>
       <ul className="flex-1 space-y-2 overflow-y-auto p-2">
@@ -249,17 +323,20 @@ function DealCard({ deal, wid, canEdit }: { deal: Rec; wid: string; canEdit: boo
   const signals = dealSignals(deal);
   const daysInStage = Math.floor((Date.now() - ((deal.stage_changed_at as number) ?? deal.created_at)) / DAY);
   return (
-    <li
-      ref={setNodeRef}
-      {...attributes}
-      {...listeners}
-      aria-roledescription="draggable deal"
-      style={transform ? { transform: `translate(${transform.x}px, ${transform.y}px)` } : undefined}
-      className={cx(
-        "cursor-grab select-none rounded-md border border-border bg-bg p-2.5 text-sm shadow-sm",
-        isDragging && "z-10 opacity-80 shadow-lg",
-      )}
-    >
+    // The <li> stays a list item; the draggable (role="button") is the card inside it.
+    <li className="list-none">
+      <div
+        ref={setNodeRef}
+        {...attributes}
+        {...listeners}
+        aria-roledescription="draggable deal"
+        style={transform ? { transform: `translate(${transform.x}px, ${transform.y}px)` } : undefined}
+        className={cx(
+          "relative select-none rounded-md border border-border bg-bg p-2.5 text-sm shadow-sm",
+          canEdit && "cursor-grab",
+          isDragging && "z-10 opacity-80 shadow-lg",
+        )}
+      >
       <Link
         to="/w/$wid/$type/$id"
         params={{ wid, type: "deals", id: deal.id }}
@@ -279,6 +356,7 @@ function DealCard({ deal, wid, canEdit }: { deal: Rec; wid: string; canEdit: boo
           {signals.length > 1 && ` +${signals.length - 1}`}
         </p>
       )}
+      </div>
     </li>
   );
 }

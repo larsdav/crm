@@ -1,12 +1,26 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Navigate, useNavigate, useSearch } from "@tanstack/react-router";
 import { type FormEvent, useEffect, useRef, useState } from "react";
-import { startAuthentication } from "@simplewebauthn/browser";
-import { Button, Field, Input, Spinner } from "../components/ui";
+import { Button, Field, FullPageSpinner, Input } from "../components/ui";
 import { api, ApiError } from "../lib/api";
 import { useMe } from "../lib/hooks";
+import { rememberNext, takeNext } from "../lib/nav";
+import { INVITE_KEY } from "./Home";
 
-const INVITE_KEY = "pending-invite";
+/** Fixed text for the error codes the OAuth callback redirects with. The raw query value is never rendered. */
+const SSO_ERRORS: Record<string, string> = {
+  cancelled: "Sign-in was cancelled. Try again when you're ready.",
+  expired: "That sign-in attempt expired. Please try again.",
+  failed: "We couldn't complete sign-in with that provider. Please try again.",
+  unverified: "That account's email address isn't verified with the provider. Verify it there, or use an email link instead.",
+  email_unverified: "That account's email address isn't verified with the provider. Verify it there, or use an email link instead.",
+  no_email: "The provider didn't share an email address, so we can't sign you in that way. Use an email link instead.",
+  not_enabled: "That sign-in method isn't enabled here.",
+};
+const SSO_ERROR_FALLBACK = "Sign-in didn't work. Please try again.";
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+/** A network failure has no useful message of its own ("Failed to fetch"); say what to do instead. */
+const errorText = (e: unknown) => (e instanceof ApiError ? e.message : "Couldn't reach the server. Check your connection and try again.");
 
 function AuthLayout({ title, children }: { title: string; children: React.ReactNode }) {
   return (
@@ -20,28 +34,6 @@ function AuthLayout({ title, children }: { title: string; children: React.ReactN
   );
 }
 
-/** "/" decides where you belong. */
-export function Home() {
-  const me = useMe();
-  if (me.isLoading) return <FullPageSpinner />;
-  if (me.error) return <Navigate to="/login" search={{ next: undefined }} />;
-  const pending = sessionStorage.getItem(INVITE_KEY);
-  if (pending) return <Navigate to="/invite" hash={`token=${pending}`} />;
-  const first = me.data?.workspaces[0];
-  if (!first) return <Navigate to="/onboarding" />;
-  const last = localStorage.getItem("last-workspace");
-  const target = me.data!.workspaces.find((w) => w.id === last) ?? first;
-  return <Navigate to="/w/$wid" params={{ wid: target.id }} />;
-}
-
-export function FullPageSpinner() {
-  return (
-    <div className="flex h-full items-center justify-center text-muted">
-      <Spinner />
-    </div>
-  );
-}
-
 declare global {
   interface Window {
     turnstile?: {
@@ -51,27 +43,46 @@ declare global {
   }
 }
 
-function Turnstile({ siteKey, onToken }: { siteKey: string; onToken: (t: string | null) => void }) {
+const TURNSTILE_SRC = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+
+/** `resetKey` changes after a failed submit: tokens are single-use, so the widget issues a fresh one. */
+function Turnstile({ siteKey, onToken, resetKey }: { siteKey: string; onToken: (t: string | null) => void; resetKey: number }) {
   const ref = useRef<HTMLDivElement>(null);
+  const widget = useRef<string | null>(null);
   useEffect(() => {
     let cancelled = false;
     const render = () => {
       if (cancelled || !ref.current || !window.turnstile) return;
-      ref.current.innerHTML = "";
-      window.turnstile.render(ref.current, { sitekey: siteKey, callback: onToken, "expired-callback": () => onToken(null) });
+      ref.current.replaceChildren();
+      widget.current = window.turnstile.render(ref.current, { sitekey: siteKey, callback: onToken, "expired-callback": () => onToken(null) });
     };
-    if (window.turnstile) render();
-    else {
-      const s = document.createElement("script");
-      s.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
-      s.async = true;
-      s.onload = render;
-      document.head.appendChild(s);
+    if (window.turnstile) {
+      render();
+      return () => {
+        cancelled = true;
+      };
     }
+    // Load the script once, however many times this effect runs.
+    let script = document.querySelector<HTMLScriptElement>(`script[src="${TURNSTILE_SRC}"]`);
+    if (!script) {
+      script = document.createElement("script");
+      script.src = TURNSTILE_SRC;
+      script.async = true;
+      document.head.appendChild(script);
+    }
+    const el = script;
+    el.addEventListener("load", render);
     return () => {
       cancelled = true;
+      el.removeEventListener("load", render);
     };
   }, [siteKey, onToken]);
+  useEffect(() => {
+    if (resetKey > 0 && widget.current && window.turnstile) {
+      onToken(null);
+      window.turnstile.reset(widget.current);
+    }
+  }, [resetKey, onToken]);
   return <div ref={ref} className="min-h-[65px]" />;
 }
 
@@ -81,38 +92,42 @@ export function LoginPage() {
   const qc = useQueryClient();
   const [email, setEmail] = useState("");
   const [token, setToken] = useState<string | null>(null);
+  const [invalid, setInvalid] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
   const config = useQuery({
     queryKey: ["config"],
     queryFn: () => api<{ turnstile_site_key: string; passkeys: boolean; sso: { id: string; name: string }[] }>("/config"),
     staleTime: Infinity,
   });
   const send = useMutation({
-    mutationFn: () => api<{ dev_link?: string }>("/auth/magic-link", { body: { email, turnstile_token: token ?? undefined } }),
+    mutationFn: () => api<{ dev_link?: string }>("/auth/magic-link", { body: { email: email.trim(), turnstile_token: token ?? undefined } }),
+    onError: () => setAttempt((n) => n + 1),
   });
-  useEffect(() => {
-    if (next) sessionStorage.setItem("after-login", next);
-  }, [next]);
+  useEffect(() => rememberNext(next), [next]);
 
   const passkey = useMutation({
     mutationFn: async () => {
       const { challenge_id, options } = await api<{ challenge_id: string; options: never }>("/auth/passkeys/login/options", { method: "POST" });
+      const { startAuthentication } = await import("@simplewebauthn/browser");
       const response = await startAuthentication({ optionsJSON: options });
       return api("/auth/passkeys/login/verify", { body: { challenge_id, response } });
     },
     onSuccess: async () => {
       await qc.invalidateQueries({ queryKey: ["me"] });
-      const dest = sessionStorage.getItem("after-login") ?? "/";
-      sessionStorage.removeItem("after-login");
-      navigate({ to: dest });
+      navigate({ to: takeNext() });
     },
   });
   const passkeyError =
     passkey.error && !(passkey.error instanceof Error && /NotAllowedError|AbortError|cancel/i.test(`${passkey.error.name} ${passkey.error.message}`))
-      ? passkey.error.message
+      ? errorText(passkey.error)
       : null;
+  const ssoMessage = ssoError ? (SSO_ERRORS[ssoError] ?? SSO_ERROR_FALLBACK) : null;
 
   const submit = (e: FormEvent) => {
     e.preventDefault();
+    if (send.isPending) return;
+    if (!EMAIL_RE.test(email.trim())) return setInvalid("Enter your email address, like you@company.com.");
+    setInvalid(null);
     send.mutate();
   };
 
@@ -137,21 +152,27 @@ export function LoginPage() {
   return (
     <AuthLayout title="Sign in">
       <form onSubmit={submit} className="space-y-4" noValidate>
-        <Field label="Work email" error={send.error instanceof ApiError ? send.error.message : undefined}>
+        <Field label="Work email" error={invalid ?? (send.error ? errorText(send.error) : undefined)}>
           {(p) => (
             <Input
               {...p}
               type="email"
+              inputMode="email"
               autoComplete="email"
+              autoCapitalize="none"
+              spellCheck={false}
               autoFocus
               required
               value={email}
-              onChange={(e) => setEmail(e.target.value)}
+              onChange={(e) => {
+                setEmail(e.target.value);
+                if (invalid) setInvalid(null);
+              }}
               placeholder="you@company.com"
             />
           )}
         </Field>
-        {config.data && <Turnstile siteKey={config.data.turnstile_site_key} onToken={setToken} />}
+        {config.data?.turnstile_site_key && <Turnstile siteKey={config.data.turnstile_site_key} onToken={setToken} resetKey={attempt} />}
         <Button type="submit" variant="primary" className="w-full" loading={send.isPending} disabled={!email}>
           Email me a sign-in link
         </Button>
@@ -177,9 +198,14 @@ export function LoginPage() {
             Continue with {p.name}
           </a>
         ))}
-        {(passkeyError || ssoError) && (
+        {config.error && (
           <p role="alert" className="text-sm text-danger">
-            {passkeyError ?? ssoError}
+            Couldn't load the other sign-in options. You can still use an email link.
+          </p>
+        )}
+        {(passkeyError || ssoMessage) && (
+          <p role="alert" className="text-sm text-danger">
+            {passkeyError ?? ssoMessage}
           </p>
         )}
       </div>
@@ -200,9 +226,7 @@ export function VerifyPage() {
     onSuccess: async () => {
       history.replaceState(null, "", location.pathname); // drop the token from the URL
       await qc.invalidateQueries({ queryKey: ["me"] });
-      const next = sessionStorage.getItem("after-login");
-      sessionStorage.removeItem("after-login");
-      navigate({ to: next ?? "/" });
+      navigate({ to: takeNext() });
     },
   });
   return (
@@ -210,16 +234,28 @@ export function VerifyPage() {
       {verify.error ? (
         <>
           <p className="text-sm text-danger" role="alert">
-            {verify.error.message}
+            {errorText(verify.error)}
           </p>
-          <Button className="mt-4" onClick={() => navigate({ to: "/login", search: { next: undefined } })}>
+          <Button className="mt-4" onClick={() => navigate({ to: "/login", search: { next: undefined, error: undefined } })}>
             Back to sign in
           </Button>
         </>
       ) : (
-        <Button variant="primary" className="w-full" autoFocus loading={verify.isPending} disabled={!token} onClick={() => verify.mutate()}>
-          Continue
-        </Button>
+        <>
+          {!token && (
+            <p className="mb-3 text-sm text-danger" role="alert">
+              This sign-in link is incomplete. Open the link from your email again, or request a new one.
+            </p>
+          )}
+          <Button variant="primary" className="w-full" autoFocus loading={verify.isPending} disabled={!token} onClick={() => verify.mutate()}>
+            Continue
+          </Button>
+          {!token && (
+            <Button className="mt-2 w-full" variant="ghost" onClick={() => navigate({ to: "/login", search: { next: undefined, error: undefined } })}>
+              Back to sign in
+            </Button>
+          )}
+        </>
       )}
     </AuthLayout>
   );
@@ -238,13 +274,17 @@ export function InvitePage() {
       navigate({ to: "/w/$wid", params: { wid: r.workspace_id } });
     },
   });
+  const signedOut = !!me.error;
+  // Keep the invite across the sign-in round trip (an effect, not a write during render).
+  useEffect(() => {
+    if (signedOut && token) sessionStorage.setItem(INVITE_KEY, token);
+  }, [signedOut, token]);
   if (me.isLoading) return <FullPageSpinner />;
   if (me.error) {
-    sessionStorage.setItem(INVITE_KEY, token);
     return (
       <AuthLayout title="You've been invited">
         <p className="mb-4 text-sm text-muted">Sign in with the email address the invite was sent to.</p>
-        <Button variant="primary" className="w-full" onClick={() => navigate({ to: "/login", search: { next: "/invite" } })}>
+        <Button variant="primary" className="w-full" onClick={() => navigate({ to: "/login", search: { next: "/invite", error: undefined } })}>
           Sign in to accept
         </Button>
       </AuthLayout>
@@ -255,7 +295,12 @@ export function InvitePage() {
       <p className="mb-4 text-sm text-muted">Signed in as {me.data?.user.email}.</p>
       {accept.error && (
         <p className="mb-3 text-sm text-danger" role="alert">
-          {accept.error.message}
+          {errorText(accept.error)}
+        </p>
+      )}
+      {!token && (
+        <p className="mb-3 text-sm text-danger" role="alert">
+          This invite link is incomplete. Open the link from your invitation email again.
         </p>
       )}
       <Button variant="primary" className="w-full" loading={accept.isPending} disabled={!token} onClick={() => accept.mutate()}>
@@ -271,24 +316,24 @@ export function OnboardingPage() {
   const me = useMe();
   const [name, setName] = useState("");
   const create = useMutation({
-    mutationFn: () => api<{ id: string }>("/workspaces", { body: { name } }),
+    mutationFn: () => api<{ id: string }>("/workspaces", { body: { name: name.trim() } }),
     onSuccess: async (r) => {
       await qc.invalidateQueries({ queryKey: ["me"] });
       navigate({ to: "/w/$wid", params: { wid: r.id } });
     },
   });
-  if (me.error) return <Navigate to="/login" search={{ next: undefined }} />;
+  if (me.error) return <Navigate to="/login" search={{ next: undefined, error: undefined }} />;
   return (
     <AuthLayout title="Create your workspace">
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          create.mutate();
+          if (name.trim() && !create.isPending) create.mutate();
         }}
         className="space-y-4"
       >
-        <Field label="Company or team name" error={create.error?.message}>
-          {(p) => <Input {...p} autoFocus required value={name} onChange={(e) => setName(e.target.value)} placeholder="Acme Inc." />}
+        <Field label="Company or team name" error={create.error ? errorText(create.error) : undefined}>
+          {(p) => <Input {...p} autoFocus required maxLength={80} autoComplete="organization" value={name} onChange={(e) => setName(e.target.value)} placeholder="Acme Inc." />}
         </Field>
         <Button type="submit" variant="primary" className="w-full" loading={create.isPending} disabled={!name.trim()}>
           Create workspace

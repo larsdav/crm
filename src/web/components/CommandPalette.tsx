@@ -1,11 +1,12 @@
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { Command } from "cmdk";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { api } from "../lib/api";
 import { TYPE_LABEL } from "../lib/format";
+import { useDebounced, useObjects } from "../lib/hooks";
 import { useWorkspace } from "./Shell";
-import { Dialog } from "./ui";
+import { Dialog, Spinner } from "./ui";
 
 interface Hit {
   object_type: string;
@@ -16,26 +17,21 @@ interface Hit {
   match?: "keyword" | "semantic" | "both";
 }
 
-function useDebounced<T>(value: T, ms: number) {
-  const [v, setV] = useState(value);
-  useEffect(() => {
-    const t = setTimeout(() => setV(value), ms);
-    return () => clearTimeout(t);
-  }, [value, ms]);
-  return v;
-}
-
 export function CommandPalette({ open, onClose }: { open: boolean; onClose: () => void }) {
   const { wid, openCreate, canEdit } = useWorkspace();
   const navigate = useNavigate();
   const [q, setQ] = useState("");
   const debounced = useDebounced(q.trim(), 150);
+  const objects = useObjects(wid);
   const results = useQuery({
     queryKey: ["w", wid, "search", debounced],
     queryFn: ({ signal }) => api<{ items: Hit[] }>(`/w/${wid}/search?q=${encodeURIComponent(debounced)}`, { signal }),
     enabled: debounced.length > 0,
     placeholderData: (p) => p,
   });
+  // Typed but not answered yet (debounce pending, or the request is in flight).
+  const searching = q.trim().length > 0 && (q.trim() !== debounced || results.isFetching);
+  const hits = debounced ? (results.data?.items ?? []) : [];
 
   const go = (fn: () => void) => {
     onClose();
@@ -48,6 +44,8 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
     { label: "Go to Companies", to: "/w/$wid/companies" as const },
     { label: "Go to Deals", to: "/w/$wid/deals" as const },
     { label: "Go to Tasks", to: "/w/$wid/tasks" as const },
+    { label: "Go to Dashboard", to: "/w/$wid/dashboard" as const },
+    { label: "Go to Reports", to: "/w/$wid/reports" as const },
     { label: "Go to Settings", to: "/w/$wid/settings" as const },
   ];
 
@@ -62,10 +60,23 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
           className="h-10 w-full rounded-md border border-border bg-bg px-3 text-sm focus:border-accent focus:outline-none"
         />
         <Command.List className="mt-2 max-h-[60vh] overflow-auto">
-          <Command.Empty className="px-3 py-6 text-center text-sm text-muted">No results</Command.Empty>
-          {debounced && results.data && results.data.items.length > 0 && (
+          {/* "No results" only once a search has actually come back empty. */}
+          {q.trim() && searching && hits.length === 0 && (
+            <Command.Loading>
+              <div className="flex items-center justify-center gap-2 px-3 py-6 text-sm text-muted">
+                <Spinner small /> Searching…
+              </div>
+            </Command.Loading>
+          )}
+          {q.trim() && !searching && results.error && (
+            <p role="alert" className="px-3 py-6 text-center text-sm text-danger">
+              Search didn't work: {results.error.message}
+            </p>
+          )}
+          {q.trim() && !searching && !results.error && hits.length === 0 && <p className="px-3 py-6 text-center text-sm text-muted">No results</p>}
+          {hits.length > 0 && (
             <Command.Group heading="Results" className="text-xs text-muted [&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1">
-              {results.data.items.map((h) => (
+              {hits.map((h) => (
                 <Command.Item
                   key={`${h.object_type}:${h.object_id}`}
                   value={`${h.object_type}:${h.object_id}`}
@@ -90,7 +101,7 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
               ))}
             </Command.Group>
           )}
-          {!debounced && (
+          {!q.trim() && (
             <>
               {canEdit && (
                 <Command.Group heading="Create" className="text-xs text-muted [&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1">
@@ -115,6 +126,16 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
                     className="cursor-pointer rounded-md px-2 py-2 text-sm text-fg"
                   >
                     {n.label}
+                  </Command.Item>
+                ))}
+                {objects.data?.map((o) => (
+                  <Command.Item
+                    key={o.id}
+                    value={`object-${o.id}`}
+                    onSelect={() => go(() => navigate({ to: "/w/$wid/o/$oid", params: { wid, oid: o.id } }))}
+                    className="cursor-pointer rounded-md px-2 py-2 text-sm text-fg"
+                  >
+                    Go to {o.plural}
                   </Command.Item>
                 ))}
               </Command.Group>

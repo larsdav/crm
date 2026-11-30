@@ -1,22 +1,26 @@
 import { createRootRoute, createRoute, createRouter, lazyRouteComponent, Outlet } from "@tanstack/react-router";
 import { Shell } from "./components/Shell";
-import { Home, InvitePage, LoginPage, OnboardingPage, VerifyPage } from "./routes/Auth";
+import { FullPageSpinner } from "./components/ui";
+import { safeNext } from "./lib/nav";
+import { Home } from "./routes/Home";
 
 const root = createRootRoute({ component: Outlet });
 
 const home = createRoute({ getParentRoute: () => root, path: "/", component: Home });
+// Sign-in pages (and the passkey library they use) load on demand: signed-in users never need them.
 const login = createRoute({
   getParentRoute: () => root,
   path: "/login",
   validateSearch: (s: Record<string, unknown>): { next?: string; error?: string } => ({
-    next: typeof s.next === "string" && s.next.startsWith("/") ? s.next : undefined,
-    error: typeof s.error === "string" ? s.error.slice(0, 200) : undefined,
+    next: safeNext(s.next),
+    // An error *code* from the OAuth callback; the page maps known codes to fixed text.
+    error: typeof s.error === "string" && /^[a-z_]{1,40}$/.test(s.error) ? s.error : undefined,
   }),
-  component: LoginPage,
+  component: lazyRouteComponent(() => import("./routes/Auth"), "LoginPage"),
 });
-const verify = createRoute({ getParentRoute: () => root, path: "/auth/verify", component: VerifyPage });
-const invite = createRoute({ getParentRoute: () => root, path: "/invite", component: InvitePage });
-const onboarding = createRoute({ getParentRoute: () => root, path: "/onboarding", component: OnboardingPage });
+const verify = createRoute({ getParentRoute: () => root, path: "/auth/verify", component: lazyRouteComponent(() => import("./routes/Auth"), "VerifyPage") });
+const invite = createRoute({ getParentRoute: () => root, path: "/invite", component: lazyRouteComponent(() => import("./routes/Auth"), "InvitePage") });
+const onboarding = createRoute({ getParentRoute: () => root, path: "/onboarding", component: lazyRouteComponent(() => import("./routes/Auth"), "OnboardingPage") });
 
 export const wsRoute = createRoute({ getParentRoute: () => root, path: "/w/$wid", component: Shell });
 
@@ -84,7 +88,7 @@ const routeTree = root.addChildren([
   wsRoute.addChildren([today, people, companies, deals, tasks, dashboard, reports, settings, objectList, record]),
 ]);
 
-export const router = createRouter({ routeTree, defaultPreload: "intent" });
+export const router = createRouter({ routeTree, defaultPreload: "intent", defaultPendingComponent: FullPageSpinner });
 
 declare module "@tanstack/react-router" {
   interface Register {
