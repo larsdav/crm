@@ -6,7 +6,8 @@ import { Badge, Button, Card, Field, Input, Select, TypeToConfirm, useToast } fr
 import { api, ApiError, type FieldDef } from "../lib/api";
 import { guessField, IMPORT_FIELDS, parseCsv } from "../lib/csv";
 import { TYPE_LABEL } from "../lib/format";
-import { useFields, useMe, useMembers } from "../lib/hooks";
+import { useFields, useMe, useMembers, useObjects } from "../lib/hooks";
+import type { ObjectDef } from "../lib/api";
 import { ApiKeys, Automations, Duplicates, Webhooks } from "./Automation";
 import { SwitchCrm } from "./Importer";
 import { startRegistration } from "@simplewebauthn/browser";
@@ -19,6 +20,7 @@ export function SettingsPage() {
       <EmailCapture />
       {isAdmin && <WorkspaceSettings />}
       <Members />
+      {isAdmin && <CustomObjects />}
       {isAdmin && <CustomFields />}
       {canEdit && <Automations />}
       {canEdit && <Duplicates />}
@@ -241,12 +243,143 @@ function Members() {
   );
 }
 
+const ICONS = ["▣", "📁", "📄", "📦", "🧾", "🛠", "🎫", "🏠", "🚚", "⭐"];
+
+/** Admins define extra record types (Projects, Contracts, Properties…) beyond people, companies and deals. */
+function CustomObjects() {
+  const { wid } = useWorkspace();
+  const objects = useObjects(wid);
+  const qc = useQueryClient();
+  const navigate = useNavigate();
+  const [singular, setSingular] = useState("");
+  const [plural, setPlural] = useState("");
+  const [icon, setIcon] = useState(ICONS[1]);
+  const [links, setLinks] = useState({ companies: true, people: false, deals: false });
+  const [deleting, setDeleting] = useState<ObjectDef | null>(null);
+  const refresh = () => qc.invalidateQueries({ queryKey: ["w", wid] });
+  const create = useMutation({
+    mutationFn: () => api<ObjectDef>(`/w/${wid}/objects`, { body: { singular, plural: plural || `${singular}s`, icon, links } }),
+    onSuccess: (o) => {
+      setSingular("");
+      setPlural("");
+      refresh();
+      navigate({ to: "/w/$wid/o/$oid", params: { wid, oid: o.id } });
+    },
+  });
+  const toggle = useMutation({
+    mutationFn: (v: { id: string; links: Record<string, boolean> }) => api(`/w/${wid}/objects/${v.id}`, { method: "PATCH", body: { links: v.links } }),
+    onSuccess: refresh,
+  });
+  const remove = useMutation({
+    mutationFn: (id: string) => api(`/w/${wid}/objects/${id}`, { method: "DELETE" }),
+    onSuccess: () => {
+      setDeleting(null);
+      refresh();
+    },
+  });
+  const LINKS = [
+    ["companies", "Companies"],
+    ["people", "People"],
+    ["deals", "Deals"],
+  ] as const;
+  return (
+    <Card title="Custom objects">
+      <p className="mb-3 text-sm text-muted">
+        Track things beyond people, companies and deals, like projects, contracts, properties or tickets. Each gets its own page, fields, timeline
+        and tasks, and can link to companies, people or deals.
+      </p>
+      {objects.data?.length ? (
+        <ul className="mb-4 divide-y divide-border">
+          {objects.data.map((o) => (
+            <li key={o.id} className="flex flex-wrap items-center gap-3 py-2 text-sm">
+              <span aria-hidden>{o.icon}</span>
+              <span className="min-w-32 flex-1 font-medium">
+                {o.plural} <span className="text-xs font-normal text-muted">({o.record_count})</span>
+              </span>
+              <fieldset className="flex gap-3 text-xs text-muted">
+                <legend className="sr-only">{o.plural} link to</legend>
+                {LINKS.map(([k, label]) => (
+                  <label key={k} className="flex items-center gap-1">
+                    <input
+                      type="checkbox"
+                      checked={!!o[`link_${k}`]}
+                      onChange={(e) => toggle.mutate({ id: o.id, links: { [k]: e.target.checked } })}
+                    />
+                    {label}
+                  </label>
+                ))}
+              </fieldset>
+              <Button size="sm" variant="ghost" className="text-danger" onClick={() => setDeleting(o)}>
+                Delete
+              </Button>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      <form
+        className="grid gap-2 sm:grid-cols-[auto_1fr_1fr_auto] sm:items-end"
+        onSubmit={(e: FormEvent) => {
+          e.preventDefault();
+          create.mutate();
+        }}
+      >
+        <Field label="Icon">
+          {(p) => (
+            <Select {...p} value={icon} onChange={(e) => setIcon(e.target.value)} className="w-16">
+              {ICONS.map((i) => (
+                <option key={i} value={i}>
+                  {i}
+                </option>
+              ))}
+            </Select>
+          )}
+        </Field>
+        <Field label="Name (one)" error={create.error?.message}>
+          {(p) => <Input {...p} value={singular} onChange={(e) => setSingular(e.target.value)} placeholder="Project" />}
+        </Field>
+        <Field label="Name (many)">
+          {(p) => <Input {...p} value={plural} onChange={(e) => setPlural(e.target.value)} placeholder={singular ? `${singular}s` : "Projects"} />}
+        </Field>
+        <Button type="submit" loading={create.isPending} disabled={!singular.trim()}>
+          Add object
+        </Button>
+        <fieldset className="flex flex-wrap gap-4 text-sm sm:col-span-4">
+          <legend className="mb-1 text-xs text-muted">Can link to</legend>
+          {LINKS.map(([k, label]) => (
+            <label key={k} className="flex items-center gap-1.5">
+              <input type="checkbox" checked={links[k]} onChange={(e) => setLinks((l) => ({ ...l, [k]: e.target.checked }))} />
+              {label}
+            </label>
+          ))}
+        </fieldset>
+      </form>
+      <TypeToConfirm
+        open={!!deleting}
+        onClose={() => setDeleting(null)}
+        title={`Delete ${deleting?.plural ?? ""}`}
+        description={
+          <>
+            Removes this object type and its {deleting?.record_count ?? 0} records from the CRM. Their data stays in backups for 30 days.
+          </>
+        }
+        phrase={deleting?.plural ?? ""}
+        action="Delete"
+        pending={remove.isPending}
+        error={remove.error?.message}
+        onConfirm={() => deleting && remove.mutate(deleting.id)}
+      />
+    </Card>
+  );
+}
+
 function CustomFields() {
   const { wid } = useWorkspace();
   const fields = useFields(wid);
+  const objects = useObjects(wid);
   const qc = useQueryClient();
   const toast = useToast();
   const [objectType, setObjectType] = useState<FieldDef["object_type"]>("deals");
+  const scopeLabel = (t: string) => TYPE_LABEL[t]?.many ?? objects.data?.find((o) => o.id === t)?.plural;
   const [label, setLabel] = useState("");
   const [type, setType] = useState<FieldDef["type"]>("text");
   const [options, setOptions] = useState("");
@@ -276,12 +409,12 @@ function CustomFields() {
     <Card title="Custom fields">
       {fields.data?.length ? (
         <ul className="mb-4 divide-y divide-border">
-          {fields.data.map((f) => (
+          {fields.data.filter((f) => scopeLabel(f.object_type)).map((f) => (
             <li key={f.id} className="flex items-center gap-3 py-2 text-sm">
               <span className="flex-1">
                 {f.label} <span className="text-xs text-muted">({f.type}{f.options.length ? `: ${f.options.join(", ")}` : ""})</span>
               </span>
-              <Badge>{TYPE_LABEL[f.object_type].many}</Badge>
+              <Badge>{scopeLabel(f.object_type)}</Badge>
               <Button
                 size="sm"
                 variant="ghost"
@@ -312,6 +445,11 @@ function CustomFields() {
               <option value="deals">Deals</option>
               <option value="people">People</option>
               <option value="companies">Companies</option>
+              {objects.data?.map((o) => (
+                <option key={o.id} value={o.id}>
+                  {o.plural}
+                </option>
+              ))}
             </Select>
           )}
         </Field>

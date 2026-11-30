@@ -75,5 +75,6 @@ export const TYPE_LABEL: Record<string, { one: string; many: string }> = {
   companies: { one: "Company", many: "Companies" },
   deals: { one: "Deal", many: "Deals" },
   tasks: { one: "Task", many: "Tasks" },
+  records: { one: "Record", many: "Records" },
   activities: { one: "Note", many: "Notes" },
 };

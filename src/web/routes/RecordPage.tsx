@@ -9,16 +9,17 @@ import { CatchMeUp, DealHealth, Suggestions } from "../components/Intel";
 import { Button, Card, Dialog, EmptyState, Field, Input, Skeleton, Textarea, TypeToConfirm, useToast } from "../components/ui";
 import { api, ApiError, type FieldDef, type Rec } from "../lib/api";
 import { date, initials, money, personName, recordTitle, relative, TYPE_LABEL } from "../lib/format";
-import { useFields, useMembers, usePipelines } from "../lib/hooks";
+import { useFields, useMembers, useObjects, usePipelines } from "../lib/hooks";
 import { StageBadge } from "./Deals";
 import { TaskRow } from "./Tasks";
 
-type RecordType = "people" | "companies" | "deals";
-type Full = Rec & { related: { people?: Rec[]; deals?: Rec[]; tasks?: Rec[] } };
+type RecordType = "people" | "companies" | "deals" | "records";
+type Full = Rec & { related: { people?: Rec[]; deals?: Rec[]; tasks?: Rec[]; records?: Rec[] } };
+const LINK_DEFAULT = { people: "person_id", companies: "company_id", deals: "deal_id" } as const;
 
 export function RecordPage() {
   const { wid, type: rawType, id } = useParams({ from: "/w/$wid/$type/$id" });
-  const type = (["people", "companies", "deals"].includes(rawType) ? rawType : null) as RecordType | null;
+  const type = (["people", "companies", "deals", "records"].includes(rawType) ? rawType : null) as RecordType | null;
   const { canEdit, openCreate, isAdmin } = useWorkspace();
   const qc = useQueryClient();
   const toast = useToast();
@@ -27,6 +28,7 @@ export function RecordPage() {
   const rec = useQuery({ queryKey: key, queryFn: () => api<Full>(`/w/${wid}/${type}/${id}`), enabled: !!type });
   const fields = useFields(wid);
   const members = useMembers(wid);
+  const objects = useObjects(wid);
 
   /** Save one field with optimistic concurrency; on conflict, reload and tell the user. */
   const save = useMutation({
@@ -47,9 +49,10 @@ export function RecordPage() {
     mutationFn: () => api(`/w/${wid}/${type}/${id}`, { method: "DELETE" }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["w", wid] });
-      navigate({ to: type === "deals" ? "/w/$wid/deals" : type === "people" ? "/w/$wid/people" : "/w/$wid/companies", params: { wid } });
+      if (type === "records") navigate({ to: "/w/$wid/o/$oid", params: { wid, oid: String(rec.data?.object_id) } });
+      else navigate({ to: type === "deals" ? "/w/$wid/deals" : type === "people" ? "/w/$wid/people" : "/w/$wid/companies", params: { wid } });
       toast({
-        message: `${TYPE_LABEL[type!].one} deleted`,
+        message: `${type === "records" ? String(rec.data?.object_singular) : TYPE_LABEL[type!].one} deleted`,
         tone: "info",
         action: {
           label: "Undo",
@@ -70,6 +73,16 @@ export function RecordPage() {
   const title = recordTitle(type, r);
   const ownerOptions = members.data?.members.map((m) => ({ value: m.id, label: m.name ?? m.email })) ?? [];
   const ownerName = ownerOptions.find((o) => o.value === r.owner_id)?.label;
+  const def = type === "records" ? objects.data?.find((o) => o.id === r.object_id) : undefined;
+  const typeLabel = type === "records" ? String(r.object_singular) : TYPE_LABEL[type].one;
+  const fieldScope = type === "records" ? String(r.object_id) : type;
+  /** Custom-object records linked to this person/company/deal, grouped by object type. */
+  const linkedObjects =
+    type === "records"
+      ? []
+      : (objects.data ?? [])
+          .filter((o) => (type === "people" ? o.link_people : type === "companies" ? o.link_companies : o.link_deals))
+          .map((o) => ({ def: o, items: (r.related.records ?? []).filter((x) => x.object_id === o.id) }));
 
   return (
     <div className="mx-auto grid max-w-6xl gap-6 p-4 md:p-8 lg:grid-cols-[360px_1fr]">
@@ -79,7 +92,15 @@ export function RecordPage() {
             {initials(title)}
           </div>
           <div className="min-w-0">
-            <p className="text-xs text-muted">{TYPE_LABEL[type].one}</p>
+            <p className="text-xs text-muted">
+              {type === "records" ? (
+                <Link to="/w/$wid/o/$oid" params={{ wid, oid: String(r.object_id) }} className="hover:underline">
+                  {typeLabel}
+                </Link>
+              ) : (
+                typeLabel
+              )}
+            </p>
             <h1 className="break-words text-xl font-semibold">{title}</h1>
             {type === "deals" && <StageBadge kind={r.stage_kind as string} name={r.stage_name as string} />}
           </div>
@@ -116,9 +137,23 @@ export function RecordPage() {
             </>
           )}
           {type === "deals" && <DealFields r={r} wid={wid} canEdit={canEdit} set={set} />}
+          {type === "records" && (
+            <>
+              <EditableField label="Name" value={r.name as string} disabled={!canEdit} onSave={set("name")} />
+              {(!!def?.link_companies || !!r.company_id) && (
+                <LinkField label="Company" wid={wid} type="companies" id={r.company_id as string} name={r.company_name as string} canEdit={canEdit && !!def?.link_companies} onSave={set("company_id")} />
+              )}
+              {(!!def?.link_people || !!r.person_id) && (
+                <LinkField label="Person" wid={wid} type="people" id={r.person_id as string} name={r.person_name as string} canEdit={canEdit && !!def?.link_people} onSave={set("person_id")} />
+              )}
+              {(!!def?.link_deals || !!r.deal_id) && (
+                <LinkField label="Deal" wid={wid} type="deals" id={r.deal_id as string} name={r.deal_name as string} canEdit={canEdit && !!def?.link_deals} onSave={set("deal_id")} />
+              )}
+            </>
+          )}
           <EditableField label="Owner" kind="select" value={r.owner_id as string} display={ownerName} options={ownerOptions} disabled={!canEdit} onSave={set("owner_id")} />
           {fields.data
-            ?.filter((f) => f.object_type === type)
+            ?.filter((f) => f.object_type === fieldScope)
             .map((f) => <CustomField key={f.id} def={f} value={r.custom?.[f.key]} disabled={!canEdit} onSave={setCustom(f.key)} />)}
           <p className="mt-3 text-xs text-muted">
             Created {relative(r.created_at)} · Updated {relative(r.updated_at)}
@@ -135,6 +170,19 @@ export function RecordPage() {
             onAdd={canEdit ? () => openCreate("deals", type === "companies" ? { company_id: id } : { person_id: id, company_id: r.company_id }) : undefined} />
         )}
 
+        {linkedObjects.map(({ def: o, items }) => (
+          <RelatedList
+            key={o.id}
+            title={o.plural}
+            wid={wid}
+            type="records"
+            items={items}
+            label={(x) => String(x.name)}
+            sub={() => ""}
+            onAdd={canEdit ? () => openCreate("records", { object_id: o.id, [LINK_DEFAULT[type as "people"]]: id }) : undefined}
+          />
+        ))}
+
         <Card
           title="Tasks"
           actions={canEdit && <Button size="sm" onClick={() => openCreate("tasks", { related_type: type, related_id: id })}>Add</Button>}
@@ -150,15 +198,15 @@ export function RecordPage() {
 
         {canEdit && (
           <Button variant="ghost" className="text-danger" onClick={() => remove.mutate()} loading={remove.isPending}>
-            Delete {TYPE_LABEL[type].one.toLowerCase()}
+            Delete {typeLabel.toLowerCase()}
           </Button>
         )}
         {type === "people" && isAdmin && <PrivacyActions wid={wid} id={id} name={title} />}
       </div>
 
       <div className="min-w-0 space-y-4">
-        <CatchMeUp type={type} id={id} />
-        <Suggestions type={type} id={id} />
+        {type !== "records" && <CatchMeUp type={type} id={id} />}
+        {type !== "records" && <Suggestions type={type} id={id} />}
         <Timeline type={type} id={id} />
       </div>
     </div>
@@ -198,7 +246,7 @@ function DealFields({ r, wid, canEdit, set }: { r: Rec; wid: string; canEdit: bo
 
 function LinkField({
   label, wid, type, id, name, canEdit, onSave,
-}: { label: string; wid: string; type: "people" | "companies"; id: string | null; name: string | null; canEdit: boolean; onSave: (v: string | null) => Promise<unknown> }) {
+}: { label: string; wid: string; type: "people" | "companies" | "deals"; id: string | null; name: string | null; canEdit: boolean; onSave: (v: string | null) => Promise<unknown> }) {
   return (
     <details className="group py-1.5 text-sm">
       <summary className="grid cursor-pointer grid-cols-[110px_1fr] gap-2 list-none">

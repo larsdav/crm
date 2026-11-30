@@ -8,7 +8,7 @@ import { Badge, Button, cx, Skeleton, Textarea, useToast } from "./ui";
 
 const ICON: Record<Activity["type"], string> = { note: "📝", email: "✉", call: "📞", meeting: "👥", system: "•" };
 
-export function Timeline({ type, id }: { type: "people" | "companies" | "deals"; id: string }) {
+export function Timeline({ type, id }: { type: "people" | "companies" | "deals" | "records"; id: string }) {
   const { wid, canEdit } = useWorkspace();
   const members = useMembers(wid);
   const memberName = (uid: string | null) => {
@@ -87,7 +87,7 @@ function ActivityItem({ a, who }: { a: Activity; who: string }) {
   );
 }
 
-function Composer({ type, id }: { type: "people" | "companies" | "deals"; id: string }) {
+function Composer({ type, id }: { type: "people" | "companies" | "deals" | "records"; id: string }) {
   const { wid } = useWorkspace();
   const qc = useQueryClient();
   const toast = useToast();

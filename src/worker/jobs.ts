@@ -103,7 +103,7 @@ export class RestoreWorkflow extends WorkflowEntrypoint<Env, RestoreParams> {
           return n;
         })) as number;
       }
-      for (const table of ["people", "companies", "deals", "tasks", "activities"] as const) {
+      for (const table of ["people", "companies", "deals", "tasks", "records", "activities"] as const) {
         let after: string | null = null;
         for (let page = 0; ; page++) {
           const cursor: string | null = after;

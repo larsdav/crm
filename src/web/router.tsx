@@ -56,6 +56,11 @@ const settings = createRoute({
   path: "/settings",
   component: lazyRouteComponent(() => import("./routes/Settings"), "SettingsPage"),
 });
+const objectList = createRoute({
+  getParentRoute: () => wsRoute,
+  path: "/o/$oid",
+  component: lazyRouteComponent(() => import("./routes/ObjectPage"), "ObjectListPage"),
+});
 const record = createRoute({
   getParentRoute: () => wsRoute,
   path: "/$type/$id",
@@ -68,7 +73,7 @@ const routeTree = root.addChildren([
   verify,
   invite,
   onboarding,
-  wsRoute.addChildren([today, people, companies, deals, tasks, dashboard, settings, record]),
+  wsRoute.addChildren([today, people, companies, deals, tasks, dashboard, settings, objectList, record]),
 ]);
 
 export const router = createRouter({ routeTree, defaultPreload: "intent" });

@@ -63,11 +63,22 @@ export interface Pipeline {
 }
 export interface FieldDef {
   id: string;
-  object_type: "people" | "companies" | "deals";
+  /** "people" | "companies" | "deals", or a custom object's id. */
+  object_type: string;
   key: string;
   label: string;
   type: "text" | "number" | "date" | "select" | "checkbox" | "url";
   options: string[];
+}
+export interface ObjectDef {
+  id: string;
+  singular: string;
+  plural: string;
+  icon: string;
+  link_companies: number;
+  link_people: number;
+  link_deals: number;
+  record_count: number;
 }
 export interface Activity {
   id: string;

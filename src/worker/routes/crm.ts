@@ -5,6 +5,8 @@ import {
   inputSchemas,
   listQuery,
   noteInput,
+  objectDefInput,
+  objectDefPatch,
   objectTypeSchema,
   type ObjectType,
   pipelineInput,
@@ -74,6 +76,22 @@ crm.delete("/fields/:id", async (c) => {
   requireRole(c, "admin");
   await stub(c).deleteFieldDef(recordId(c), actor(c));
   return c.body(null, 204);
+});
+
+// Custom objects: admins define them; everyone with access uses their records via /records.
+crm.get("/objects", async (c) => c.json({ items: await stub(c).objectDefs() }));
+crm.post("/objects", async (c) => {
+  requireRole(c, "admin");
+  return c.json(await stub(c).createObjectDef(parse(objectDefInput, await jsonBody(c)), actor(c)), 201);
+});
+crm.patch("/objects/:id", async (c) => {
+  requireRole(c, "admin");
+  const input = parse(objectDefPatch, await jsonBody(c));
+  return c.json(await stub(c).updateObjectDef(recordId(c), input, actor(c)));
+});
+crm.delete("/objects/:id", async (c) => {
+  requireRole(c, "admin");
+  return c.json(await stub(c).deleteObjectDef(recordId(c), actor(c)));
 });
 
 crm.post("/notes", async (c) => {

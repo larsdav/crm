@@ -132,6 +132,15 @@ npm run deploy
 - **Alerts** (Cloudflare Notifications, emailed to the account address): new Worker error types, and major or critical Cloudflare incidents. The existing billing budget alert is unchanged.
 - **Switch from another CRM:** import HubSpot, Pipedrive or Salesforce exports with their relationships kept (companies ↔ contacts ↔ deals ↔ notes and tasks). Stages are matched by name or created, won/lost status is kept, re-imports are idempotent, and existing edits are never overwritten.
 
+## Phase 4 (in progress)
+
+- **Custom objects**: admins add record types beyond people, companies and deals (Projects, Contracts, Properties…) in Settings → Custom objects. Each one gets:
+  - its own page in the sidebar, custom fields, inline editing with conflict checks, undo, timeline, notes and tasks;
+  - optional links to companies, people and deals. Linked records show on those pages, and notes roll up to the company;
+  - search, live updates, the REST API (`/api/w/<id>/records?object_id=…`), MCP tools (`list_custom_objects`, `list_records`), webhooks (`records.*`), and exports, backups and restores.
+
+  Up to 20 objects per workspace and 100 fields per object. Deleting an object hides it and its records (they remain in backups).
+
 ## Sign-in methods
 
 - **Email link** (always on) with Turnstile bot protection.

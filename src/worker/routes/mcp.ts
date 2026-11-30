@@ -47,8 +47,8 @@ const TOOLS: Record<string, Tool> = {
     run: async (c, a) => hybridSearch(c.env, c.get("membership").workspace_id, a.query, 15),
   },
   get_record: {
-    description: "Get a person, company or deal with related records, deal health signals and its 15 most recent timeline items.",
-    input: z.object({ type: z.enum(["people", "companies", "deals"]), id }),
+    description: "Get a person, company, deal or custom-object record ('records') with related records, deal health signals and its 15 most recent timeline items.",
+    input: z.object({ type: z.enum(["people", "companies", "deals", "records"]), id }),
     run: async (c, a) => {
       const r = (await stub(c).get(a.type, a.id)) as Record<string, unknown>;
       const timeline = (await stub(c).timeline(a.type, a.id, undefined, 15)) as unknown as { items: Record<string, unknown>[] };
@@ -59,15 +59,22 @@ const TOOLS: Record<string, Tool> = {
       };
     },
   },
+  list_custom_objects: {
+    description: "List the workspace's custom object types (e.g. Projects, Contracts) with their ids, for use with list_records.",
+    input: z.object({}),
+    run: async (c) => stub(c).objectDefs(),
+  },
   list_records: {
-    description: "List people, companies, deals or tasks, newest first. Optional text filter. For deals, status 'open' limits to open deals.",
+    description:
+      "List people, companies, deals, tasks or custom-object records ('records', pass object_id from list_custom_objects), newest first. Optional text filter. For deals, status 'open' limits to open deals.",
     input: z.object({
-      type: z.enum(["people", "companies", "deals", "tasks"]),
+      type: z.enum(["people", "companies", "deals", "tasks", "records"]),
+      object_id: id.optional(),
       query: z.string().max(200).optional(),
       status: z.enum(["open", "done", "all"]).optional(),
       limit: z.number().int().min(1).max(50).default(20),
     }),
-    run: async (c, a) => ((await stub(c).list(a.type, { q: a.query, status: a.status, limit: a.limit })) as unknown as { items: Record<string, unknown>[] }).items.map(slim),
+    run: async (c, a) => ((await stub(c).list(a.type, { q: a.query, status: a.status, limit: a.limit, object_id: a.object_id })) as unknown as { items: Record<string, unknown>[] }).items.map(slim),
   },
   pipeline_overview: {
     description: "Pipeline totals by stage, 6-month weighted forecast, 90-day win rate, and open deals with health warnings.",

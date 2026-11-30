@@ -17,6 +17,7 @@ import type {
   ChangeEvent,
   FieldDefInput,
   ListQuery,
+  ObjectDefInput,
   ObjectType,
   Page,
 } from "../../shared/schema";
@@ -25,6 +26,8 @@ import { DAY, randomToken, ulid } from "../lib/util";
 import type { QueueMessage, WebhookEvent } from "../queue";
 import { aiEnabled } from "../ai";
 import { TENANT_MIGRATIONS } from "./tenant-schema";
+import { MAX_OBJECT_DEFS, type objectDefPatch } from "../../shared/schema";
+import type { z } from "zod";
 
 type Row = Record<string, SqlStorageValue>;
 type Values = Record<string, unknown>;
@@ -43,6 +46,8 @@ export const EXPORT_TABLES: Record<string, string[]> = {
   activities: ["id"],
   activity_links: ["object_type", "object_id", "activity_id"],
   field_defs: ["id"],
+  object_defs: ["id"],
+  records: ["id"],
   automations: ["id"],
   events: ["seq"],
 };
@@ -53,8 +58,9 @@ const WRITABLE: Record<ObjectType, readonly string[]> = {
   companies: ["name", "domain", "industry", "size", "description", "owner_id"],
   deals: ["name", "pipeline_id", "stage_id", "amount_minor", "currency", "close_date", "company_id", "person_id", "owner_id"],
   tasks: ["title", "notes", "due_at", "assignee_id", "related_type", "related_id"],
+  records: ["object_id", "name", "company_id", "person_id", "deal_id", "owner_id"],
 };
-const HAS_CUSTOM: Record<ObjectType, boolean> = { people: true, companies: true, deals: true, tasks: false };
+const HAS_CUSTOM: Record<ObjectType, boolean> = { people: true, companies: true, deals: true, tasks: false, records: true };
 
 /** SQL expressions used for sorting, keyed by sort option. Fixed strings only. */
 const NAME_EXPR: Record<ObjectType, string> = {
@@ -62,6 +68,7 @@ const NAME_EXPR: Record<ObjectType, string> = {
   companies: "lower(t.name)",
   deals: "lower(t.name)",
   tasks: "lower(t.title)",
+  records: "lower(t.name)",
 };
 const SORTS = {
   updated_desc: { expr: () => "t.updated_at", dir: "DESC" },
@@ -84,7 +91,12 @@ const SELECT: Record<ObjectType, string> = {
           FROM deals t JOIN stages s ON s.id = t.stage_id
           LEFT JOIN companies c ON c.id = t.company_id LEFT JOIN people p ON p.id = t.person_id`,
   tasks: `SELECT t.* FROM tasks t`,
+  records: `SELECT t.*, o.singular AS object_singular, o.plural AS object_plural, o.icon AS object_icon,
+            c.name AS company_name, p.first_name || coalesce(' ' || p.last_name, '') AS person_name, d.name AS deal_name
+            FROM records t JOIN object_defs o ON o.id = t.object_id
+            LEFT JOIN companies c ON c.id = t.company_id LEFT JOIN people p ON p.id = t.person_id LEFT JOIN deals d ON d.id = t.deal_id`,
 };
+const RECORD_LINK_COL = { companies: "company_id", people: "person_id", deals: "deal_id" } as const;
 
 const FREEMAIL = new Set([
   "gmail.com", "googlemail.com", "yahoo.com", "outlook.com", "hotmail.com", "live.com", "msn.com",
@@ -172,7 +184,12 @@ export class WorkspaceDO extends DurableObject<Env> {
       where.push(type === "tasks" ? "t.assignee_id = ?" : "t.owner_id = ?");
       args.push(q.owner_id);
     }
-    if (q.company_id && (type === "people" || type === "deals")) {
+    if (type === "records") {
+      // Records of deleted object types stay hidden.
+      where.push("o.deleted_at IS NULL");
+      if (q.object_id) where.push("t.object_id = ?"), args.push(q.object_id);
+    }
+    if (q.company_id && (type === "people" || type === "deals" || type === "records")) {
       where.push("t.company_id = ?");
       args.push(q.company_id);
     }
@@ -226,6 +243,13 @@ export class WorkspaceDO extends DurableObject<Env> {
     if (type === "companies") {
       related.people = this.rows(`${SELECT.people} WHERE t.company_id = ? AND t.deleted_at IS NULL ORDER BY t.updated_at DESC LIMIT 100`, id);
       related.deals = this.rows(`${SELECT.deals} WHERE t.company_id = ? AND t.deleted_at IS NULL ORDER BY t.updated_at DESC LIMIT 50`, id);
+    }
+    if (type === "people" || type === "companies" || type === "deals") {
+      related.records = this.rows(
+        `${SELECT.records} WHERE t.${RECORD_LINK_COL[type]} = ? AND t.deleted_at IS NULL AND o.deleted_at IS NULL
+         ORDER BY o.position, t.updated_at DESC LIMIT 200`,
+        id,
+      );
     }
     if (type !== "tasks") {
       related.tasks = this.rows(
@@ -325,6 +349,78 @@ export class WorkspaceDO extends DurableObject<Env> {
     return pipelines.map((p) => ({ ...p, stages: stages.filter((s) => s.pipeline_id === p.id) }));
   }
 
+  async objectDefs(): Promise<Values[]> {
+    return this.rows(
+      `SELECT o.*, (SELECT count(*) FROM records r WHERE r.object_id = o.id AND r.deleted_at IS NULL) AS record_count
+       FROM object_defs o WHERE o.deleted_at IS NULL ORDER BY o.position`,
+    );
+  }
+
+  async createObjectDef(input: ObjectDefInput, actor: Actor): Promise<Values> {
+    const id = ulid();
+    this.ctx.storage.transactionSync(() => {
+      const n = this.sql.exec(`SELECT count(*) AS n FROM object_defs WHERE deleted_at IS NULL`).one().n as number;
+      if (n >= MAX_OBJECT_DEFS) throw new AppError("validation", `A workspace can have up to ${MAX_OBJECT_DEFS} custom objects`);
+      const dup = this.sql
+        .exec(`SELECT 1 FROM object_defs WHERE deleted_at IS NULL AND (lower(singular) = lower(?) OR lower(plural) = lower(?))`, input.singular, input.plural)
+        .toArray().length;
+      if (dup) throw new AppError("conflict", `A custom object called "${input.plural}" already exists`);
+      const position = this.sql.exec(`SELECT coalesce(max(position), -1) + 1 AS p FROM object_defs`).one().p as number;
+      this.sql.exec(
+        `INSERT INTO object_defs (id, singular, plural, icon, link_companies, link_people, link_deals, position, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        id, input.singular, input.plural, input.icon, +input.links.companies, +input.links.people, +input.links.deals, position, Date.now(),
+      );
+      this.event("created", "objects", id, actor.id, { singular: input.singular, plural: input.plural });
+    });
+    this.broadcast({ type: "change", object_type: "objects", id, op: "create", actor_id: actor.id });
+    return this.objectDef(id);
+  }
+
+  async updateObjectDef(id: string, input: z.infer<typeof objectDefPatch>, actor: Actor): Promise<Values> {
+    this.ctx.storage.transactionSync(() => {
+      const cur = this.sql.exec(`SELECT * FROM object_defs WHERE id = ? AND deleted_at IS NULL`, id).toArray()[0];
+      if (!cur) throw new AppError("not_found", "Custom object not found");
+      const singular = input.singular ?? (cur.singular as string);
+      const plural = input.plural ?? (cur.plural as string);
+      const dup = this.sql
+        .exec(`SELECT 1 FROM object_defs WHERE deleted_at IS NULL AND id <> ? AND (lower(singular) = lower(?) OR lower(plural) = lower(?))`, id, singular, plural)
+        .toArray().length;
+      if (dup) throw new AppError("conflict", `A custom object called "${plural}" already exists`);
+      const links = { companies: !!cur.link_companies, people: !!cur.link_people, deals: !!cur.link_deals, ...(input.links ?? {}) };
+      this.sql.exec(
+        `UPDATE object_defs SET singular = ?, plural = ?, icon = ?, link_companies = ?, link_people = ?, link_deals = ? WHERE id = ?`,
+        singular, plural, input.icon ?? (cur.icon as string), +links.companies, +links.people, +links.deals, id,
+      );
+      this.event("updated", "objects", id, actor.id, { singular, plural });
+    });
+    this.broadcast({ type: "change", object_type: "objects", id, op: "update", actor_id: actor.id });
+    return this.objectDef(id);
+  }
+
+  /** Removes the object type and soft-deletes its records (they stay in backups and the database). */
+  async deleteObjectDef(id: string, actor: Actor): Promise<{ records: number }> {
+    let records = 0;
+    this.ctx.storage.transactionSync(() => {
+      const now = Date.now();
+      const res = this.sql.exec(`UPDATE object_defs SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL`, now, id);
+      if (res.rowsWritten === 0) throw new AppError("not_found", "Custom object not found");
+      const ids = this.sql.exec(`SELECT id FROM records WHERE object_id = ? AND deleted_at IS NULL`, id).toArray().map((r) => r.id as string);
+      this.sql.exec(`UPDATE records SET deleted_at = ?, updated_at = ?, version = version + 1 WHERE object_id = ? AND deleted_at IS NULL`, now, now, id);
+      for (const rid of ids) this.unindex("records", rid);
+      this.sql.exec(`UPDATE tasks SET deleted_at = ? WHERE related_type = 'records' AND related_id IN (SELECT id FROM records WHERE object_id = ?) AND deleted_at IS NULL`, now, id);
+      records = ids.length;
+      this.event("deleted", "objects", id, actor.id, { records });
+    });
+    this.broadcast({ type: "change", object_type: "objects", id, op: "delete", actor_id: actor.id });
+    return { records };
+  }
+
+  private objectDef(id: string): Values {
+    const r = this.rows(`SELECT * FROM object_defs WHERE id = ?`, id)[0];
+    if (!r) throw new AppError("not_found", "Custom object not found");
+    return r;
+  }
+
   async fieldDefs(objectType?: string): Promise<Values[]> {
     const rows = objectType
       ? this.rows(`SELECT * FROM field_defs WHERE object_type = ? ORDER BY position`, objectType)
@@ -413,6 +509,7 @@ export class WorkspaceDO extends DurableObject<Env> {
         }
       }
       this.sql.exec(`UPDATE deals SET person_id = NULL WHERE person_id = ?`, id);
+      this.sql.exec(`UPDATE records SET person_id = NULL WHERE person_id = ?`, id);
       this.sql.exec(`DELETE FROM tasks WHERE related_type = 'people' AND related_id = ?`, id);
       this.sql.exec(`DELETE FROM suggestions WHERE object_type = 'people' AND object_id = ?`, id);
       this.sql.exec(`UPDATE events SET data = '{}' WHERE object_type = 'people' AND object_id = ?`, id);
@@ -483,7 +580,7 @@ export class WorkspaceDO extends DurableObject<Env> {
   }
 
   /** Rebuild the full-text index one page at a time (after a restore). Returns the next cursor. */
-  async rebuildSearchPage(table: "people" | "companies" | "deals" | "tasks" | "activities", afterId: string | null, limit = 2000): Promise<string | null> {
+  async rebuildSearchPage(table: "people" | "companies" | "deals" | "tasks" | "records" | "activities", afterId: string | null, limit = 2000): Promise<string | null> {
     if (table === "people" && afterId === null) {
       this.sql.exec(`DELETE FROM search`);
       this.sql.exec(`DELETE FROM search_keys`);
@@ -601,7 +698,7 @@ export class WorkspaceDO extends DurableObject<Env> {
   }
 
   async addNote(
-    input: { target_type: "people" | "companies" | "deals"; target_id: string; body: string; type: "note" | "call" | "meeting" },
+    input: { target_type: "people" | "companies" | "deals" | "records"; target_id: string; body: string; type: "note" | "call" | "meeting" },
     actor: Actor,
   ): Promise<Values> {
     const id = this.ctx.storage.transactionSync(() => {
@@ -942,6 +1039,10 @@ export class WorkspaceDO extends DurableObject<Env> {
       key = `${base}_${i}`;
     }
     if (input.type === "select" && !input.options?.length) throw new AppError("validation", "Select fields need at least one option");
+    if (!["people", "companies", "deals"].includes(input.object_type)) this.objectDef(input.object_type);
+    if ((this.sql.exec(`SELECT count(*) AS n FROM field_defs WHERE object_type = ?`, input.object_type).one().n as number) >= 100) {
+      throw new AppError("validation", "Up to 100 custom fields per object");
+    }
     const id = ulid();
     const position = this.sql.exec(`SELECT count(*) AS n FROM field_defs WHERE object_type = ?`, input.object_type).one().n as number;
     this.sql.exec(
@@ -965,7 +1066,9 @@ export class WorkspaceDO extends DurableObject<Env> {
       const def = this.sql.exec(`SELECT * FROM field_defs WHERE id = ?`, id).toArray()[0];
       if (!def) throw new AppError("not_found", "Field not found");
       this.sql.exec(`DELETE FROM field_defs WHERE id = ?`, id);
-      this.sql.exec(`UPDATE ${def.object_type as string} SET custom = json_remove(custom, ?)`, `$.${def.key as string}`);
+      const ot = def.object_type as string;
+      if (ot === "people" || ot === "companies" || ot === "deals") this.sql.exec(`UPDATE ${ot} SET custom = json_remove(custom, ?)`, `$.${def.key as string}`);
+      else this.sql.exec(`UPDATE records SET custom = json_remove(custom, ?) WHERE object_id = ?`, `$.${def.key as string}`, ot);
       this.event("deleted", "fields", id, actor.id, { key: def.key });
     });
     this.broadcast({ type: "change", object_type: "fields", id, op: "delete", actor_id: actor.id });
@@ -1317,7 +1420,9 @@ export class WorkspaceDO extends DurableObject<Env> {
 
       if (type === "people") {
         this.sql.exec(`UPDATE deals SET person_id = ? WHERE person_id = ?`, winnerId, loserId);
+        this.sql.exec(`UPDATE records SET person_id = ? WHERE person_id = ?`, winnerId, loserId);
       } else {
+        this.sql.exec(`UPDATE records SET company_id = ? WHERE company_id = ?`, winnerId, loserId);
         this.sql.exec(`UPDATE people SET company_id = ? WHERE company_id = ?`, winnerId, loserId);
         this.sql.exec(`UPDATE deals SET company_id = ? WHERE company_id = ?`, winnerId, loserId);
       }
@@ -1690,8 +1795,21 @@ export class WorkspaceDO extends DurableObject<Env> {
     if (type === "tasks" && input.done !== undefined) {
       values.done_at = input.done ? (current?.done_at ?? Date.now()) : null;
     }
+    if (type === "records") {
+      if (current && values.object_id !== undefined && values.object_id !== current.object_id) {
+        throw new AppError("validation", "A record can't move to a different object type");
+      }
+      const def = this.sql
+        .exec(`SELECT * FROM object_defs WHERE id = ? AND deleted_at IS NULL`, (current?.object_id ?? values.object_id ?? "") as string)
+        .toArray()[0];
+      if (!def) throw new AppError("validation", "Custom object not found");
+      for (const [t, col] of Object.entries(RECORD_LINK_COL)) {
+        if (values[col] && !def[`link_${t}`]) throw new AppError("validation", `${def.plural} can't be linked to ${t}`);
+      }
+    }
     if (HAS_CUSTOM[type] && input.custom !== undefined) {
-      const merged = { ...(current ? JSON.parse(current.custom as string) : {}), ...this.validateCustom(type, input.custom as Values) };
+      const scope = type === "records" ? ((current?.object_id ?? values.object_id) as string) : type;
+      const merged = { ...(current ? JSON.parse(current.custom as string) : {}), ...this.validateCustom(scope, input.custom as Values) };
       for (const k of Object.keys(merged)) if (merged[k] === null) delete merged[k];
       values.custom = JSON.stringify(merged);
     }
@@ -1699,6 +1817,7 @@ export class WorkspaceDO extends DurableObject<Env> {
     const merged = { ...(current ?? {}), ...values } as Row;
     if (values.company_id) this.assertExists("companies", values.company_id as string);
     if (values.person_id) this.assertExists("people", values.person_id as string);
+    if (values.deal_id) this.assertExists("deals", values.deal_id as string);
     if (type === "deals" && (values.stage_id || values.pipeline_id) && current) {
       if (values.pipeline_id && !values.stage_id) {
         values.stage_id = this.sql
@@ -1742,7 +1861,8 @@ export class WorkspaceDO extends DurableObject<Env> {
     if (type === "companies") check("domain", "domain");
   }
 
-  private validateCustom(type: ObjectType, custom: Values): Values {
+  /** `scope` is a core object type or a custom object's id. */
+  private validateCustom(type: string, custom: Values): Values {
     const defs = new Map(this.rows(`SELECT * FROM field_defs WHERE object_type = ?`, type).map((d) => [d.key as string, d]));
     const out: Values = {};
     for (const [key, value] of Object.entries(custom)) {
@@ -1943,6 +2063,8 @@ function searchDoc(type: ObjectType, r: Row): { title: string; body: string } {
       return { title: s(r.name), body: "" };
     case "tasks":
       return { title: s(r.title), body: s(r.notes) };
+    case "records":
+      return { title: s(r.name), body: "" };
   }
 }
 

@@ -256,4 +256,61 @@ export const TENANT_MIGRATIONS: string[] = [
     PRIMARY KEY (source, object_type, external_id)
   ) WITHOUT ROWID;
   `,
+  /* 6: custom objects */ `
+  CREATE TABLE object_defs (
+    id TEXT PRIMARY KEY,
+    singular TEXT NOT NULL,
+    plural TEXT NOT NULL,
+    icon TEXT NOT NULL DEFAULT '▣',
+    link_companies INTEGER NOT NULL DEFAULT 1,
+    link_people INTEGER NOT NULL DEFAULT 0,
+    link_deals INTEGER NOT NULL DEFAULT 0,
+    position INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    deleted_at INTEGER
+  );
+  CREATE TABLE records (
+    id TEXT PRIMARY KEY,
+    object_id TEXT NOT NULL REFERENCES object_defs(id),
+    name TEXT NOT NULL,
+    company_id TEXT REFERENCES companies(id),
+    person_id TEXT REFERENCES people(id),
+    deal_id TEXT REFERENCES deals(id),
+    owner_id TEXT,
+    custom TEXT NOT NULL DEFAULT '{}',
+    last_activity_at INTEGER,
+    created_by TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    deleted_at INTEGER
+  );
+  CREATE INDEX records_object ON records(object_id, updated_at DESC, id DESC);
+  CREATE INDEX records_company ON records(company_id);
+  CREATE INDEX records_person ON records(person_id);
+  CREATE INDEX records_deal ON records(deal_id);
+
+  -- Tasks may now belong to custom-object records: widen the CHECK by rebuilding the table.
+  CREATE TABLE tasks_new (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    notes TEXT,
+    due_at INTEGER,
+    done_at INTEGER,
+    assignee_id TEXT,
+    related_type TEXT CHECK (related_type IN ('people', 'companies', 'deals', 'records')),
+    related_id TEXT,
+    created_by TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    deleted_at INTEGER
+  );
+  INSERT INTO tasks_new (id, title, notes, due_at, done_at, assignee_id, related_type, related_id, created_by, created_at, updated_at, version, deleted_at)
+    SELECT id, title, notes, due_at, done_at, assignee_id, related_type, related_id, created_by, created_at, updated_at, version, deleted_at FROM tasks;
+  DROP TABLE tasks;
+  ALTER TABLE tasks_new RENAME TO tasks;
+  CREATE INDEX tasks_open ON tasks(assignee_id, done_at, due_at);
+  CREATE INDEX tasks_related ON tasks(related_type, related_id);
+  `,
 ];

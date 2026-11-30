@@ -2,10 +2,10 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type FormEvent, useEffect, useState } from "react";
 import { api, ApiError, type Page, type Rec } from "../lib/api";
 import { fromDateInput, personName, TYPE_LABEL } from "../lib/format";
-import { useMembers, usePipelines } from "../lib/hooks";
+import { useMembers, useObjects, usePipelines } from "../lib/hooks";
 import { Button, Dialog, Field, Input, Select, Textarea, useToast } from "./ui";
 
-export type CreateType = "people" | "companies" | "deals" | "tasks";
+export type CreateType = "people" | "companies" | "deals" | "tasks" | "records";
 
 /** Search-as-you-type picker for linking a record (company, person). */
 export function RecordPicker({
@@ -16,7 +16,7 @@ export function RecordPicker({
   id,
 }: {
   wid: string;
-  type: "people" | "companies";
+  type: "people" | "companies" | "deals";
   value: string | null;
   onChange: (id: string | null) => void;
   id?: string;
@@ -67,6 +67,8 @@ export function CreateDialog({
   const toast = useToast();
   const pipelines = usePipelines(wid);
   const members = useMembers(wid);
+  const objects = useObjects(wid);
+  const objectDef = type === "records" ? objects.data?.find((o) => o.id === values.object_id) : undefined;
 
   useEffect(() => {
     if (state) {
@@ -115,7 +117,7 @@ export function CreateDialog({
   const pipeline = pipelines.data?.find((p) => p.id === values.pipeline_id) ?? pipelines.data?.[0];
 
   return (
-    <Dialog open={!!state} onClose={onClose} title={`New ${TYPE_LABEL[type].one.toLowerCase()}`}>
+    <Dialog open={!!state} onClose={onClose} title={`New ${(objectDef?.singular ?? TYPE_LABEL[type].one).toLowerCase()}`}>
       <form onSubmit={submit} className="space-y-3" noValidate>
         {type === "people" && (
           <>
@@ -194,6 +196,28 @@ export function CreateDialog({
             <Field label="Primary contact" error={errors.person_id}>
               {(p) => <RecordPicker id={p.id} wid={wid} type="people" value={(values.person_id as string) ?? null} onChange={set("person_id")} />}
             </Field>
+          </>
+        )}
+        {type === "records" && (
+          <>
+            <Field label="Name" error={errors.name}>
+              {(p) => <Input {...p} autoFocus required {...text("name")} />}
+            </Field>
+            {!!objectDef?.link_companies && (
+              <Field label="Company" error={errors.company_id}>
+                {(p) => <RecordPicker id={p.id} wid={wid} type="companies" value={(values.company_id as string) ?? null} onChange={set("company_id")} />}
+              </Field>
+            )}
+            {!!objectDef?.link_people && (
+              <Field label="Person" error={errors.person_id}>
+                {(p) => <RecordPicker id={p.id} wid={wid} type="people" value={(values.person_id as string) ?? null} onChange={set("person_id")} />}
+              </Field>
+            )}
+            {!!objectDef?.link_deals && (
+              <Field label="Deal" error={errors.deal_id}>
+                {(p) => <RecordPicker id={p.id} wid={wid} type="deals" value={(values.deal_id as string) ?? null} onChange={set("deal_id")} />}
+              </Field>
+            )}
           </>
         )}
         {type === "tasks" && (

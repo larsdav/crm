@@ -199,6 +199,8 @@ const BASE = process.env.E2E_BASE || "http://localhost:5173";
     await page.getByRole("button", { name: "Create" }).click();
     await page2.getByRole("link", { name: "Livewire" }).waitFor({ timeout: 5000 });
     await ctx2.close();
+    // The second window pushed this page to the background, where Chromium pauses painting and throttles timers.
+    await page.bringToFront();
   });
   await step("privacy: erase a person by typing their name", async () => {
     await page.getByRole("link", { name: "People" }).click();
@@ -239,6 +241,44 @@ const BASE = process.env.E2E_BASE || "http://localhost:5173";
     await card.getByText("1 added", { exact: false }).first().waitFor();
     await page.getByRole("link", { name: "Deals" }).first().click();
     await page.getByRole("region", { name: /Appointment Scheduled, 1 deals/ }).waitFor();
+  });
+  await step("custom object: define, add a record linked to a company, see it on the company", async () => {
+    await page.getByRole("link", { name: "Settings" }).click();
+    const card = page.locator("section", { has: page.getByRole("heading", { name: "Custom objects" }) });
+    await card.getByLabel("Name (one)").fill("Project");
+    await card.getByRole("button", { name: "Add object" }).click();
+    await page.getByRole("heading", { name: "Projects" }).waitFor();
+    // Add a select field for projects.
+    await page.getByRole("link", { name: "Settings" }).click();
+    const fields = page.locator("section", { has: page.getByRole("heading", { name: "Custom fields" }) });
+    await fields.getByLabel("Label").fill("Phase");
+    await fields.getByLabel("Applies to").selectOption({ label: "Projects" });
+    await fields.getByLabel("Type").selectOption("select");
+    await fields.getByLabel("Options (comma-separated)").fill("Scoping, Build, Live");
+    await fields.getByRole("button", { name: "Add field" }).click();
+    await fields.getByText("Phase").waitFor();
+    await page.getByRole("link", { name: "Projects" }).click();
+    await page.getByRole("button", { name: "New project" }).click();
+    await page.getByLabel("Name", { exact: true }).fill("Globex rollout");
+    await page.getByRole("dialog").getByPlaceholder("Search companies…").fill("Globex");
+    await page.getByRole("dialog").getByLabel("Select company").selectOption({ label: "Globex Corporation" });
+    await page.getByRole("button", { name: "Create" }).click();
+    await page.getByRole("heading", { name: "Globex rollout" }).waitFor();
+    await page.getByRole("button", { name: "Edit Phase" }).click();
+    await page.getByLabel("Phase").selectOption("Build");
+    await page.getByRole("button", { name: "Edit Phase" }).getByText("Build").waitFor();
+    await page.getByLabel("Log a note").fill("Kickoff booked for Monday.");
+    await page.getByRole("button", { name: "Log note" }).click();
+    await page.getByRole("article").filter({ hasText: "Kickoff booked" }).waitFor();
+    await page.screenshot({ path: `${OUT}/07-custom-record.png` });
+    await page.getByRole("link", { name: "Globex Corporation" }).click();
+    await page.getByRole("heading", { name: "Globex Corporation" }).waitFor();
+    await page.getByRole("link", { name: "Globex rollout" }).waitFor();
+    await page.screenshot({ path: `${OUT}/08-company-related-projects.png` });
+    await page.getByRole("link", { name: "Projects" }).click();
+    await page.getByRole("link", { name: /Globex rollout/ }).waitFor();
+    await page.getByText("Build").first().waitFor();
+    await page.screenshot({ path: `${OUT}/09-projects-list.png` });
   });
   await step("mobile layout", async () => {
     await page.setViewportSize({ width: 390, height: 844 });

@@ -4,7 +4,7 @@
  */
 import { z } from "zod";
 
-export const OBJECT_TYPES = ["people", "companies", "deals", "tasks"] as const;
+export const OBJECT_TYPES = ["people", "companies", "deals", "tasks", "records"] as const;
 export type ObjectType = (typeof OBJECT_TYPES)[number];
 export const objectTypeSchema = z.enum(OBJECT_TYPES);
 
@@ -94,8 +94,19 @@ export const taskInput = z.object({
   due_at: z.number().int().nullable().optional(),
   done: z.boolean().optional(),
   assignee_id: optionalId,
-  related_type: z.enum(["people", "companies", "deals"]).nullable().optional(),
+  related_type: z.enum(["people", "companies", "deals", "records"]).nullable().optional(),
   related_id: optionalId,
+});
+
+/** A record of a custom object type ("Projects", "Contracts", …). */
+export const recordInput = z.object({
+  object_id: id,
+  name: trimmed(200).min(1, "Name is required"),
+  company_id: optionalId,
+  person_id: optionalId,
+  deal_id: optionalId,
+  owner_id: optionalId,
+  custom: customValuesSchema,
 });
 
 export const inputSchemas = {
@@ -103,7 +114,27 @@ export const inputSchemas = {
   companies: companyInput,
   deals: dealInput,
   tasks: taskInput,
+  records: recordInput,
 } as const;
+
+/** Workspace-defined object type. Links say which core records its records can point at. */
+export const objectDefInput = z.object({
+  singular: trimmed(40).min(1, "Name is required"),
+  plural: trimmed(40).min(1, "Plural name is required"),
+  icon: z.string().trim().max(8).optional().default("▣"),
+  links: z
+    .object({ companies: z.boolean().default(true), people: z.boolean().default(false), deals: z.boolean().default(false) })
+    .default({ companies: true, people: false, deals: false }),
+});
+export type ObjectDefInput = z.infer<typeof objectDefInput>;
+/** Edits: no defaults, so a rename never resets links or the icon. */
+export const objectDefPatch = z.object({
+  singular: trimmed(40).min(1).optional(),
+  plural: trimmed(40).min(1).optional(),
+  icon: z.string().trim().min(1).max(8).optional(),
+  links: z.object({ companies: z.boolean().optional(), people: z.boolean().optional(), deals: z.boolean().optional() }).optional(),
+});
+export const MAX_OBJECT_DEFS = 20;
 
 export type PersonInput = z.infer<typeof personInput>;
 export type CompanyInput = z.infer<typeof companyInput>;
@@ -111,7 +142,7 @@ export type DealInput = z.infer<typeof dealInput>;
 export type TaskInput = z.infer<typeof taskInput>;
 
 export const noteInput = z.object({
-  target_type: z.enum(["people", "companies", "deals"]),
+  target_type: z.enum(["people", "companies", "deals", "records"]),
   target_id: id,
   body: trimmed(20000).min(1, "Note can't be empty"),
   type: z.enum(["note", "call", "meeting"]).default("note"),
@@ -125,6 +156,7 @@ export const listQuery = z.object({
   company_id: id.optional(),
   pipeline_id: id.optional(),
   stage_id: id.optional(),
+  object_id: id.optional(),
   status: z.enum(["open", "done", "all"]).optional(),
   sort: z.enum(["updated_desc", "created_desc", "name_asc", "close_date_asc", "due_asc"]).optional(),
 });
@@ -132,7 +164,8 @@ export type ListQuery = z.infer<typeof listQuery>;
 
 export const FIELD_TYPES = ["text", "number", "date", "select", "checkbox", "url"] as const;
 export const fieldDefInput = z.object({
-  object_type: z.enum(["people", "companies", "deals"]),
+  /** A core type, or a custom object's id. */
+  object_type: z.union([z.enum(["people", "companies", "deals"]), id]),
   label: trimmed(80).min(1),
   type: z.enum(FIELD_TYPES),
   options: z.array(trimmed(80).min(1)).max(100).optional(),
@@ -166,7 +199,7 @@ export const profileInput = z.object({ name: trimmed(120).min(1) });
 /** Live-update message pushed from the workspace Durable Object to browsers. */
 export interface ChangeEvent {
   type: "change";
-  object_type: ObjectType | "activities" | "pipelines" | "fields";
+  object_type: ObjectType | "activities" | "pipelines" | "fields" | "objects";
   id: string | null;
   op: "create" | "update" | "delete" | "restore";
   actor_id: string | null;
@@ -190,6 +223,7 @@ export const WEBHOOK_EVENTS = [
   "companies.created", "companies.updated", "companies.deleted", "companies.merged",
   "deals.created", "deals.updated", "deals.deleted", "deals.stage_changed",
   "tasks.created", "tasks.updated", "tasks.deleted",
+  "records.created", "records.updated", "records.deleted",
   "activities.created",
 ] as const;
 

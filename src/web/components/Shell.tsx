@@ -3,7 +3,7 @@ import { Link, Navigate, Outlet, useNavigate, useParams } from "@tanstack/react-
 import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import type { Role } from "../lib/api";
 import { api } from "../lib/api";
-import { useHotkey, useLiveUpdates, useMe } from "../lib/hooks";
+import { useHotkey, useLiveUpdates, useMe, useObjects } from "../lib/hooks";
 import { FullPageSpinner } from "../routes/Auth";
 import { CreateDialog, type CreateType } from "./RecordForms";
 import { Button, cx } from "./ui";
@@ -50,6 +50,7 @@ export function Shell() {
   const [navOpen, setNavOpen] = useState(false);
 
   useLiveUpdates(wid);
+  const objects = useObjects(wid);
   useEffect(() => localStorage.setItem("last-workspace", wid), [wid]);
   useHotkey(isPalette, () => setPalette(true));
   useHotkey(isCreate, () => setCreate({ type: "people" }));
@@ -139,6 +140,25 @@ export function Shell() {
                 {n.label}
               </Link>
             ))}
+            {objects.data?.length ? (
+              <>
+                <p className="px-2 pb-1 pt-3 text-xs font-medium uppercase tracking-wide text-muted">Custom</p>
+                {objects.data.map((o) => (
+                  <Link
+                    key={o.id}
+                    to="/w/$wid/o/$oid"
+                    params={{ wid, oid: o.id }}
+                    onClick={() => setNavOpen(false)}
+                    className="flex items-center gap-2 rounded-md px-2 py-1.5 text-sm text-muted hover:bg-surface-2 hover:text-fg [&.active]:bg-accent-soft [&.active]:font-medium [&.active]:text-accent"
+                  >
+                    <span aria-hidden className="w-4 text-center">
+                      {o.icon}
+                    </span>
+                    <span className="truncate">{o.plural}</span>
+                  </Link>
+                ))}
+              </>
+            ) : null}
           </nav>
           <div className="border-t border-border p-3 text-xs text-muted">
             <p className="truncate" title={me.data!.user.email}>

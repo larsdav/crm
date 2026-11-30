@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef } from "react";
-import { api, type FieldDef, type Me, type Member, type Pipeline } from "./api";
+import { api, type FieldDef, type Me, type Member, type ObjectDef, type Pipeline } from "./api";
 
 export const useMe = () => useQuery({ queryKey: ["me"], queryFn: () => api<Me>("/me"), staleTime: 60_000, retry: false });
 
@@ -15,6 +15,13 @@ export const useFields = (wid: string) =>
   useQuery({
     queryKey: ["w", wid, "fields"],
     queryFn: () => api<{ items: FieldDef[] }>(`/w/${wid}/fields`).then((r) => r.items),
+    staleTime: 5 * 60_000,
+  });
+
+export const useObjects = (wid: string) =>
+  useQuery({
+    queryKey: ["w", wid, "objects"],
+    queryFn: () => api<{ items: ObjectDef[] }>(`/w/${wid}/objects`).then((r) => r.items),
     staleTime: 5 * 60_000,
   });
 

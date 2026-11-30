@@ -28,6 +28,8 @@ beforeAll(async () => {
   }
   await api(w("/deals"), { body: { name: "Backed-up deal", amount_minor: 990000, company_id: co.json.id }, session: owner });
   await api(w("/fields"), { body: { object_type: "deals", label: "Region", type: "text" }, session: owner });
+  const obj = await api(w("/objects"), { body: { singular: "Contract", plural: "Contracts" }, session: owner });
+  await api(w("/records"), { body: { object_id: obj.json.id, name: "Backup MSA", company_id: co.json.id }, session: owner });
 });
 
 describe("export paging", () => {
@@ -104,7 +106,10 @@ describe("backups and restore drill", () => {
     expect(done.status).toBe("done");
 
     const count = async (ws: string, type: string) => (await api(`/w/${ws}/${type}?limit=200`, { session: owner })).json.items.length;
-    for (const type of ["people", "companies", "deals"]) expect(await count(target, type)).toBe(await count(wid, type));
+    for (const type of ["people", "companies", "deals", "records"]) expect(await count(target, type)).toBe(await count(wid, type));
+    // Custom objects and their records come back, searchable.
+    expect((await api(`/w/${target}/objects`, { session: owner })).json.items.map((o: any) => o.plural)).toEqual(["Contracts"]);
+    expect((await api(`/w/${target}/search?q=msa`, { session: owner })).json.items[0].title).toBe("Backup MSA");
     // Pipelines were restored, not re-seeded (no duplicates).
     const pipes = (await api(`/w/${target}/pipelines`, { session: owner })).json.items;
     expect(pipes).toHaveLength(1);
