@@ -23,6 +23,18 @@ A fast, keyboard-first CRM for sales teams, built entirely on Cloudflare's devel
 - **Duplicates**: same-name people at the same company and same-name companies are grouped; merging moves deals, tasks and timeline over and fills empty fields.
 - **Send email from the CRM**: from a person's page. It's logged to their timeline, company and open deals, and replies go to the rep's inbox.
 
+## Phase 3 (built)
+
+- **Deal health**: explainable rules, no AI. Flags past close date, gone quiet (14+ days), no next step, a single contact, and stuck in stage (30+ days). Shown on the board, the deal page, the dashboard and over MCP.
+- **Catch me up**: an AI summary of any person, company or deal (Workers AI `llama-3.3-70b-instruct-fp8-fast`, JSON output). Cached until the record or its timeline changes.
+- **Suggestions from email**: captured emails are mined for job titles, phone numbers (from signatures) and follow-ups the rep committed to. These become suggestions you accept or dismiss. Only empty fields are suggested, and only for people actually on the email.
+- **Semantic search**: notes and emails are embedded (`bge-base-en-v1.5` → Vectorize `crm-activities`, filtered per workspace) and merged with keyword search, so "pricing concerns" finds "too expensive".
+- **Dashboard**: pipeline by stage, 6-month weighted forecast, wins by month, win rate and sales cycle, activity, and deals needing attention. Charts have hover tooltips and a table view.
+- **MCP server** at `/api/w/<workspace_id>/mcp` (Streamable HTTP, API-key auth) so Claude and other agents can search, read and update the CRM. Read-only keys get read-only tools.
+- AI calls go through **AI Gateway** `crm` (caching, logs, 300 requests/min) and are rate-limited per user (`RL_AI`, 30/min). Without the AI bindings, every AI feature switches off and the rest of the CRM is unaffected.
+
+Runtime settings: `limits.cpu_ms = 10000` (runaway-cost guard; normal requests use well under 50 ms) and Smart Placement.
+
 How events flow: every change writes an event row in the same transaction as the change (outbox). A Durable Object alarm drains new events, fans webhook deliveries out to a **Queue**, and runs or schedules automations. Delivery is at-least-once.
 
 ## Architecture
@@ -74,6 +86,7 @@ npm test          # Worker integration tests (real D1, Durable Objects, R2 in wo
 npm run typecheck
 npm run preview   # production build served locally on :4173
 npm run e2e       # browser smoke test against the preview (needs Playwright)
+CRM_LOCAL_ONLY=1 npm run preview   # fully offline preview: no remote AI/Vectorize bindings
 ```
 
 ## Deploy
