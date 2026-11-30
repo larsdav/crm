@@ -51,6 +51,14 @@ const dashboard = createRoute({
   path: "/dashboard",
   component: lazyRouteComponent(() => import("./routes/Dashboard"), "DashboardPage"),
 });
+const reports = createRoute({
+  getParentRoute: () => wsRoute,
+  path: "/reports",
+  validateSearch: (s: Record<string, unknown>): { report?: string } => ({
+    report: typeof s.report === "string" && /^[0-9A-HJKMNP-TV-Z]{26}$/.test(s.report) ? s.report : undefined,
+  }),
+  component: lazyRouteComponent(() => import("./routes/Reports"), "ReportsPage"),
+});
 const settings = createRoute({
   getParentRoute: () => wsRoute,
   path: "/settings",
@@ -73,7 +81,7 @@ const routeTree = root.addChildren([
   verify,
   invite,
   onboarding,
-  wsRoute.addChildren([today, people, companies, deals, tasks, dashboard, settings, objectList, record]),
+  wsRoute.addChildren([today, people, companies, deals, tasks, dashboard, reports, settings, objectList, record]),
 ]);
 
 export const router = createRouter({ routeTree, defaultPreload: "intent" });

@@ -280,6 +280,32 @@ const BASE = process.env.E2E_BASE || "http://localhost:5173";
     await page.getByText("Build").first().waitFor();
     await page.screenshot({ path: `${OUT}/09-projects-list.png` });
   });
+  await step("reports: build, filter, save and reopen", async () => {
+    await page.getByRole("link", { name: "Reports" }).click();
+    await page.getByText("Number of deals, by stage.").waitFor();
+    // Default report: deals by stage, as horizontal bars.
+    await page.getByRole("listitem", { name: /^Proposal: / }).waitFor();
+    await page.getByLabel("Show").selectOption("sum");
+    await page.getByLabel("Group by").selectOption({ label: "Owner" });
+    await page.getByRole("button", { name: "+ Add filter" }).click();
+    await page.getByLabel("Filter field").selectOption({ label: "Status" });
+    await page.getByLabel("Value").selectOption("open");
+    await page.getByText("Total amount of deals, by owner, where status is open.").waitFor();
+    await page.getByText("USD only").waitFor();
+    await page.screenshot({ path: `${OUT}/10-report.png` });
+    await page.getByLabel("Report name").fill("Open pipeline by owner");
+    await page.getByRole("button", { name: "Save report" }).click();
+    await page.getByRole("complementary", { name: "Saved reports" }).getByRole("button", { name: "Open pipeline by owner" }).waitFor();
+    // A new report resets; reopening the saved one restores its settings.
+    await page.getByRole("button", { name: "New report" }).click();
+    await page.getByText("Number of deals, by stage.").waitFor();
+    await page.getByRole("button", { name: "Open pipeline by owner" }).click();
+    await page.getByText("Total amount of deals, by owner, where status is open.").waitFor();
+    // Time series uses the column chart with a table view.
+    await page.getByLabel("Group by").selectOption({ label: "Created" });
+    await page.getByRole("button", { name: "Table" }).click();
+    await page.getByRole("columnheader", { name: "Month" }).waitFor();
+  });
   await step("mobile layout", async () => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.getByRole("button", { name: "Open navigation" }).click();

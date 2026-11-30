@@ -11,6 +11,7 @@ import { intel } from "./routes/intel";
 import { data } from "./routes/data";
 import { account, privacy } from "./routes/privacy";
 import { importer } from "./routes/importer";
+import { reports } from "./routes/reports";
 import { mcp } from "./routes/mcp";
 import { sha256 } from "./lib/util";
 import { workspaceAdmin, workspaces } from "./routes/workspaces";
@@ -107,6 +108,7 @@ app.route("/w/:wid", intel);
 app.route("/w/:wid", data);
 app.route("/w/:wid", privacy);
 app.route("/w/:wid", importer);
+app.route("/w/:wid", reports);
 app.route("/w/:wid", crm);
 
 app.notFound(() => problem(new AppError("not_found", "Not found")));

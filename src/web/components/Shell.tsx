@@ -37,6 +37,7 @@ const NAV = [
   { to: "/w/$wid/deals", label: "Deals", icon: "◆" },
   { to: "/w/$wid/tasks", label: "Tasks", icon: "✓" },
   { to: "/w/$wid/dashboard", label: "Dashboard", icon: "▤" },
+  { to: "/w/$wid/reports", label: "Reports", icon: "▦" },
   { to: "/w/$wid/settings", label: "Settings", icon: "⚙" },
 ] as const;
 

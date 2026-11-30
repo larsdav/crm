@@ -199,7 +199,7 @@ export const profileInput = z.object({ name: trimmed(120).min(1) });
 /** Live-update message pushed from the workspace Durable Object to browsers. */
 export interface ChangeEvent {
   type: "change";
-  object_type: ObjectType | "activities" | "pipelines" | "fields" | "objects";
+  object_type: ObjectType | "activities" | "pipelines" | "fields" | "objects" | "reports";
   id: string | null;
   op: "create" | "update" | "delete" | "restore";
   actor_id: string | null;

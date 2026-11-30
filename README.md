@@ -140,6 +140,13 @@ npm run deploy
   - search, live updates, the REST API (`/api/w/<id>/records?object_id=…`), MCP tools (`list_custom_objects`, `list_records`), webhooks (`records.*`), and exports, backups and restores.
 
   Up to 20 objects per workspace and 100 fields per object. Deleting an object hides it and its records (they remain in backups).
+- **Reports**: ask in plain English ("won revenue by owner this quarter") or build a report by hand.
+  - You can count, total, average, or take the lowest or highest of any field.
+  - Reports cover deals, people, companies, tasks, activities and custom objects, including custom fields.
+  - Results can be grouped (by stage, owner, or per day/week/month/quarter/year) and filtered, with date presets.
+  - Every report is shown as a sentence, so you can check exactly what was counted. Reports can be saved and shared with the workspace.
+  - **Safety:** the AI only fills in a report description. The server checks it against a fixed list of fields and builds parameterized SQL, so neither the AI nor the user ever writes SQL. Money is never added across currencies. Agents can run the same reports over MCP (`report_fields`, `run_report`).
+  - Tested against the real model: revenue questions always get a "won" filter, and a time bucket on a non-date field is dropped.
 
 ## Sign-in methods
 

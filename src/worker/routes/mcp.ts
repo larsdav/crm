@@ -13,6 +13,7 @@ import { z } from "zod";
 import { companyInput, dealInput, personInput } from "../../shared/schema";
 import { dealSignals } from "../../shared/health";
 import { type AppEnv, type Ctx, workspaceStub } from "../lib/context";
+import { reportSpec } from "../../shared/reports";
 import { AppError, fromUnknown } from "../lib/errors";
 import { hybridSearch } from "../lib/search";
 
@@ -75,6 +76,23 @@ const TOOLS: Record<string, Tool> = {
       limit: z.number().int().min(1).max(50).default(20),
     }),
     run: async (c, a) => ((await stub(c).list(a.type, { q: a.query, status: a.status, limit: a.limit, object_id: a.object_id })) as unknown as { items: Record<string, unknown>[] }).items.map(slim),
+  },
+  run_report: {
+    description:
+      "Run a report: count, sum, average, min or max of a field over deals, people, companies, tasks, activities or custom-object records, optionally grouped (e.g. by stage, owner, or created_at per month) and filtered. Money is in minor units of the returned currency. Example: {\"object\":\"deals\",\"measure\":{\"fn\":\"sum\",\"field\":\"amount\"},\"group_by\":{\"field\":\"stage\"},\"filters\":[{\"field\":\"status\",\"op\":\"eq\",\"value\":\"open\"}]}. Call report_fields first to see the fields.",
+    input: reportSpec,
+    run: async (c, a) => stub(c).runReport(a, c.get("user").id),
+  },
+  report_fields: {
+    description: "List the objects and fields that run_report can use, with their types and known values.",
+    input: z.object({}),
+    run: async (c) =>
+      ((await stub(c).reportCatalog()) as unknown as { catalog: { key: string; object_id?: string; label: string; fields: { key: string; type: string; values?: string[] }[] }[] }).catalog.map((o) => ({
+        object: o.key,
+        object_id: o.object_id,
+        label: o.label,
+        fields: o.fields.map((f) => ({ key: f.key, type: f.type, values: f.values })),
+      })),
   },
   pipeline_overview: {
     description: "Pipeline totals by stage, 6-month weighted forecast, 90-day win rate, and open deals with health warnings.",

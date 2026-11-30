@@ -20,6 +20,7 @@ export function BarChart({
   data,
   series,
   xKey,
+  xLabel,
   format,
   height = 180,
 }: {
@@ -27,6 +28,8 @@ export function BarChart({
   data: Record<string, unknown>[];
   series: Series[];
   xKey: string;
+  /** Header for the x column in table view. */
+  xLabel?: string;
   format: (v: number) => string;
   height?: number;
 }) {
@@ -64,7 +67,7 @@ export function BarChart({
         <table className="w-full text-sm">
           <thead>
             <tr className="text-left text-xs text-muted">
-              <th className="py-1 font-medium">{xKey === "month" ? "Month" : xKey === "day" ? "Day" : "Stage"}</th>
+              <th className="py-1 font-medium">{xLabel ?? (xKey === "month" ? "Month" : xKey === "day" ? "Day" : "Stage")}</th>
               {series.map((s) => (
                 <th key={s.key} className="py-1 text-right font-medium">
                   {s.label}

@@ -313,4 +313,14 @@ export const TENANT_MIGRATIONS: string[] = [
   CREATE INDEX tasks_open ON tasks(assignee_id, done_at, due_at);
   CREATE INDEX tasks_related ON tasks(related_type, related_id);
   `,
+  /* 7: saved reports */ `
+  CREATE TABLE reports (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    spec TEXT NOT NULL,
+    created_by TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  `,
 ];

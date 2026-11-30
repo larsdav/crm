@@ -26,6 +26,8 @@ import { DAY, randomToken, ulid } from "../lib/util";
 import type { QueueMessage, WebhookEvent } from "../queue";
 import { aiEnabled } from "../ai";
 import { TENANT_MIGRATIONS } from "./tenant-schema";
+import { buildCatalog, type ReportObjectInfo, type ReportSpec } from "../../shared/reports";
+import { compileReport } from "../reports";
 import { MAX_OBJECT_DEFS, type objectDefPatch } from "../../shared/schema";
 import type { z } from "zod";
 
@@ -49,6 +51,7 @@ export const EXPORT_TABLES: Record<string, string[]> = {
   object_defs: ["id"],
   records: ["id"],
   automations: ["id"],
+  reports: ["id"],
   events: ["seq"],
 };
 
@@ -1485,6 +1488,80 @@ export class WorkspaceDO extends DurableObject<Env> {
     });
     this.broadcast({ type: "change", object_type: "activities", id, op: "create", actor_id: actor.id });
     return parseRow(this.sql.exec(`SELECT * FROM activities WHERE id = ?`, id).one());
+  }
+
+  // ---------------------------------------------------------------- reports
+
+  /** Everything a report can use: objects, fields (with stage names), and the currencies in use. */
+  async reportCatalog(): Promise<{ catalog: ReportObjectInfo[]; currencies: string[] }> {
+    const catalog = buildCatalog({
+      fieldDefs: this.rows(`SELECT object_type, key, label, type, options FROM field_defs ORDER BY position`) as never,
+      objects: this.rows(`SELECT id, plural FROM object_defs WHERE deleted_at IS NULL ORDER BY position`) as never,
+    });
+    const deals = catalog.find((o) => o.key === "deals")!;
+    const stage = deals.fields.find((f) => f.key === "stage")!;
+    stage.values = [...new Set(this.rows(`SELECT s.name FROM stages s JOIN pipelines p ON p.id = s.pipeline_id ORDER BY p.position, s.position`).map((r) => r.name as string))];
+    deals.fields.find((f) => f.key === "pipeline")!.values = this.rows(`SELECT name FROM pipelines ORDER BY position`).map((r) => r.name as string);
+    const currencies = this.rows(`SELECT currency FROM deals WHERE deleted_at IS NULL GROUP BY currency ORDER BY count(*) DESC`).map((r) => r.currency as string);
+    return { catalog, currencies };
+  }
+
+  async runReport(spec: ReportSpec, userId: string, now = Date.now()): Promise<Values> {
+    const { catalog, currencies } = await this.reportCatalog();
+    let compiled;
+    try {
+      compiled = compileReport(spec, catalog, { now, userId, defaultCurrency: currencies[0] ?? "USD" });
+    } catch (err) {
+      throw new AppError("validation", (err as Error).message);
+    }
+    const total = this.sql.exec(compiled.total.sql, ...compiled.total.args).one();
+    let rows: Values[] = [];
+    let truncated = false;
+    if (compiled.grouped) {
+      rows = this.sql.exec(compiled.grouped.sql, ...compiled.grouped.args).toArray().map((r) => ({ label: r.label, value: r.value ?? 0, count: r.n }));
+      truncated = rows.length > spec.limit;
+      rows = rows.slice(0, spec.limit);
+    }
+    return {
+      rows,
+      total: { value: total.value ?? 0, count: total.n },
+      truncated,
+      value_type: compiled.value_type,
+      label_type: compiled.label_type,
+      currency: compiled.currency,
+      currencies,
+    };
+  }
+
+  async listReports(): Promise<Values[]> {
+    return this.rows(`SELECT * FROM reports ORDER BY lower(name)`).map((r) => ({ ...r, spec: JSON.parse(r.spec as string) }));
+  }
+
+  async saveReport(input: { name: string; spec: ReportSpec }, actor: Actor, id?: string): Promise<Values> {
+    const now = Date.now();
+    const rid = id ?? ulid();
+    if (id) {
+      const res = this.sql.exec(`UPDATE reports SET name = ?, spec = ?, updated_at = ? WHERE id = ?`, input.name, JSON.stringify(input.spec), now, id);
+      if (res.rowsWritten === 0) throw new AppError("not_found", "Report not found");
+    } else {
+      if ((this.sql.exec(`SELECT count(*) AS n FROM reports`).one().n as number) >= 500) throw new AppError("validation", "Up to 500 saved reports per workspace");
+      this.sql.exec(
+        `INSERT INTO reports (id, name, spec, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`,
+        rid, input.name, JSON.stringify(input.spec), actor.id, now, now,
+      );
+    }
+    this.broadcast({ type: "change", object_type: "reports", id: rid, op: id ? "update" : "create", actor_id: actor.id });
+    return (await this.listReports()).find((r) => r.id === rid)!;
+  }
+
+  async getReport(id: string): Promise<Values | null> {
+    const r = this.rows(`SELECT * FROM reports WHERE id = ?`, id)[0];
+    return r ? { ...r, spec: JSON.parse(r.spec as string) } : null;
+  }
+
+  async deleteReport(id: string, actor: Actor): Promise<void> {
+    if (this.sql.exec(`DELETE FROM reports WHERE id = ?`, id).rowsWritten === 0) throw new AppError("not_found", "Report not found");
+    this.broadcast({ type: "change", object_type: "reports", id, op: "delete", actor_id: actor.id });
   }
 
   // ---------------------------------------------------------------- Phase 3: intelligence
