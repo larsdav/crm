@@ -1,10 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useNavigate } from "@tanstack/react-router";
-import { type FormEvent, useEffect, useState } from "react";
+import { useNavigate, useSearch } from "@tanstack/react-router";
+import { type FormEvent, Fragment, type KeyboardEvent, type ReactNode, useEffect, useRef, useState } from "react";
 import { useWorkspace } from "../components/Shell";
-import { Badge, Button, Card, Field, FieldAction, Input, QueryError, Select, SkeletonList, TypeToConfirm, useConfirm, useCopy, useToast } from "../components/ui";
+import { Badge, Button, Card, cx, Field, FieldAction, Input, QueryError, Select, SkeletonList, Spinner, TypeToConfirm, useConfirm, useCopy, useToast } from "../components/ui";
 import { api, ApiError, type FieldDef } from "../lib/api";
-import { guessField, IMPORT_FIELDS, parseCsv } from "../lib/csv";
+import { guessField, IMPORT_FIELDS } from "../lib/csv";
+import { parseCsvFile } from "../lib/parseCsvFile";
 import { TYPE_LABEL } from "../lib/format";
 import { invalidateConfig, invalidateRecords, useFields, useMe, useMembers, useObjects } from "../lib/hooks";
 import type { ObjectDef } from "../lib/api";
@@ -14,29 +15,132 @@ import { ProductsCard, QuoteSettingsCard } from "./QuoteSettings";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+interface Section {
+  id: string;
+  label: string;
+  /** Cards in this section the current role can see; a section with none is hidden. */
+  cards: { key: string; show: boolean; el: () => ReactNode }[];
+}
+
+/**
+ * Settings is split into sections, one open at a time (kept in the URL as ?section=…), so
+ * opening Settings only loads what that section's cards need.
+ */
 export function SettingsPage() {
   const { isAdmin, canEdit, role } = useWorkspace();
+  const { section: requested } = useSearch({ from: "/w/$wid/settings" });
+  const navigate = useNavigate({ from: "/w/$wid/settings" });
+  const owner = role === "owner";
+  const sections: Section[] = [
+    { id: "workspace", label: "Workspace", cards: [{ key: "workspace", show: isAdmin, el: () => <WorkspaceSettings /> }] },
+    { id: "people", label: "People & access", cards: [{ key: "members", show: true, el: () => <Members /> }] },
+    {
+      id: "data",
+      label: "Data",
+      cards: [
+        { key: "import", show: canEdit, el: () => <Import /> },
+        { key: "switch", show: canEdit, el: () => <SwitchCrm /> },
+        { key: "duplicates", show: canEdit, el: () => <Duplicates /> },
+        { key: "export", show: isAdmin, el: () => <Export /> },
+        { key: "backups", show: owner, el: () => <Backups /> },
+        { key: "rewind", show: owner, el: () => <Rewind /> },
+      ],
+    },
+    {
+      id: "customise",
+      label: "Customise",
+      cards: [
+        { key: "objects", show: isAdmin, el: () => <CustomObjects /> },
+        { key: "fields", show: isAdmin, el: () => <CustomFields /> },
+        { key: "automations", show: canEdit, el: () => <Automations /> },
+        { key: "quotes", show: isAdmin, el: () => <QuoteSettingsCard /> },
+        { key: "products", show: isAdmin, el: () => <ProductsCard /> },
+      ],
+    },
+    {
+      id: "integrations",
+      label: "Integrations",
+      cards: [
+        { key: "email", show: true, el: () => <EmailCapture /> },
+        { key: "api-keys", show: isAdmin, el: () => <ApiKeys /> },
+        { key: "webhooks", show: isAdmin, el: () => <Webhooks /> },
+      ],
+    },
+    {
+      id: "account",
+      label: "Your account",
+      cards: [
+        { key: "account", show: true, el: () => <Account /> },
+        { key: "passkeys", show: true, el: () => <Passkeys /> },
+      ],
+    },
+  ].filter((x) => x.cards.some((c) => c.show));
+  const active = sections.find((x) => x.id === requested) ?? sections[0];
+  const tabs = useRef<(HTMLButtonElement | null)[]>([]);
+  const activeIndex = sections.indexOf(active);
+  // On phones the tabs are a sideways-scrolling row: keep the open one in view (e.g. after following a link).
+  useEffect(() => {
+    tabs.current[activeIndex]?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [activeIndex]);
+  const open = (id: string, focus?: number) => {
+    navigate({ search: { section: id }, replace: true });
+    if (focus !== undefined) tabs.current[focus]?.focus();
+  };
+  // Arrow keys move between tabs (and open them), as screen-reader users expect of a tab list.
+  const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    const i = activeIndex;
+    const next =
+      e.key === "ArrowDown" || e.key === "ArrowRight" ? (i + 1) % sections.length
+      : e.key === "ArrowUp" || e.key === "ArrowLeft" ? (i - 1 + sections.length) % sections.length
+      : e.key === "Home" ? 0
+      : e.key === "End" ? sections.length - 1
+      : -1;
+    if (next < 0) return;
+    e.preventDefault();
+    open(sections[next].id, next);
+  };
+
   return (
-    <div className="mx-auto max-w-3xl space-y-6 p-4 md:p-8">
-      <h1 className="text-xl font-semibold">Settings</h1>
-      <EmailCapture />
-      {isAdmin && <WorkspaceSettings />}
-      <Members />
-      {isAdmin && <CustomObjects />}
-      {isAdmin && <CustomFields />}
-      {isAdmin && <QuoteSettingsCard />}
-      {isAdmin && <ProductsCard />}
-      {canEdit && <Automations />}
-      {canEdit && <Duplicates />}
-      {canEdit && <SwitchCrm />}
-      {canEdit && <Import />}
-      {isAdmin && <Export />}
-      {role === "owner" && <Backups />}
-      {role === "owner" && <Rewind />}
-      {isAdmin && <ApiKeys />}
-      {isAdmin && <Webhooks />}
-      <Passkeys />
-      <Account />
+    <div className="mx-auto max-w-5xl p-4 md:p-8">
+      <h1 className="mb-4 text-xl font-semibold">Settings</h1>
+      <div className="grid gap-6 md:grid-cols-[180px_minmax(0,1fr)]">
+        <div
+          role="tablist"
+          aria-label="Settings sections"
+          aria-orientation="vertical"
+          onKeyDown={onKeyDown}
+          // A row that scrolls sideways on phones, a column beside the content from md up.
+          className="-mx-4 flex gap-1 overflow-x-auto border-b border-border px-4 pb-2 md:mx-0 md:flex-col md:self-start md:overflow-visible md:border-0 md:p-0"
+        >
+          {sections.map((x, i) => (
+            <button
+              key={x.id}
+              ref={(el) => {
+                tabs.current[i] = el;
+              }}
+              type="button"
+              role="tab"
+              id={`settings-tab-${x.id}`}
+              aria-selected={x === active}
+              aria-controls="settings-panel"
+              tabIndex={x === active ? 0 : -1}
+              onClick={() => open(x.id)}
+              className={cx(
+                "h-9 shrink-0 whitespace-nowrap rounded-md px-3 text-left text-sm",
+                x === active ? "bg-accent-soft font-medium text-accent" : "text-muted hover:bg-surface-2 hover:text-fg",
+              )}
+            >
+              {x.label}
+            </button>
+          ))}
+        </div>
+        {/* Only the open section is mounted, so only its cards fetch anything. */}
+        <div key={active.id} role="tabpanel" id="settings-panel" aria-labelledby={`settings-tab-${active.id}`} tabIndex={-1} className="min-w-0 space-y-6 focus:outline-none">
+          {active.cards.filter((c) => c.show).map((c) => (
+            <Fragment key={c.key}>{c.el()}</Fragment>
+          ))}
+        </div>
+      </div>
     </div>
   );
 }
@@ -70,7 +174,7 @@ function EmailCapture() {
           type="checkbox"
           className="mt-0.5"
           checked={!!settings.data?.capture_replies}
-          disabled={!isAdmin || toggle.isPending || settings.isLoading}
+          disabled={!isAdmin || toggle.isPending || !settings.data}
           onChange={(e) => toggle.mutate(e.target.checked)}
         />
         <span>
@@ -81,6 +185,9 @@ function EmailCapture() {
           </span>
         </span>
       </label>
+      {settings.error && (
+        <QueryError className="mt-3" error={settings.error} retry={() => settings.refetch()} title="Couldn't load the reply capture setting" />
+      )}
     </Card>
   );
 }
@@ -583,6 +690,8 @@ function Import() {
   const [mapping, setMapping] = useState<string[]>([]);
   const [result, setResult] = useState<{ created: number; skipped: { index: number; reason: string }[] } | null>(null);
   const [fileError, setFileError] = useState<string | null>(null);
+  const [parsing, setParsing] = useState(false);
+  const picked = useRef(0);
   // Bumped to remount the file input, so the same file can be chosen again after an import.
   const [inputKey, setInputKey] = useState(0);
   const objects = useObjects(wid);
@@ -609,6 +718,8 @@ function Import() {
   const many = objectDef?.plural.toLowerCase() ?? TYPE_LABEL[type]?.many.toLowerCase() ?? "records";
 
   const onFile = async (file: File | undefined) => {
+    // Only the latest choice counts, even if an earlier, bigger file finishes parsing later.
+    const pick = ++picked.current;
     setResult(null);
     setFileError(null);
     if (!file) return setRows(null);
@@ -616,8 +727,10 @@ function Import() {
       setRows(null);
       return setFileError("That file is over 5 MB. Split it into smaller files and import them one at a time.");
     }
+    setParsing(true);
     try {
-      const parsed = parseCsv(await file.text());
+      const parsed = await parseCsvFile(file);
+      if (pick !== picked.current) return;
       if (parsed.length < 2) {
         setRows(null);
         return setFileError("That file has no rows to import. It needs a header row and at least one more row.");
@@ -625,8 +738,11 @@ function Import() {
       setRows(parsed);
       setMapping(guess(parsed[0] ?? [], type));
     } catch {
+      if (pick !== picked.current) return;
       setRows(null);
       setFileError("Couldn't read that file. Check that it's a CSV and try again.");
+    } finally {
+      if (pick === picked.current) setParsing(false);
     }
   };
 
@@ -682,10 +798,15 @@ function Import() {
         </Field>
         <div className="min-w-56 flex-1">
           <Field label="CSV file" error={fileError ?? undefined} hint="Exports from HubSpot, Pipedrive, Salesforce and spreadsheets work.">
-            {(p) => <Input key={inputKey} {...p} type="file" accept=".csv,text/csv" onChange={(e) => onFile(e.target.files?.[0])} className="py-1.5" />}
+            {(p) => <Input key={inputKey} {...p} type="file" accept=".csv,text/csv" aria-busy={parsing || undefined} onChange={(e) => onFile(e.target.files?.[0])} className="py-1.5" />}
           </Field>
         </div>
       </div>
+      {parsing && (
+        <p role="status" className="mt-3 flex items-center gap-2 text-sm text-muted">
+          <Spinner small /> Reading the file…
+        </p>
+      )}
       {rows && rows.length > 1 && (
         <div className="mt-4 space-y-3">
           <p className="text-sm text-muted">{rows.length - 1} rows found. Match your columns to CRM fields:</p>
@@ -1051,6 +1172,7 @@ function Account() {
       qc.invalidateQueries({ queryKey: ["me"] });
       toast({ message: on ? "Daily summary on" : "Daily summary off", tone: "info" });
     },
+    onError: (e) => toast({ message: e.message, tone: "error" }),
   });
   const [deleting, setDeleting] = useState(false);
   const delAccount = useMutation({

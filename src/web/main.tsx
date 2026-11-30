@@ -30,7 +30,7 @@ createRoot(document.getElementById("root")!).render(
     <QueryClientProvider client={queryClient}>
       <ToastProvider>
         <ConfirmProvider>
-          <RouterProvider router={router} />
+          <RouterProvider router={router} context={{ queryClient }} />
         </ConfirmProvider>
       </ToastProvider>
     </QueryClientProvider>

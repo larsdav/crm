@@ -1,10 +1,13 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { type FormEvent, useEffect, useMemo, useState } from "react";
+// Before the shared quote schemas are created: zod's JIT probes eval(), which the CSP forbids.
+import "../lib/zod-jitless";
 import { computeTotals, formatPct, formatQty, type QuoteStatus } from "../../shared/quotes";
 import { useWorkspace } from "../components/Shell";
-import { Badge, Button, Card, Dialog, EmptyState, Field, Input, Select, Skeleton, Textarea, useToast } from "../components/ui";
-import { api, ApiError, type Rec } from "../lib/api";
+import { Badge, Button, Card, Dialog, EmptyState, Field, Input, QueryError, Select, Skeleton, SkeletonCard, Textarea, useConfirm, useToast } from "../components/ui";
+import { api, ApiError } from "../lib/api";
+import { STATUS_LABEL, STATUS_TONE } from "./DealQuotes";
 import { date, money } from "../lib/format";
 
 export interface Product {
@@ -47,8 +50,6 @@ interface QuoteFull {
   lines: (Line & { id: string; total_minor: number })[];
 }
 
-export const STATUS_TONE: Record<QuoteStatus, "neutral" | "accent" | "success" | "danger"> = { draft: "neutral", sent: "accent", accepted: "success", declined: "danger" };
-const STATUS_LABEL: Record<QuoteStatus, string> = { draft: "Draft", sent: "Sent", accepted: "Accepted", declined: "Declined" };
 
 // Text <-> integer helpers: money in minor units, quantities in thousandths, percentages in basis points.
 const toMinor = (s: string) => Math.round(parseFloat(s || "0") * 100);
@@ -101,6 +102,7 @@ export function QuotePage() {
   const { canEdit } = useWorkspace();
   const qc = useQueryClient();
   const toast = useToast();
+  const confirm = useConfirm();
   const navigate = useNavigate();
   const key = ["w", wid, "quote", qid];
   const q = useQuery({ queryKey: key, queryFn: () => api<QuoteFull>(`/w/${wid}/quotes/${qid}`) });
@@ -164,6 +166,7 @@ export function QuotePage() {
       qc.invalidateQueries({ queryKey: ["w", wid] });
       navigate({ to: "/w/$wid/quotes/$qid", params: { wid, qid: data.id } });
     },
+    onError: (e) => toast({ message: e.message, tone: "error" }),
   });
   /** Fetch first so a rendering problem shows as a message, not a raw error page. */
   const download = useMutation({
@@ -187,8 +190,18 @@ export function QuotePage() {
     onError: (e) => toast({ message: e.message, tone: "error" }),
   });
 
-  if (q.isLoading || (q.data && !draft)) return <Skeleton className="m-6 h-96" />;
-  if (q.error || !q.data || !draft || !totals) return <div className="p-6"><EmptyState title="Quote not found">{q.error?.message}</EmptyState></div>;
+  if (q.isLoading || (q.data && !draft)) return <QuoteSkeleton />;
+  if (q.error && !q.data) {
+    // "Not found" only when the server says so; anything else is a failure you can retry.
+    return q.error instanceof ApiError && q.error.status === 404 ? (
+      <div className="p-6">
+        <EmptyState title="Quote not found">It may have been deleted, or the link is wrong.</EmptyState>
+      </div>
+    ) : (
+      <QueryError className="m-6" error={q.error} retry={() => q.refetch()} title="Couldn't load this quote" />
+    );
+  }
+  if (!q.data || !draft || !totals) return <QuoteSkeleton />;
   const quote = q.data;
   const m = (minor: number) => money(minor, quote.currency);
   const pdfUnsaved = dirty ? "Save your changes first" : undefined;
@@ -287,6 +300,9 @@ export function QuotePage() {
               </li>
             ))}
           </ul>
+          {editable && products.error && (
+            <QueryError className="mt-3" error={products.error} retry={() => products.refetch()} title="Couldn't load your price book" />
+          )}
           {editable && (
             <AddLine
               products={(products.data ?? []).filter((p) => p.currency === quote.currency)}
@@ -385,7 +401,15 @@ export function QuotePage() {
               Duplicate
             </Button>
             {quote.status === "draft" && (
-              <Button variant="ghost" className="text-danger" onClick={() => confirm(`Delete draft Q-${quote.number}?`) && remove.mutate()}>
+              <Button
+                variant="ghost"
+                className="text-danger"
+                loading={remove.isPending}
+                onClick={async () =>
+                  (await confirm({ title: `Delete draft Q-${quote.number}?`, body: "The draft and its lines are deleted. This can't be undone.", action: "Delete draft", danger: true })) &&
+                  remove.mutate()
+                }
+              >
                 Delete draft
               </Button>
             )}
@@ -394,6 +418,30 @@ export function QuotePage() {
       )}
 
       {sending && <SendDialog wid={wid} quote={quote} onClose={() => setSending(false)} onSent={(d) => qc.setQueryData(key, d)} />}
+    </div>
+  );
+}
+
+/** Header, items and totals columns, and the details card: the loaded page's layout. */
+function QuoteSkeleton() {
+  return (
+    <div aria-busy className="mx-auto max-w-5xl space-y-4 p-4 md:p-8">
+      <div className="flex flex-wrap items-start gap-3">
+        <div className="flex-1 space-y-2">
+          <Skeleton className="h-3 w-32" />
+          <Skeleton className="h-6 w-28" />
+        </div>
+        <Skeleton className="h-9 w-24" />
+        <Skeleton className="h-9 w-32" />
+      </div>
+      <div className="grid gap-4 lg:grid-cols-[1fr_280px]">
+        <SkeletonCard lines={4} />
+        <div className="space-y-4">
+          <SkeletonCard lines={3} />
+          <SkeletonCard lines={2} />
+        </div>
+      </div>
+      <SkeletonCard lines={3} />
     </div>
   );
 }
@@ -506,45 +554,5 @@ function SendDialog({ wid, quote, onClose, onSent }: { wid: string; quote: Quote
         </div>
       </form>
     </Dialog>
-  );
-}
-
-/** Quotes card on a deal page. */
-export function DealQuotes({ wid, deal, items }: { wid: string; deal: Rec; items: Rec[] }) {
-  const { canEdit } = useWorkspace();
-  const navigate = useNavigate();
-  const toast = useToast();
-  const create = useMutation({
-    mutationFn: () => api<{ id: string }>(`/w/${wid}/quotes`, { body: { deal_id: deal.id } }),
-    onSuccess: (q) => navigate({ to: "/w/$wid/quotes/$qid", params: { wid, qid: q.id } }),
-    onError: (e) => toast({ message: e.message, tone: "error" }),
-  });
-  return (
-    <Card
-      title={`Quotes (${items.length})`}
-      actions={
-        canEdit && (
-          <Button size="sm" onClick={() => create.mutate()} loading={create.isPending}>
-            New quote
-          </Button>
-        )
-      }
-    >
-      {items.length === 0 ? (
-        <p className="text-sm text-muted">No quotes yet.</p>
-      ) : (
-        <ul className="space-y-2">
-          {items.map((x) => (
-            <li key={x.id} className="flex items-center gap-2 text-sm">
-              <Link to="/w/$wid/quotes/$qid" params={{ wid, qid: x.id }} className="font-medium hover:underline">
-                Q-{String(x.number)}
-              </Link>
-              <Badge tone={STATUS_TONE[x.status as QuoteStatus]}>{STATUS_LABEL[x.status as QuoteStatus]}</Badge>
-              <span className="ml-auto tabular-nums">{money(x.total_minor as number, x.currency as string)}</span>
-            </li>
-          ))}
-        </ul>
-      )}
-    </Card>
   );
 }

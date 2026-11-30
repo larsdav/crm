@@ -211,7 +211,8 @@ export function Shell() {
               </Link>
             ))}
             {objects.data?.length ? (
-              <>
+              // Arrives after the fixed links (it's last, so nothing below it moves): fade it in rather than pop.
+              <div data-nav-custom className="space-y-0.5 motion-safe:animate-fade-in">
                 <p className="px-2 pb-1 pt-3 text-xs font-medium uppercase tracking-wide text-muted">Custom</p>
                 {objects.data.map((o) => (
                   <Link
@@ -227,7 +228,7 @@ export function Shell() {
                     <span className="truncate">{o.plural}</span>
                   </Link>
                 ))}
-              </>
+              </div>
             ) : null}
           </nav>
           <div className="border-t border-border p-3 text-xs text-muted">

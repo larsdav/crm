@@ -1,6 +1,7 @@
 import {
   DndContext,
   type DragEndEvent,
+  type DragStartEvent,
   type KeyboardCoordinateGetter,
   KeyboardSensor,
   MeasuringStrategy,
@@ -13,13 +14,15 @@ import {
 } from "@dnd-kit/core";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
-import { useMemo, useState } from "react";
+import { defaultRangeExtractor, type Range, useVirtualizer } from "@tanstack/react-virtual";
+import { memo, useCallback, useMemo, useRef, useState } from "react";
 import { type Column, RecordTable } from "../components/RecordTable";
 import { useWorkspace } from "../components/Shell";
 import { Badge, Button, cx, EmptyState, QueryError, Select, Skeleton, useToast } from "../components/ui";
 import { api, type Page, type Rec, type Stage } from "../lib/api";
 import { date, money, relative } from "../lib/format";
 import { invalidateRecords, usePipelines } from "../lib/hooks";
+import { BOARD_LIMIT, boardQuery } from "../lib/queries";
 import { dealSignals } from "../../shared/health";
 import { ListHeader, useDebouncedState } from "./ListPage";
 
@@ -164,20 +167,13 @@ function BoardSkeleton({ columns = 5 }: { columns?: number }) {
   );
 }
 
-/** The board shows at most this many deals (most recently updated first). */
-const BOARD_LIMIT = 200;
-
 function Board({ wid, pipelineId, stages, q }: { wid: string; pipelineId: string; stages: Stage[]; q: string }) {
   const qc = useQueryClient();
   const toast = useToast();
   const { canEdit } = useWorkspace();
-  const key = ["w", wid, "deals", "board", pipelineId, q];
-  const deals = useQuery({
-    queryKey: key,
-    queryFn: ({ signal }) =>
-      api<Page<Rec>>(`/w/${wid}/deals?pipeline_id=${pipelineId}&limit=${BOARD_LIMIT}&sort=updated_desc${q ? `&q=${encodeURIComponent(q)}` : ""}`, { signal }),
-    placeholderData: (p) => p,
-  });
+  const board = boardQuery(wid, pipelineId, q);
+  const key = board.queryKey;
+  const deals = useQuery({ ...board, placeholderData: (p) => p });
   const sensors = useSensors(
     useSensor(MouseSensor, { activationConstraint: { distance: 6 } }),
     // Long-press to drag on touch screens so normal swipes still scroll the board.
@@ -213,13 +209,29 @@ function Board({ wid, pipelineId, stages, q }: { wid: string; pipelineId: string
     onSettled: () => invalidateRecords(qc, wid),
   });
 
+  // React Query shares unchanged data between refetches by array position, so when a move
+  // re-sorts the list every deal after it would arrive as a new object and its card would
+  // re-render. Keep each unchanged deal's previous object, so memoised cards stay put.
+  const stable = useRef(new Map<string, Rec>());
   const byStage = useMemo(() => {
     const m = new Map<string, Rec[]>(stages.map((s) => [s.id, []]));
-    for (const d of deals.data?.items ?? []) m.get(d.stage_id as string)?.push(d);
+    const next = new Map<string, Rec>();
+    for (const d of deals.data?.items ?? []) {
+      const prev = stable.current.get(d.id);
+      const kept = prev && sameDeal(prev, d) ? prev : d;
+      next.set(d.id, kept);
+      m.get(d.stage_id as string)?.push(kept);
+    }
+    stable.current = next;
     return m;
   }, [deals.data, stages]);
 
+  // The card being dragged stays rendered even if its column scrolls it out of view.
+  const [activeId, setActiveId] = useState<string | null>(null);
+  const pickedUp = useRef(false);
+  const onDragStart = (e: DragStartEvent) => setActiveId(String(e.active.id));
   const onDragEnd = (e: DragEndEvent) => {
+    setActiveId(null);
     const deal = e.active.data.current?.deal as Rec | undefined;
     const stageId = e.over?.id as string | undefined;
     if (deal && stageId && stageId !== deal.stage_id) move.mutate({ deal, stageId });
@@ -233,13 +245,25 @@ function Board({ wid, pipelineId, stages, q }: { wid: string; pipelineId: string
   return (
     <DndContext
       sensors={sensors}
+      onDragStart={onDragStart}
       onDragEnd={onDragEnd}
+      onDragCancel={() => setActiveId(null)}
       // Columns move when the board scrolls mid-drag; keep their positions fresh.
       measuring={{ droppable: { strategy: MeasuringStrategy.Always } }}
       accessibility={{
         announcements: {
-          onDragStart: ({ active }) => `Picked up ${active.data.current?.deal?.name}.`,
-          onDragOver: ({ over }) => (over ? `Over ${stages.find((s) => s.id === over.id)?.name}.` : "Not over a stage."),
+          // dnd-kit reports "over" in the same tick as the pick-up, and only the last message is spoken,
+          // so the first "over" message carries the pick-up too.
+          onDragStart: ({ active }) => {
+            pickedUp.current = true;
+            return `Picked up ${active.data.current?.deal?.name}.`;
+          },
+          onDragOver: ({ active, over }) => {
+            const where = over ? `Over ${stages.find((s) => s.id === over.id)?.name}.` : "Not over a stage.";
+            if (!pickedUp.current) return where;
+            pickedUp.current = false;
+            return `Picked up ${active.data.current?.deal?.name}. ${where} Use the left and right arrow keys to move it, Space to drop, Escape to cancel.`;
+          },
           onDragEnd: ({ over, active }) =>
             over ? `Moved ${active.data.current?.deal?.name} to ${stages.find((s) => s.id === over.id)?.name}.` : "Cancelled.",
           onDragCancel: () => "Cancelled.",
@@ -260,12 +284,19 @@ function Board({ wid, pipelineId, stages, q }: { wid: string; pipelineId: string
         )}
         <div className="flex min-h-0 flex-1 gap-3 overflow-x-auto p-4">
           {stages.map((s) => (
-            <StageColumn key={s.id} stage={s} deals={byStage.get(s.id) ?? []} wid={wid} canEdit={canEdit} partial={partial} />
+            <StageColumn key={s.id} stage={s} deals={byStage.get(s.id) ?? EMPTY} wid={wid} canEdit={canEdit} partial={partial} activeId={activeId} />
           ))}
         </div>
       </div>
     </DndContext>
   );
+}
+
+/** Same field values (nested values such as custom fields compared by content). */
+function sameDeal(a: Rec, b: Rec): boolean {
+  const keys = Object.keys(b);
+  if (keys.length !== Object.keys(a).length) return false;
+  return keys.every((k) => a[k] === b[k] || (typeof a[k] === "object" && typeof b[k] === "object" && JSON.stringify(a[k]) === JSON.stringify(b[k])));
 }
 
 /** Sum per currency: money in different currencies is never added together. */
@@ -283,8 +314,52 @@ function totalsByCurrency(deals: Rec[]): string {
     .join(" + ");
 }
 
-function StageColumn({ stage, deals, wid, canEdit, partial }: { stage: Stage; deals: Rec[]; wid: string; canEdit: boolean; partial: boolean }) {
+const EMPTY: Rec[] = [];
+/** Gap between cards, and the column's inner padding, in px (the virtualizer positions cards itself). */
+const GAP = 8;
+
+/**
+ * One stage. Its cards are virtualised: only those in (or near) view are rendered, so a stage
+ * with hundreds of deals stays quick to render and to drag over.
+ */
+function StageColumn({
+  stage,
+  deals,
+  wid,
+  canEdit,
+  partial,
+  activeId,
+}: {
+  stage: Stage;
+  deals: Rec[];
+  wid: string;
+  canEdit: boolean;
+  partial: boolean;
+  activeId: string | null;
+}) {
   const { setNodeRef, isOver } = useDroppable({ id: stage.id });
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const activeIndex = activeId ? deals.findIndex((d) => d.id === activeId) : -1;
+  const rangeExtractor = useCallback(
+    (range: Range) => {
+      const items = defaultRangeExtractor(range);
+      // Unmounting the dragged card would end the drag: keep it in the rendered range.
+      if (activeIndex >= 0 && !items.includes(activeIndex)) items.push(activeIndex), items.sort((a, b) => a - b);
+      return items;
+    },
+    [activeIndex],
+  );
+  const virtual = useVirtualizer({
+    count: deals.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => 92,
+    getItemKey: (i) => deals[i].id,
+    gap: GAP,
+    paddingStart: GAP,
+    paddingEnd: GAP,
+    overscan: 4,
+    rangeExtractor,
+  });
   // On a truncated board every number is "at least".
   const more = partial ? "+" : "";
   return (
@@ -309,34 +384,62 @@ function StageColumn({ stage, deals, wid, canEdit, partial }: { stage: Stage; de
           {more} · {stage.probability}%
         </p>
       </header>
-      <ul className="flex-1 space-y-2 overflow-y-auto p-2">
-        {deals.map((d) => (
-          <DealCard key={d.id} deal={d} wid={wid} canEdit={canEdit} />
-        ))}
-      </ul>
+      <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto">
+        <ul className="relative" style={{ height: virtual.getTotalSize() }}>
+          {virtual.getVirtualItems().map((vi) => {
+            const d = deals[vi.index];
+            return (
+              <li
+                key={vi.key}
+                ref={virtual.measureElement}
+                data-index={vi.index}
+                // Only some cards are in the page at a time; tell assistive tech where this one sits.
+                aria-setsize={deals.length}
+                aria-posinset={vi.index + 1}
+                className="absolute inset-x-2 top-0 list-none"
+                style={{ transform: `translateY(${vi.start}px)` }}
+              >
+                <DealCard deal={d} wid={wid} canEdit={canEdit} />
+              </li>
+            );
+          })}
+        </ul>
+      </div>
     </section>
   );
 }
 
-function DealCard({ deal, wid, canEdit }: { deal: Rec; wid: string; canEdit: boolean }) {
+/**
+ * The draggable shell. dnd-kit re-renders every draggable when a drag starts, crosses a column
+ * or ends; this part is cheap, and the card's content (DealCardBody) is memoised so it only
+ * re-renders when its own deal changes.
+ */
+const DealCard = memo(function DealCard({ deal, wid, canEdit }: { deal: Rec; wid: string; canEdit: boolean }) {
   const { attributes, listeners, setNodeRef, transform, isDragging } = useDraggable({ id: deal.id, data: { deal }, disabled: !canEdit });
+  return (
+    // The <li> around this stays a list item; the draggable (role="button") is the card inside it.
+    <div
+      ref={setNodeRef}
+      {...attributes}
+      {...listeners}
+      aria-roledescription="draggable deal"
+      style={transform ? { transform: `translate(${transform.x}px, ${transform.y}px)` } : undefined}
+      className={cx(
+        "relative select-none rounded-md border border-border bg-bg p-2.5 text-sm shadow-sm",
+        canEdit && "cursor-grab",
+        isDragging && "z-10 opacity-80 shadow-lg",
+      )}
+    >
+      <DealCardBody deal={deal} wid={wid} />
+    </div>
+  );
+});
+
+const DealCardBody = memo(function DealCardBody({ deal, wid }: { deal: Rec; wid: string }) {
   const signals = dealSignals(deal);
   const daysInStage = Math.floor((Date.now() - ((deal.stage_changed_at as number) ?? deal.created_at)) / DAY);
   return (
-    // The <li> stays a list item; the draggable (role="button") is the card inside it.
-    <li className="list-none">
-      <div
-        ref={setNodeRef}
-        {...attributes}
-        {...listeners}
-        aria-roledescription="draggable deal"
-        style={transform ? { transform: `translate(${transform.x}px, ${transform.y}px)` } : undefined}
-        className={cx(
-          "relative select-none rounded-md border border-border bg-bg p-2.5 text-sm shadow-sm",
-          canEdit && "cursor-grab",
-          isDragging && "z-10 opacity-80 shadow-lg",
-        )}
-      >
+    <div data-deal-body={deal.id}>
       <Link
         to="/w/$wid/$type/$id"
         params={{ wid, type: "deals", id: deal.id }}
@@ -356,7 +459,6 @@ function DealCard({ deal, wid, canEdit }: { deal: Rec; wid: string; canEdit: boo
           {signals.length > 1 && ` +${signals.length - 1}`}
         </p>
       )}
-      </div>
-    </li>
+    </div>
   );
-}
+});

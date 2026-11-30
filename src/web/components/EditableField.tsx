@@ -79,6 +79,30 @@ export function EditableField({
     }
   };
 
+  /** Inline selects save one chosen value, not every option the keyboard passes over. */
+  const keyNav = useRef(false);
+  const commitSelect = async (v: string) => {
+    if (cancelled.current) {
+      cancelled.current = false;
+      return setEditing(false);
+    }
+    if (committing.current) return;
+    committing.current = true;
+    try {
+      if ((v || null) !== (value == null ? null : String(value))) {
+        setSaving(true);
+        await onSave(v || null);
+      }
+    } catch {
+      // Surfaced by the caller.
+    } finally {
+      setSaving(false);
+      setEditing(false);
+      committing.current = false;
+      keyNav.current = false;
+    }
+  };
+
   if (kind === "checkbox") {
     return (
       <label className="flex min-h-8 items-center justify-between gap-3 py-1.5 text-sm">
@@ -113,20 +137,24 @@ export function EditableField({
             aria-label={label}
             className="h-8"
             value={draft}
-            onChange={async (e) => {
+            disabled={saving}
+            // A pick from the open list (mouse, touch, or Enter in the list) saves at once. Arrow keys on
+            // the closed select only move the choice; it's saved on Enter or when focus leaves.
+            onPointerDown={() => (keyNav.current = false)}
+            onChange={(e) => {
               setDraft(e.target.value);
-              setSaving(true);
-              try {
-                await onSave(e.target.value || null);
-              } catch {
-                // Surfaced by the caller.
-              } finally {
-                setSaving(false);
-                setEditing(false);
-              }
+              if (!keyNav.current) commitSelect(e.target.value);
             }}
-            onBlur={() => setEditing(false)}
-            onKeyDown={(e) => e.key === "Escape" && cancel()}
+            onBlur={() => commitSelect(draft)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") return cancel();
+              if (e.key === "Enter") {
+                e.preventDefault();
+                return commitSelect(draft);
+              }
+              // Arrows, Home/End, Page keys and type-to-select change the value without opening the list.
+              if (!e.altKey && !e.metaKey && (/^(Arrow|Page|Home|End)/.test(e.key) || e.key.length === 1)) keyNav.current = e.key !== " ";
+            }}
           >
             <option value="">—</option>
             {options?.map((o) => (
@@ -176,6 +204,7 @@ export function EditableField({
             disabled={disabled}
             onClick={() => {
               cancelled.current = false;
+              keyNav.current = false;
               setDraft(toDraft());
               setEditing(true);
             }}

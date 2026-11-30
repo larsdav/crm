@@ -3,7 +3,7 @@ import { Link } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { formatPhone } from "../../shared/directory";
 import { useWorkspace } from "../components/Shell";
-import { Badge, Button, EmptyState, Input, Select, Skeleton, useToast } from "../components/ui";
+import { Badge, Button, EmptyState, Input, QueryError, Select, Skeleton, useToast } from "../components/ui";
 import { api } from "../lib/api";
 import { useDebouncedState } from "./ListPage";
 
@@ -128,16 +128,25 @@ export function FindCompaniesPage() {
       </header>
 
       <div className="min-h-0 flex-1 overflow-auto">
+        {facets.error && (
+          <QueryError className="m-4" error={facets.error} retry={() => facets.refetch()} title="Couldn't load the city and category filters" />
+        )}
         {results.isLoading ? (
-          <Skeleton className="m-4 h-64" />
-        ) : results.error ? (
-          <p role="alert" className="p-4 text-sm text-danger">
-            {results.error.message}
-          </p>
+          <ResultsSkeleton />
+        ) : results.error && !results.data ? (
+          <QueryError className="m-4" error={results.error} retry={() => results.refetch()} title="Couldn't search the directory" />
         ) : items.length === 0 ? (
-          <EmptyState title="No businesses match">Try a shorter search or fewer filters.</EmptyState>
+          <div className="p-4">
+            <EmptyState title="No businesses match">Try a shorter search or fewer filters.</EmptyState>
+          </div>
         ) : (
-          <table className="w-full text-sm">
+          <>
+          {results.error && (
+            <p role="alert" className="border-b border-border px-4 py-2 text-xs text-danger">
+              Couldn't refresh the results: {results.error.message}
+            </p>
+          )}
+          <table aria-busy={results.isPlaceholderData || undefined} className={`w-full text-sm transition-opacity ${results.isPlaceholderData ? "opacity-60" : ""}`}>
             <thead className="sticky top-0 bg-surface text-left text-xs text-muted">
               <tr>
                 <th className="w-8 px-3 py-2">
@@ -203,6 +212,7 @@ export function FindCompaniesPage() {
               ))}
             </tbody>
           </table>
+          </>
         )}
       </div>
 
@@ -216,6 +226,36 @@ export function FindCompaniesPage() {
           Next
         </Button>
       </footer>
+    </div>
+  );
+}
+
+/** Same header and row rhythm as the results table, so rows don't jump when they arrive. */
+function ResultsSkeleton() {
+  return (
+    <div aria-hidden data-skeleton className="text-sm">
+      <div className="flex gap-4 bg-surface px-3 py-2.5">
+        <Skeleton className="h-3 w-4" />
+        <Skeleton className="h-3 w-20" />
+        <Skeleton className="hidden h-3 w-24 md:block" />
+        <Skeleton className="hidden h-3 w-16 sm:block" />
+        <Skeleton className="ml-auto h-3 w-10" />
+      </div>
+      {Array.from({ length: 8 }, (_, i) => (
+        <div key={i} className="flex items-start gap-4 border-t border-border px-3 py-2.5">
+          <Skeleton className="mt-0.5 size-4" />
+          <div className="w-1/3 min-w-40 space-y-1.5">
+            <Skeleton className="h-4 w-4/5" />
+            <Skeleton className="h-3 w-1/2" />
+          </div>
+          <div className="hidden w-1/4 space-y-1.5 md:block">
+            <Skeleton className="h-3 w-3/4" />
+            <Skeleton className="h-3 w-1/2" />
+          </div>
+          <Skeleton className="hidden h-3 w-24 sm:block" />
+          <Skeleton className="ml-auto h-8 w-14" />
+        </div>
+      ))}
     </div>
   );
 }

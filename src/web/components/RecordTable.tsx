@@ -2,7 +2,8 @@ import { useInfiniteQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { type ReactNode, useEffect, useRef } from "react";
-import { api, type Page, type Rec } from "../lib/api";
+import type { Rec } from "../lib/api";
+import { listQuery } from "../lib/queries";
 import { Button, cx, EmptyState, QueryError, Skeleton, Spinner } from "./ui";
 
 export interface Column {
@@ -31,15 +32,7 @@ export function RecordTable({
   linkTo?: (r: Rec) => { type: string; id: string };
   empty: ReactNode;
 }) {
-  const qs = new URLSearchParams(Object.entries(params).filter(([, v]) => v) as [string, string][]);
-  const query = useInfiniteQuery({
-    queryKey: ["w", wid, type, "list", qs.toString()],
-    queryFn: ({ pageParam, signal }) =>
-      api<Page<Rec>>(`/w/${wid}/${type}?limit=100&${qs}${pageParam ? `&cursor=${encodeURIComponent(pageParam)}` : ""}`, { signal }),
-    initialPageParam: "",
-    getNextPageParam: (last) => last.next_cursor ?? undefined,
-    placeholderData: (prev) => prev,
-  });
+  const query = useInfiniteQuery({ ...listQuery(wid, type, params), placeholderData: (prev) => prev });
   const rows = query.data?.pages.flatMap((p) => p.items) ?? [];
   const parentRef = useRef<HTMLDivElement>(null);
   const virtual = useVirtualizer({ count: rows.length, getScrollElement: () => parentRef.current, estimateSize: () => 44, overscan: 12 });
