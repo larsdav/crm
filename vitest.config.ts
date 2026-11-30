@@ -10,15 +10,15 @@ import { defineConfig } from "vitest/config";
  * real (billed) services. AI code paths are tested with injected fakes.
  */
 function testWranglerConfig(): string {
-  const { rawConfig } = experimental_readRawConfig({ config: path.join(__dirname, "wrangler.jsonc") });
+  const { rawConfig } = experimental_readRawConfig({ config: path.join(import.meta.dirname, "wrangler.jsonc") });
   const { ai: _ai, vectorize: _vectorize, env: _env, ...rest } = rawConfig as Record<string, unknown>;
-  const out = path.join(__dirname, ".wrangler.test.json");
+  const out = path.join(import.meta.dirname, ".wrangler.test.json");
   writeFileSync(out, JSON.stringify(rest, null, 2));
   return out;
 }
 
 export default defineConfig(async () => {
-  const migrations = await readD1Migrations(path.join(__dirname, "migrations"));
+  const migrations = await readD1Migrations(path.join(import.meta.dirname, "migrations"));
   return {
     plugins: [
       cloudflareTest({

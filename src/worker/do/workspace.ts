@@ -739,6 +739,195 @@ export class WorkspaceDO extends DurableObject<Env> {
     return { created, skipped };
   }
 
+  // ---------------------------------------------------------------- import from other CRMs
+
+  /**
+   * Import one batch of records exported from another CRM. Records are linked
+   * through the source's own ids (kept in import_map), so batches can arrive
+   * in any size and re-running an import updates instead of duplicating.
+   */
+  async importBatch(source: string, kind: "companies" | "people" | "deals" | "notes" | "tasks", rows: Values[], actor: Actor): Promise<{ created: number; updated: number; skipped: { index: number; reason: string }[] }> {
+    let created = 0;
+    let updated = 0;
+    const skipped: { index: number; reason: string }[] = [];
+    const mapGet = (type: string, ext: unknown) =>
+      ext == null || ext === ""
+        ? null
+        : ((this.sql.exec(`SELECT object_id FROM import_map WHERE source = ? AND object_type = ? AND external_id = ?`, source, type, String(ext)).toArray()[0]?.object_id as string) ?? null);
+    const mapSet = (type: string, ext: unknown, id: string) => {
+      if (ext != null && ext !== "") this.sql.exec(`INSERT OR REPLACE INTO import_map (source, object_type, external_id, object_id) VALUES (?, ?, ?, ?)`, source, type, String(ext), id);
+    };
+    const alive = (type: string, id: string | null) =>
+      id && this.sql.exec(`SELECT 1 FROM ${type} WHERE id = ? AND deleted_at IS NULL`, id).toArray().length ? id : null;
+    const companyFor = (r: Values) =>
+      alive("companies", mapGet("companies", r.company_ext_id)) ??
+      (typeof r.company_name === "string" && r.company_name.trim() ? this.findOrCreateCompanyByName(r.company_name, actor) : null);
+    const personFor = (r: Values) => {
+      const byExt = alive("people", mapGet("people", r.person_ext_id));
+      if (byExt) return byExt;
+      if (typeof r.person_name === "string" && r.person_name.trim()) {
+        const [first, ...rest] = r.person_name.trim().split(/\s+/);
+        return (this.sql
+          .exec(`SELECT id FROM people WHERE deleted_at IS NULL AND lower(first_name) = lower(?) AND lower(coalesce(last_name, '')) = lower(?) LIMIT 1`, first, rest.join(" "))
+          .toArray()[0]?.id as string) ?? null;
+      }
+      return null;
+    };
+
+    this.ctx.storage.transactionSync(() => {
+      rows.forEach((r, index) => {
+        try {
+          if (kind === "companies") {
+            let id = alive("companies", mapGet("companies", r.ext_id));
+            if (!id && r.domain) id = (this.sql.exec(`SELECT id FROM companies WHERE domain = ? AND deleted_at IS NULL`, r.domain as string).toArray()[0]?.id as string) ?? null;
+            if (!id) id = (this.sql.exec(`SELECT id FROM companies WHERE lower(name) = lower(?) AND deleted_at IS NULL LIMIT 1`, r.name as string).toArray()[0]?.id as string) ?? null;
+            const data = { name: r.name, domain: r.domain ?? undefined, industry: r.industry ?? undefined, size: r.size ?? undefined, description: r.description ?? undefined };
+            if (id) {
+              this.fillEmpty("companies", id, data);
+              updated++;
+            } else {
+              id = this.insertRecord("companies", data, actor);
+              created++;
+            }
+            mapSet("companies", r.ext_id, id);
+          } else if (kind === "people") {
+            let id = alive("people", mapGet("people", r.ext_id));
+            if (!id && r.email) id = (this.sql.exec(`SELECT id FROM people WHERE email = ? AND deleted_at IS NULL`, r.email as string).toArray()[0]?.id as string) ?? null;
+            const data = { first_name: r.first_name, last_name: r.last_name ?? undefined, email: r.email ?? undefined, phone: r.phone ?? undefined, title: r.title ?? undefined, company_id: companyFor(r) ?? undefined };
+            if (id) {
+              this.fillEmpty("people", id, data);
+              updated++;
+            } else {
+              id = this.insertRecord("people", data, actor);
+              created++;
+            }
+            mapSet("people", r.ext_id, id);
+          } else if (kind === "deals") {
+            const { pipeline_id, stage_id } = this.resolveStage((r.pipeline as string) || null, (r.stage as string) || null, (r.status as string) || "open");
+            const data: Values = {
+              name: r.name,
+              pipeline_id,
+              stage_id,
+              amount_minor: r.amount_minor ?? undefined,
+              currency: r.currency ?? undefined,
+              close_date: r.close_date ?? undefined,
+              company_id: companyFor(r) ?? undefined,
+              person_id: personFor(r) ?? undefined,
+            };
+            let id = alive("deals", mapGet("deals", r.ext_id));
+            if (id) {
+              const cur = this.sql.exec(`SELECT stage_id FROM deals WHERE id = ?`, id).one();
+              const values = this.prepareValues("deals", data, cur as never);
+              const sets = Object.keys(values);
+              if (sets.length) this.sql.exec(`UPDATE deals SET ${sets.map((k) => `${k} = ?`).join(", ")}, updated_at = ?, version = version + 1 WHERE id = ?`, ...(Object.values(values) as SqlStorageValue[]), Date.now(), id);
+              this.index("deals", id);
+              updated++;
+            } else {
+              id = this.insertRecord("deals", data, actor);
+              if (r.status === "won" || r.status === "lost") this.sql.exec(`UPDATE deals SET closed_at = ? WHERE id = ?`, (r.closed_at as number) ?? Date.now(), id);
+              created++;
+            }
+            mapSet("deals", r.ext_id, id);
+          } else if (kind === "notes" || kind === "tasks") {
+            // Salesforce-style parent ids don't say which object they point at: try each.
+            const types = r.target_type ? [r.target_type as string] : ["deals", "people", "companies"];
+            let target: [string, string] | null = null;
+            for (const t of types) {
+              const id = alive(t, mapGet(t, r.target_ext_id));
+              if (id) {
+                target = [t, id];
+                break;
+              }
+            }
+            if (kind === "notes") {
+              if (!target) throw new AppError("validation", "Linked record wasn't imported");
+              const ext = r.ext_id ? `${source}:${r.ext_id}` : null;
+              if (ext && this.sql.exec(`SELECT 1 FROM activities WHERE source = 'import' AND external_id = ?`, ext).toArray().length) {
+                updated++;
+                return;
+              }
+              const links: [string, string][] = [target];
+              const parent = this.sql.exec(`SELECT company_id FROM ${target[0]} WHERE id = ?`, target[1]).toArray()[0];
+              if (target[0] !== "companies" && parent?.company_id) links.push(["companies", parent.company_id as string]);
+              this.insertActivity(
+                { type: (r.kind as string) ?? "note", subject: (r.subject as string) ?? null, body: r.body as string, occurred_at: (r.occurred_at as number) ?? Date.now(), actor_id: actor.id, source: "import", external_id: ext },
+                links,
+              );
+              created++;
+            } else {
+              const ext = mapGet("tasks", r.ext_id);
+              if (alive("tasks", ext)) {
+                updated++;
+                return;
+              }
+              const id = this.insertRecord(
+                "tasks",
+                { title: r.title, notes: r.notes ?? undefined, due_at: r.due_at ?? null, done: r.done === true, related_type: target?.[0] ?? null, related_id: target?.[1] ?? null },
+                actor,
+              );
+              mapSet("tasks", r.ext_id, id);
+              created++;
+            }
+          }
+        } catch (err) {
+          skipped.push({ index, reason: err instanceof AppError ? err.detail : "Invalid row" });
+        }
+      });
+    });
+    if (created || updated) this.broadcast({ type: "change", object_type: kind === "notes" ? "activities" : kind, id: null, op: "create", actor_id: actor.id });
+    return { created, updated, skipped };
+  }
+
+  /** On re-import, only fill fields that are still empty: never overwrite edits made in this CRM. */
+  private fillEmpty(type: "companies" | "people", id: string, data: Values) {
+    const cur = this.sql.exec(`SELECT * FROM ${type} WHERE id = ?`, id).one();
+    const patch: Values = {};
+    for (const [k, v] of Object.entries(data)) if (v != null && v !== "" && (cur[k] == null || cur[k] === "")) patch[k] = v;
+    if (!Object.keys(patch).length) return;
+    const values = this.prepareValues(type, patch, cur);
+    const keys = Object.keys(values);
+    if (!keys.length) return;
+    this.sql.exec(`UPDATE ${type} SET ${keys.map((k) => `${k} = ?`).join(", ")}, updated_at = ?, version = version + 1 WHERE id = ?`, ...(Object.values(values) as SqlStorageValue[]), Date.now(), id);
+    this.index(type, id);
+  }
+
+  /**
+   * Find (or create) the pipeline and stage for an imported deal. Stages are
+   * matched by name; unknown open stages are added before Won/Lost.
+   */
+  private resolveStage(pipelineName: string | null, stageName: string | null, status: string): { pipeline_id: string; stage_id: string } {
+    let pipeline = pipelineName
+      ? (this.sql.exec(`SELECT id FROM pipelines WHERE lower(name) = lower(?)`, pipelineName).toArray()[0]?.id as string | undefined)
+      : (this.sql.exec(`SELECT id FROM pipelines ORDER BY position LIMIT 1`).toArray()[0]?.id as string | undefined);
+    if (!pipeline) {
+      pipeline = this.insertPipeline(pipelineName ?? "Sales", [
+        { name: "Won", probability: 100, kind: "won" },
+        { name: "Lost", probability: 0, kind: "lost" },
+      ]);
+    }
+    const kind = status === "won" ? "won" : status === "lost" ? "lost" : "open";
+    if (stageName) {
+      const byName = this.sql.exec(`SELECT id, kind FROM stages WHERE pipeline_id = ? AND lower(name) = lower(?)`, pipeline, stageName).toArray()[0];
+      if (byName && (kind === "open" || byName.kind === kind)) return { pipeline_id: pipeline, stage_id: byName.id as string };
+    }
+    if (kind !== "open") {
+      const terminal = this.sql.exec(`SELECT id FROM stages WHERE pipeline_id = ? AND kind = ? ORDER BY position LIMIT 1`, pipeline, kind).toArray()[0];
+      if (terminal) return { pipeline_id: pipeline, stage_id: terminal.id as string };
+    }
+    const name = (stageName ?? "").trim().slice(0, 80);
+    if (!name) {
+      const first = this.sql.exec(`SELECT id FROM stages WHERE pipeline_id = ? AND kind = 'open' ORDER BY position LIMIT 1`, pipeline).toArray()[0];
+      if (first) return { pipeline_id: pipeline, stage_id: first.id as string };
+    }
+    // New open stage: insert before the first closed stage.
+    const firstClosed = this.sql.exec(`SELECT min(position) AS p FROM stages WHERE pipeline_id = ? AND kind <> 'open'`, pipeline).one().p as number | null;
+    const pos = firstClosed ?? (this.sql.exec(`SELECT coalesce(max(position) + 1, 0) AS p FROM stages WHERE pipeline_id = ?`, pipeline).one().p as number);
+    this.sql.exec(`UPDATE stages SET position = position + 1 WHERE pipeline_id = ? AND position >= ?`, pipeline, pos);
+    const id = ulid();
+    this.sql.exec(`INSERT INTO stages (id, pipeline_id, name, position, probability, kind) VALUES (?, ?, ?, ?, ?, ?)`, id, pipeline, name || "Imported", pos, 25, kind);
+    return { pipeline_id: pipeline, stage_id: id };
+  }
+
   async createPipeline(name: string, stages: { name: string; probability: number; kind: string }[], actor: Actor) {
     const id = this.ctx.storage.transactionSync(() => this.insertPipeline(name, stages));
     this.event("created", "pipelines", id, actor.id);

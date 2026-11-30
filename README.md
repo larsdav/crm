@@ -120,6 +120,18 @@ npm run deploy
 
 **Verify after first deploy:** send a real email from a member address to the workspace address and confirm it's logged. Inbound mail is only accepted when the `Authentication-Results` header shows SPF, DKIM or DMARC passing for the sender's own domain. That logic is unit-tested against the RFC 8601 format, but Cloudflare's exact header output hasn't been checked yet.
 
+## Launch readiness (built)
+
+- **Exports** run in the background (Workflow → NDJSON parts in R2) and download as one streamed file. They're kept for 7 days.
+- **Nightly backups** of every workspace are kept for 30 days. **Restore** creates a new workspace from a backup, so live data is never overwritten. The restore drill is covered by tests.
+- **Privacy:**
+  - Erase a person: records, private emails and notes, raw `.eml` files and search vectors are deleted; shared emails are redacted.
+  - Export one person's data.
+  - Delete a workspace: access is revoked at once, then everything is purged.
+  - Delete your account, and transfer workspace ownership.
+- **Alerts** (Cloudflare Notifications, emailed to the account address): new Worker error types, and major or critical Cloudflare incidents. The existing billing budget alert is unchanged.
+- **Switch from another CRM:** import HubSpot, Pipedrive or Salesforce exports with their relationships kept (companies ↔ contacts ↔ deals ↔ notes and tasks). Stages are matched by name or created, won/lost status is kept, re-imports are idempotent, and existing edits are never overwritten.
+
 ## Sign-in methods
 
 - **Email link** (always on) with Turnstile bot protection.

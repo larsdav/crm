@@ -8,6 +8,7 @@ import { guessField, IMPORT_FIELDS, parseCsv } from "../lib/csv";
 import { TYPE_LABEL } from "../lib/format";
 import { useFields, useMe, useMembers } from "../lib/hooks";
 import { ApiKeys, Automations, Duplicates, Webhooks } from "./Automation";
+import { SwitchCrm } from "./Importer";
 import { startRegistration } from "@simplewebauthn/browser";
 
 export function SettingsPage() {
@@ -21,6 +22,7 @@ export function SettingsPage() {
       {isAdmin && <CustomFields />}
       {canEdit && <Automations />}
       {canEdit && <Duplicates />}
+      {canEdit && <SwitchCrm />}
       {canEdit && <Import />}
       {isAdmin && <Export />}
       {role === "owner" && <Backups />}

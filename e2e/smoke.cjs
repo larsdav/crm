@@ -226,6 +226,20 @@ const BASE = process.env.E2E_BASE || "http://localhost:5173";
     await page.getByRole("button", { name: /Sign in with a passkey/ }).click();
     await page.getByRole("heading", { name: "Today", exact: true }).waitFor();
   });
+  await step("switch from HubSpot via the import wizard", async () => {
+    await page.getByRole("link", { name: "Settings" }).click();
+    const card = page.locator("section", { has: page.getByRole("heading", { name: "Switch from another CRM" }) });
+    await card.getByLabel("Coming from").selectOption("hubspot");
+    const file = (name, text) => ({ name, mimeType: "text/csv", buffer: Buffer.from(text) });
+    await card.getByLabel(/^Companies/).setInputFiles(file("companies.csv", "Record ID,Company name,Company Domain Name\n9001,Hooli,hooli.example\n"));
+    await card.getByLabel(/^Contacts/).setInputFiles(file("contacts.csv", "Record ID,First Name,Last Name,Email,Associated Company IDs\n9101,Gavin,Belson,gavin@hooli.example,9001\n"));
+    await card.getByLabel(/^Deals/).setInputFiles(file("deals.csv", "Record ID,Deal Name,Amount,Deal Stage,Associated Company IDs,Associated Contact IDs\n9201,Hooli box,99000,Appointment Scheduled,9001,9101\n"));
+    await card.getByText("Recognised: ext, name, domain").waitFor();
+    await card.getByRole("button", { name: "Import" }).click();
+    await card.getByText("1 added", { exact: false }).first().waitFor();
+    await page.getByRole("link", { name: "Deals" }).first().click();
+    await page.getByRole("region", { name: /Appointment Scheduled, 1 deals/ }).waitFor();
+  });
   await step("mobile layout", async () => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.getByRole("button", { name: "Open navigation" }).click();

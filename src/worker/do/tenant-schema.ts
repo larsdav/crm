@@ -247,4 +247,13 @@ export const TENANT_MIGRATIONS: string[] = [
     finished_at INTEGER
   );
   `,
+  /* 5: import id map (re-imports update instead of duplicating) */ `
+  CREATE TABLE import_map (
+    source TEXT NOT NULL,
+    object_type TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    object_id TEXT NOT NULL,
+    PRIMARY KEY (source, object_type, external_id)
+  ) WITHOUT ROWID;
+  `,
 ];
