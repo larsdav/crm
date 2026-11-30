@@ -151,7 +151,7 @@ npm run deploy
   - **What it picks up:** description, employee count, founding year, a shared contact inbox (never a named person's address), phone, address, and LinkedIn/X/GitHub/etc. links, from meta tags, Open Graph and schema.org data. With AI on, it also suggests an industry label.
   - **Nothing is overwritten:** empty fields become suggestions you accept or dismiss, and a name guessed from an email domain ("Globex") can be replaced by the real one.
   - **Fetching rules:** plain fetch first. Browser Run renders a page only if it comes back as an empty JavaScript shell.
-  - **Safety:** robots.txt is respected, and every redirect is re-checked against the outbound-URL guard (public https hosts only). Pages are capped at 1.5 MB and 8 seconds, and the page text is treated as untrusted data in the AI prompt.
+  - **Safety:** robots.txt is respected, and every redirect is re-checked against the outbound-URL guard (public https hosts only). In Browser Run the same guard is applied to every request the page makes, and images, fonts and media are never loaded. Lookups are capped at 300 per workspace per day. Pages are capped at 1.5 MB and 8 seconds, and the page text is treated as untrusted data in the AI prompt.
   - **Tested** on real homepages (Basecamp, Shopify, Linear), including a prompt-injection attempt in the page text.
 
 ## Sign-in methods

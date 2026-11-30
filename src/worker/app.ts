@@ -20,6 +20,7 @@ export const app = new Hono<AppEnv>().basePath("/api");
 
 const PUBLIC = new Set(["/api/config", "/api/auth/magic-link", "/api/auth/verify", "/api/health", "/api/openapi.json", "/api/auth/passkeys/login/options", "/api/auth/passkeys/login/verify"]);
 const isPublic = (path: string) => PUBLIC.has(path) || /^\/api\/auth\/oauth\/[a-z]+\/(start|callback)$/.test(path);
+const WORKSPACE_PATH = /^\/api\/w\/([0-9A-HJKMNP-TV-Z]{26})(?:\/|$)/;
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
 // Request id, timing, security headers, metrics.
@@ -75,10 +76,12 @@ app.use("*", async (c, next) => {
     await authenticateApiKey(c, authz.slice(7).trim());
     return next();
   }
-  const session = await loadSession(c);
+  const wid = WORKSPACE_PATH.exec(c.req.path)?.[1];
+  const session = await loadSession(c, wid);
   if (session) {
     c.set("user", session.user);
     c.set("sessionHash", session.hash);
+    if (session.membership !== undefined) c.set("preloadedMembership", session.membership);
     const rl = await c.env.RL_API.limit({ key: `user:${session.user.id}` });
     if (!rl.success) throw new AppError("rate_limited", "Too many requests. Slow down a little.");
   } else if (!isPublic(c.req.path)) {
@@ -127,15 +130,16 @@ app.onError((err, c) => {
 async function authenticateApiKey(c: Ctx, key: string) {
   if (!/^crm_[A-Za-z0-9_-]{20,80}$/.test(key)) throw new AppError("unauthorized", "Invalid API key");
   const row = await c.env.DB.prepare(
-    `SELECT id, workspace_id, name, role, last_used_at FROM api_keys WHERE key_hash = ? AND revoked_at IS NULL`,
+    `SELECT k.id, k.workspace_id, k.name, k.role, k.last_used_at, w.name AS workspace_name, w.inbound_alias
+     FROM api_keys k JOIN workspaces w ON w.id = k.workspace_id WHERE k.key_hash = ? AND k.revoked_at IS NULL`,
   )
     .bind(await sha256(key))
-    .first<{ id: string; workspace_id: string; name: string; role: "member" | "viewer"; last_used_at: number | null }>();
+    .first<{ id: string; workspace_id: string; name: string; role: "member" | "viewer"; last_used_at: number | null; workspace_name: string; inbound_alias: string }>();
   if (!row) throw new AppError("unauthorized", "Invalid API key");
   if (!c.req.path.startsWith(`/api/w/${row.workspace_id}`)) throw new AppError("forbidden", "This API key can only access its own workspace");
   const rl = await c.env.RL_API.limit({ key: `key:${row.id}` });
   if (!rl.success) throw new AppError("rate_limited", "Too many requests. Slow down a little.");
-  c.set("apiKey", { id: row.id, workspace_id: row.workspace_id, role: row.role });
+  c.set("apiKey", { id: row.id, workspace_id: row.workspace_id, role: row.role, workspace_name: row.workspace_name, inbound_alias: row.inbound_alias });
   c.set("user", { id: `apikey:${row.id}`, email: "", name: row.name });
   if (!row.last_used_at || Date.now() - row.last_used_at > 60_000) {
     c.executionCtx.waitUntil(c.env.DB.prepare(`UPDATE api_keys SET last_used_at = ? WHERE id = ?`).bind(Date.now(), row.id).run());
@@ -146,19 +150,22 @@ async function loadMembership(c: Ctx, wid: string | undefined) {
   if (!wid || !/^[0-9A-HJKMNP-TV-Z]{26}$/.test(wid)) throw new AppError("not_found", "Workspace not found");
   const key = c.get("apiKey");
   if (key) {
-    const w = await c.env.DB.prepare(`SELECT id, name, inbound_alias FROM workspaces WHERE id = ?`)
-      .bind(wid)
-      .first<{ id: string; name: string; inbound_alias: string }>();
-    if (!w || key.workspace_id !== wid) throw new AppError("not_found", "Workspace not found");
-    c.set("membership", { workspace_id: w.id, workspace_name: w.name, inbound_alias: w.inbound_alias, role: key.role });
+    // The key lookup already joined its workspace.
+    if (key.workspace_id !== wid) throw new AppError("not_found", "Workspace not found");
+    c.set("membership", { workspace_id: wid, workspace_name: key.workspace_name, inbound_alias: key.inbound_alias, role: key.role });
     return;
   }
-  const m = await c.env.DB.prepare(
-    `SELECT w.id AS workspace_id, w.name AS workspace_name, w.inbound_alias, m.role
-     FROM memberships m JOIN workspaces w ON w.id = m.workspace_id WHERE m.workspace_id = ? AND m.user_id = ?`,
-  )
-    .bind(wid, c.get("user").id)
-    .first<{ workspace_id: string; workspace_name: string; inbound_alias: string; role: Role }>();
+  // Normally already read together with the session (one query per request).
+  const pre = c.get("preloadedMembership");
+  const m =
+    pre !== undefined && (pre === null || pre.workspace_id === wid)
+      ? pre
+      : await c.env.DB.prepare(
+          `SELECT w.id AS workspace_id, w.name AS workspace_name, w.inbound_alias, m.role
+           FROM memberships m JOIN workspaces w ON w.id = m.workspace_id WHERE m.workspace_id = ? AND m.user_id = ?`,
+        )
+          .bind(wid, c.get("user").id)
+          .first<{ workspace_id: string; workspace_name: string; inbound_alias: string; role: Role }>();
   // Same answer for "doesn't exist" and "not yours" so ids can't be probed.
   if (!m) throw new AppError("not_found", "Workspace not found");
   c.set("membership", m);

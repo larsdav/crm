@@ -29,6 +29,7 @@ import { TENANT_MIGRATIONS } from "./tenant-schema";
 import { buildCatalog, type ReportObjectInfo, type ReportSpec } from "../../shared/reports";
 import { compileReport } from "../reports";
 import { isReservedDomain } from "../enrich";
+import { batchesBySize, fitWebhookEvent } from "../lib/batch";
 import { MAX_OBJECT_DEFS, type objectDefPatch } from "../../shared/schema";
 import type { z } from "zod";
 
@@ -127,9 +128,17 @@ export interface InboundEmail {
   ignore_addresses: string[];
 }
 
+/** Daily caps per workspace (UTC day). Per-user email caps live in the control plane. */
+export const DAILY_LIMITS = { email: 500, enrich: 300 } as const;
+/** How long history that nobody reads any more is kept. The audit log (events) is kept longest. */
+export const RETENTION_DAYS = { events: 730, automation_runs: 90, suggestions: 90 } as const;
+
 export class WorkspaceDO extends DurableObject<Env> {
   private sql: SqlStorage;
   private dispatchScheduled = false;
+  private dashboardCache = new Map<string, { seq: number; value: Values }>();
+  /** Set once the workspace is deleted: this instance has no tables left, so background work must stop. */
+  private wiped = false;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -313,23 +322,27 @@ export class WorkspaceDO extends DurableObject<Env> {
   }
 
   /** The rep's "Today" view: what to do now and what is slipping. */
-  async today(userId: string, now = Date.now()): Promise<Values> {
-    const endOfDay = now + DAY;
-    const today = new Date(now).toISOString().slice(0, 10);
-    const in14 = new Date(now + 14 * DAY).toISOString().slice(0, 10);
+  async today(userId: string, now = Date.now(), tzOffsetMinutes = 0): Promise<Values> {
+    // Day boundaries are the user's local day. `tzOffsetMinutes` is what the
+    // browser's Date.getTimezoneOffset() returns (UTC minus local, in minutes).
+    const shift = tzOffsetMinutes * 60_000;
+    const local = now - shift;
+    const startOfDay = local - (((local % DAY) + DAY) % DAY) + shift;
+    const today = new Date(local).toISOString().slice(0, 10);
+    const in14 = new Date(local + 14 * DAY).toISOString().slice(0, 10);
     return {
       overdue: this.rows(
         `SELECT * FROM tasks WHERE deleted_at IS NULL AND done_at IS NULL AND (assignee_id = ? OR assignee_id IS NULL)
          AND due_at < ? ORDER BY due_at LIMIT 100`,
         userId,
-        now - (now % DAY),
+        startOfDay,
       ),
       due_today: this.rows(
         `SELECT * FROM tasks WHERE deleted_at IS NULL AND done_at IS NULL AND (assignee_id = ? OR assignee_id IS NULL)
          AND due_at >= ? AND due_at < ? ORDER BY due_at LIMIT 100`,
         userId,
-        now - (now % DAY),
-        endOfDay - (now % DAY),
+        startOfDay,
+        startOfDay + DAY,
       ),
       closing_soon: this.rows(
         `${SELECT.deals} WHERE t.deleted_at IS NULL AND s.kind = 'open' AND (t.owner_id = ? OR t.owner_id IS NULL)
@@ -535,6 +548,8 @@ export class WorkspaceDO extends DurableObject<Env> {
     for (const ws of this.ctx.getWebSockets()) ws.close(4404, "Workspace deleted");
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();
+    this.wiped = true;
+    this.dashboardCache.clear();
   }
 
   // ---------------------------------------------------------------- export / backup / restore
@@ -566,6 +581,7 @@ export class WorkspaceDO extends DurableObject<Env> {
     if (!EXPORT_TABLES[table]) throw new AppError("bad_request", "Unknown table");
     const known = new Set(this.sql.exec(`SELECT name FROM pragma_table_info(?)`, table).toArray().map((r) => r.name as string));
     let n = 0;
+    this.dashboardCache.clear();
     this.ctx.storage.transactionSync(() => {
       for (const r of rows) {
         const cols = Object.keys(r).filter((c) => known.has(c));
@@ -948,8 +964,9 @@ export class WorkspaceDO extends DurableObject<Env> {
                 return;
               }
               const links: [string, string][] = [target];
-              const parent = this.sql.exec(`SELECT company_id FROM ${target[0]} WHERE id = ?`, target[1]).toArray()[0];
-              if (target[0] !== "companies" && parent?.company_id) links.push(["companies", parent.company_id as string]);
+              // Roll the note up to the account. Companies have no company_id column, so only ask for people and deals.
+              const parent = target[0] === "companies" ? null : this.sql.exec(`SELECT company_id FROM ${target[0]} WHERE id = ?`, target[1]).toArray()[0];
+              if (parent?.company_id) links.push(["companies", parent.company_id as string]);
               this.insertActivity(
                 { type: (r.kind as string) ?? "note", subject: (r.subject as string) ?? null, body: r.body as string, occurred_at: (r.occurred_at as number) ?? Date.now(), actor_id: actor.id, source: "import", external_id: ext },
                 links,
@@ -1086,6 +1103,7 @@ export class WorkspaceDO extends DurableObject<Env> {
    * alarm retries, so receivers should dedupe on the event id.
    */
   async alarm(): Promise<void> {
+    if (this.wiped) return;
     const wid = this.workspaceId();
     if (!wid) return;
     const pending = this.sql.exec(`SELECT * FROM events WHERE dispatched = 0 ORDER BY seq LIMIT 100`).toArray();
@@ -1101,7 +1119,7 @@ export class WorkspaceDO extends DurableObject<Env> {
       const name = `${e.object_type}.${e.type}`;
       const subscribed = hooks.filter((h) => (h.events as string[]).some((x) => x === "*" || x === name));
       if (subscribed.length) {
-        const event = this.webhookEvent(wid, e, name);
+        const event = fitWebhookEvent(this.webhookEvent(wid, e, name));
         for (const h of subscribed) {
           messages.push({ body: { kind: "webhook", workspace_id: wid, webhook_id: h.id as string, url: h.url as string, secret: h.secret as string, event } });
         }
@@ -1109,7 +1127,7 @@ export class WorkspaceDO extends DurableObject<Env> {
       // Look up a company's website when it gets (or changes) its domain.
       if (this.env.ENRICHMENT !== "off" && e.object_type === "companies" && (e.type === "created" || (e.type === "updated" && "domain" in JSON.parse(e.data as string)))) {
         const co = this.sql.exec(`SELECT domain, enriched_at FROM companies WHERE id = ? AND deleted_at IS NULL`, e.object_id).toArray()[0];
-        if (co?.domain && !isReservedDomain(co.domain as string) && (e.type === "updated" || !co.enriched_at)) messages.push({ body: { kind: "enrich", workspace_id: wid, company_id: e.object_id as string } });
+        if (co?.domain && !isReservedDomain(co.domain as string) && (e.type === "updated" || !co.enriched_at) && this.takeDaily("enrich", DAILY_LIMITS.enrich)) messages.push({ body: { kind: "enrich", workspace_id: wid, company_id: e.object_id as string } });
       }
       if (e.object_type === "activities" && aiJobs) {
         if (e.type === "created" && JSON.parse(e.data as string).type !== "system") {
@@ -1125,7 +1143,7 @@ export class WorkspaceDO extends DurableObject<Env> {
       }
     }
 
-    for (let i = 0; i < messages.length; i += 100) await this.env.EVENTS.sendBatch(messages.slice(i, i + 100));
+    for (const batch of batchesBySize(messages)) await this.env.EVENTS.sendBatch(batch);
     for (const [a, e] of delayed) {
       try {
         await this.env.AUTOMATIONS.create({
@@ -1753,6 +1771,25 @@ export class WorkspaceDO extends DurableObject<Env> {
 
   /** Pipeline, forecast, win-rate and activity numbers for the dashboard (one currency at a time). */
   async dashboard(opts: { pipeline_id?: string; owner_id?: string; currency?: string }, now = Date.now()): Promise<Values> {
+    // Every change to CRM data appends an event, so the highest event number
+    // tells us whether a cached answer is still right. The hour is in the key
+    // because the time windows (months, last 30/90 days) move with the clock.
+    const key = JSON.stringify([opts.pipeline_id ?? null, opts.owner_id ?? null, opts.currency ?? null, Math.floor(now / 3_600_000)]);
+    const seq = Number(this.sql.exec(`SELECT coalesce(max(seq), 0) AS s FROM events`).one().s);
+    const hit = this.dashboardCache.get(key);
+    if (hit && hit.seq === seq) return hit.value;
+    const value = this.computeDashboard(opts, now);
+    if (this.dashboardCache.size >= 50) this.dashboardCache.clear();
+    this.dashboardCache.set(key, { seq, value });
+    return value;
+  }
+
+  /** How many dashboard answers are currently cached (for tests). */
+  async dashboardCacheSize(): Promise<number> {
+    return this.dashboardCache.size;
+  }
+
+  private computeDashboard(opts: { pipeline_id?: string; owner_id?: string; currency?: string }, now: number): Values {
     const pipeline = opts.pipeline_id ?? (this.sql.exec(`SELECT id FROM pipelines ORDER BY position LIMIT 1`).toArray()[0]?.id as string);
     const currencies = this.rows(`SELECT currency, count(*) AS n FROM deals WHERE deleted_at IS NULL GROUP BY currency ORDER BY n DESC`);
     const currency = opts.currency ?? (currencies[0]?.currency as string) ?? "USD";
@@ -1821,6 +1858,38 @@ export class WorkspaceDO extends DurableObject<Env> {
     };
   }
 
+  // ---------------------------------------------------------------- quotas and retention
+
+  /**
+   * Count one use of a daily-capped action. Returns false (and counts nothing)
+   * once the workspace has reached `limit` for the current UTC day.
+   */
+  private takeDaily(name: keyof typeof DAILY_LIMITS, limit: number, now = Date.now()): boolean {
+    const day = new Date(now).toISOString().slice(0, 10);
+    const key = `quota:${day}:${name}`;
+    const used = Number(this.sql.exec(`SELECT value FROM meta WHERE key = ?`, key).toArray()[0]?.value ?? 0);
+    if (used >= limit) return false;
+    this.sql.exec(`INSERT INTO meta (key, value) VALUES (?, '1') ON CONFLICT (key) DO UPDATE SET value = CAST(value AS INTEGER) + 1`, key);
+    if (used === 0) this.sql.exec(`DELETE FROM meta WHERE key LIKE 'quota:%' AND key NOT LIKE ?`, `quota:${day}:%`);
+    return true;
+  }
+
+  /** Reserve one of today's uses of a capped action (outbound email, website lookups). */
+  async reserveDaily(name: keyof typeof DAILY_LIMITS, limit: number = DAILY_LIMITS[name], now = Date.now()): Promise<boolean> {
+    return this.takeDaily(name, limit, now);
+  }
+
+  /** Nightly housekeeping: drop history past its retention period. Returns rows removed per table. */
+  async prune(now = Date.now()): Promise<Record<string, number>> {
+    const del = (sql: string, ...args: SqlStorageValue[]) => this.sql.exec(sql, ...args).rowsWritten;
+    return {
+      automation_runs: del(`DELETE FROM automation_runs WHERE at < ? AND status <> 'running'`, now - RETENTION_DAYS.automation_runs * DAY),
+      suggestions: del(`DELETE FROM suggestions WHERE status <> 'open' AND resolved_at < ?`, now - RETENTION_DAYS.suggestions * DAY),
+      events: del(`DELETE FROM events WHERE dispatched = 1 AND at < ?`, now - RETENTION_DAYS.events * DAY),
+      ai_cache: del(`DELETE FROM ai_cache WHERE created_at < ?`, now - 30 * DAY),
+    };
+  }
+
   private workspaceId(): string | null {
     return (this.sql.exec(`SELECT value FROM meta WHERE key = 'workspace_id'`).toArray()[0]?.value as string) ?? null;
   }
@@ -1850,6 +1919,8 @@ export class WorkspaceDO extends DurableObject<Env> {
   }
 
   private broadcast(event: ChangeEvent) {
+    // Every write path announces itself here, including ones that add no audit event (imports).
+    this.dashboardCache.clear();
     const msg = JSON.stringify(event);
     for (const ws of this.ctx.getWebSockets()) {
       try {
@@ -1882,6 +1953,7 @@ export class WorkspaceDO extends DurableObject<Env> {
       this.dispatchScheduled = true;
       queueMicrotask(() => {
         this.dispatchScheduled = false;
+        if (this.wiped) return;
         this.ctx.storage
           .getAlarm()
           .then((at) => (at === null ? this.ctx.storage.setAlarm(Date.now() + 200) : undefined))

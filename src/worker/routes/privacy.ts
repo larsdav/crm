@@ -3,6 +3,7 @@ import { z } from "zod";
 import { type AppEnv, type Ctx, jsonBody, parse, requireRole, workspaceStub } from "../lib/context";
 import { AppError } from "../lib/errors";
 import { destroySession } from "../lib/session";
+import { enqueuePurge } from "../queue";
 
 const ID = /^[0-9A-HJKMNP-TV-Z]{26}$/;
 const humanOnly = (c: Ctx) => {
@@ -31,10 +32,9 @@ privacy.post("/people/:id/erase", async (c) => {
   const id = c.req.param("id");
   if (!ID.test(id)) throw new AppError("not_found", "Person not found");
   const r = (await stub(c).erasePerson(id, { id: c.get("user").id })) as { raw_keys: string[]; activity_ids: string[]; deleted: number; redacted: number };
-  if (r.raw_keys.length) await c.env.FILES.delete(r.raw_keys);
-  if (r.activity_ids.length && (c.env as { VECTORS?: unknown }).VECTORS) {
-    await c.env.VECTORS.deleteByIds(r.activity_ids.flatMap((a) => [0, 1, 2, 3].map((i) => `${a}:${i}`)));
-  }
+  // Stored email files and search vectors are purged from the queue, which
+  // retries until it succeeds: an erasure must not be left half done by a blip.
+  await enqueuePurge(c.env, c.get("membership").workspace_id, r.raw_keys, r.activity_ids);
   return c.json({ ok: true, activities_deleted: r.deleted, activities_redacted: r.redacted });
 });
 

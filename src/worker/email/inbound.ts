@@ -29,10 +29,10 @@ export async function handleInboundEmail(message: ForwardableEmailMessage, env: 
     .all<{ id: string; email: string; role: string }>();
   const actor = members.find((m) => m.email === sender);
   if (!actor || actor.role === "viewer") return message.setReject("Sender is not allowed to log to this workspace");
-  if (!senderAuthenticated(message.headers, sender)) return message.setReject("Sender could not be authenticated");
 
   const raw = await new Response(message.raw).arrayBuffer();
   const parsed = await PostalMime.parse(raw);
+  if (!senderAuthenticated(trustedAuthResults(parsed.headers, message.headers), sender)) return message.setReject("Sender could not be authenticated");
   const messageId = (parsed.messageId ?? `<${ulid()}@generated>`).slice(0, 500);
 
   // Keep the original for audit/re-processing.
@@ -65,14 +65,15 @@ export async function handleInboundEmail(message: ForwardableEmailMessage, env: 
  * True when an RFC 8601 Authentication-Results header shows DMARC pass, or
  * SPF/DKIM pass for the sender's own domain (or a parent domain of it).
  */
-export function senderAuthenticated(headers: Headers, sender: string): boolean {
+export function senderAuthenticated(headers: Headers | string, sender: string): boolean {
   const domain = sender.split("@")[1]?.toLowerCase();
   if (!domain) return false;
   const aligned = (d: string | undefined) => {
     const v = (d ?? "").toLowerCase().replace(/^.*@/, "");
-    return !!v && (v === domain || domain.endsWith(`.${v}`));
+    // A parent domain may vouch for a subdomain, but a bare TLD ("com") never can.
+    return !!v && (v === domain || (v.includes(".") && domain.endsWith(`.${v}`)));
   };
-  const raw = headers.get("authentication-results") ?? "";
+  const raw = typeof headers === "string" ? headers : (headers.get("authentication-results") ?? "");
   for (const clause of raw.split(";").map((c) => c.trim().toLowerCase())) {
     const m = /^(spf|dkim|dmarc)=(\w+)(.*)$/s.exec(clause);
     if (!m || m[2] !== "pass") continue;
@@ -82,6 +83,18 @@ export function senderAuthenticated(headers: Headers, sender: string): boolean {
     if (m[1] === "dkim" && (aligned(props["header.d"]) || aligned(props["header.i"]))) return true;
   }
   return false;
+}
+
+/**
+ * The one Authentication-Results header to believe: the topmost, which is the
+ * one our own mail server (Cloudflare Email Routing) put there. A sender can
+ * include any number of forged copies in the message, but they sit below it.
+ * `Headers.get()` would merge them all into one string, so the parsed header
+ * list (which keeps them apart, in order) is used instead.
+ */
+export function trustedAuthResults(parsed: { key: string; value: string }[] | undefined, fallback: Headers): string {
+  const own = (parsed ?? []).filter((h) => h.key.toLowerCase() === "authentication-results");
+  return own.length ? own[0].value : (fallback.get("authentication-results") ?? "");
 }
 
 export function aliasFromAddress(to: string, domain: string): string | null {

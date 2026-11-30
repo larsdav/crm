@@ -67,9 +67,9 @@ export class SoftAuthenticator {
     };
   }
 
-  async assert(options: { challenge: string }, overrides: { origin?: string } = {}) {
+  async assert(options: { challenge: string }, overrides: { origin?: string; flags?: number } = {}) {
     this.counter++;
-    const authData = concat(await sha256(new TextEncoder().encode(this.rpId)), new Uint8Array([0x05]), u32(this.counter));
+    const authData = concat(await sha256(new TextEncoder().encode(this.rpId)), new Uint8Array([overrides.flags ?? 0x05]), u32(this.counter));
     const clientDataJSON = new TextEncoder().encode(
       JSON.stringify({ type: "webauthn.get", challenge: options.challenge, origin: overrides.origin ?? this.origin, crossOrigin: false }),
     );

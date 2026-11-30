@@ -60,7 +60,8 @@ describe("erasing a person", () => {
     expect(erased.json).toMatchObject({ ok: true, activities_deleted: 1, activities_redacted: 1 });
 
     expect((await api(w(`/people/${erin.object_id}`), { session: owner })).status).toBe(404);
-    expect(await env.FILES.get(`emails/${wid}/solo-1.eml`)).toBeNull();
+    // Files are purged from the queue (retried until done), so allow it a moment.
+    await waitFor(async () => (await env.FILES.get(`emails/${wid}/solo-1.eml`)) === null);
     expect(await env.FILES.get(`emails/${wid}/group-1.eml`)).not.toBeNull();
 
     // The shared email survives for the other participant, without Erin.

@@ -15,6 +15,7 @@ import {
 import { type AppEnv, type Ctx, jsonBody, parse, requireRole, workspaceStub } from "../lib/context";
 import { AppError } from "../lib/errors";
 import { isSafeOutboundUrl } from "../lib/net";
+import { takeUserDaily } from "../lib/usage";
 import { randomToken, sha256, ulid } from "../lib/util";
 
 /** Tenant-scoped Phase 2 routes, mounted at /api/w/:wid (before the generic record routes). */
@@ -143,6 +144,10 @@ phase2.post("/emails", async (c) => {
   if (!rl.success) throw new AppError("rate_limited", "You're sending a lot of email. Wait a minute and try again.");
   const person = (await stub(c).get("people", input.person_id)) as { email?: string | null; first_name?: string };
   if (!person.email) throw new AppError("validation", "This person has no email address");
+  // Daily caps on top of the per-minute limit: mail goes out under our domain,
+  // so one account must not be able to use the CRM as a bulk sender.
+  if (!(await takeUserDaily(c.env.DB, user.id, "email"))) throw new AppError("rate_limited", "You've reached today's limit for emails sent from the CRM. It resets at midnight UTC.");
+  if (!(await stub(c).reserveDaily("email"))) throw new AppError("rate_limited", "This workspace has reached today's limit for emails sent from the CRM. It resets at midnight UTC.");
 
   const m = c.get("membership");
   const fromAddress = `${m.inbound_alias}@${c.env.INBOUND_DOMAIN}`;
