@@ -3,7 +3,7 @@ import { Link, Navigate, Outlet, useNavigate, useParams } from "@tanstack/react-
 import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { Role } from "../lib/api";
 import { api, ApiError } from "../lib/api";
-import { useHotkey, useLiveUpdates, useMe, useObjects } from "../lib/hooks";
+import { useFeatures, useHotkey, useLiveUpdates, useMe, useObjects } from "../lib/hooks";
 import { CreateDialog, type CreateType } from "./RecordForms";
 import { Button, cx, FullPageSpinner, QueryError, useToast } from "./ui";
 
@@ -70,6 +70,8 @@ export function Shell() {
   const ws = me.data?.workspaces.find((w) => w.id === wid);
   useLiveUpdates(wid, me.data?.user.id);
   const objects = useObjects(wid);
+  // Warm the feature flags once per workspace so AI panels don't pop in after their page has rendered.
+  useFeatures(wid);
   useEffect(() => {
     try {
       localStorage.setItem("last-workspace", wid);

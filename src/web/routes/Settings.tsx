@@ -1,16 +1,17 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useEffect, useState } from "react";
 import { useWorkspace } from "../components/Shell";
-import { Badge, Button, Card, Field, Input, Select, TypeToConfirm, useToast } from "../components/ui";
+import { Badge, Button, Card, Field, FieldAction, Input, QueryError, Select, SkeletonList, TypeToConfirm, useConfirm, useCopy, useToast } from "../components/ui";
 import { api, ApiError, type FieldDef } from "../lib/api";
 import { guessField, IMPORT_FIELDS, parseCsv } from "../lib/csv";
 import { TYPE_LABEL } from "../lib/format";
-import { useFields, useMe, useMembers, useObjects } from "../lib/hooks";
+import { invalidateConfig, invalidateRecords, useFields, useMe, useMembers, useObjects } from "../lib/hooks";
 import type { ObjectDef } from "../lib/api";
 import { ApiKeys, Automations, Duplicates, Webhooks } from "./Automation";
 import { SwitchCrm } from "./Importer";
-import { startRegistration } from "@simplewebauthn/browser";
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export function SettingsPage() {
   const { isAdmin, canEdit, role } = useWorkspace();
@@ -38,7 +39,7 @@ export function SettingsPage() {
 
 function EmailCapture() {
   const { inboundAddress } = useWorkspace();
-  const toast = useToast();
+  const copy = useCopy();
   return (
     <Card title="Email capture">
       <p className="mb-3 text-sm text-muted">
@@ -47,14 +48,7 @@ function EmailCapture() {
       </p>
       <div className="flex gap-2">
         <Input readOnly value={inboundAddress} aria-label="Forwarding address" onFocus={(e) => e.target.select()} />
-        <Button
-          onClick={async () => {
-            await navigator.clipboard.writeText(inboundAddress);
-            toast({ message: "Address copied", tone: "info" });
-          }}
-        >
-          Copy
-        </Button>
+        <Button onClick={() => copy(inboundAddress, "Address copied")}>Copy</Button>
       </div>
     </Card>
   );
@@ -68,7 +62,7 @@ function WorkspaceSettings() {
   const current = me.data?.workspaces.find((w) => w.id === wid)?.name ?? "";
   const [name, setName] = useState(current);
   const save = useMutation({
-    mutationFn: () => api(`/w/${wid}`, { method: "PATCH", body: { name } }),
+    mutationFn: () => api(`/w/${wid}`, { method: "PATCH", body: { name: name.trim() } }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["me"] });
       toast({ message: "Saved", tone: "info" });
@@ -77,20 +71,22 @@ function WorkspaceSettings() {
   return (
     <Card title="Workspace">
       <form
-        className="flex items-end gap-2"
+        className="flex items-start gap-2"
         onSubmit={(e) => {
           e.preventDefault();
-          save.mutate();
+          if (name.trim() && name.trim() !== current && !save.isPending) save.mutate();
         }}
       >
-        <div className="flex-1">
+        <div className="min-w-0 flex-1">
           <Field label="Name" error={save.error?.message}>
-            {(p) => <Input {...p} value={name} onChange={(e) => setName(e.target.value)} />}
+            {(p) => <Input {...p} required maxLength={80} autoComplete="off" value={name} onChange={(e) => setName(e.target.value)} />}
           </Field>
         </div>
-        <Button type="submit" loading={save.isPending} disabled={!name.trim() || name === current}>
-          Save
-        </Button>
+        <FieldAction>
+          <Button type="submit" loading={save.isPending} disabled={!name.trim() || name.trim() === current}>
+            Save
+          </Button>
+        </FieldAction>
       </form>
       {role === "owner" && <DeleteWorkspace name={current} />}
     </Card>
@@ -137,12 +133,14 @@ function Members() {
   const members = useMembers(wid);
   const qc = useQueryClient();
   const toast = useToast();
+  const confirm = useConfirm();
   const [email, setEmail] = useState("");
+  const [emailError, setEmailError] = useState<string | null>(null);
   const [role, setRole] = useState("member");
   const [devLink, setDevLink] = useState<string | null>(null);
   const refresh = () => qc.invalidateQueries({ queryKey: ["w", wid, "members"] });
   const invite = useMutation({
-    mutationFn: () => api<{ dev_link?: string }>(`/w/${wid}/invites`, { body: { email, role } }),
+    mutationFn: () => api<{ dev_link?: string }>(`/w/${wid}/invites`, { body: { email: email.trim(), role } }),
     onSuccess: (r) => {
       setEmail("");
       setDevLink(r.dev_link ?? null);
@@ -160,7 +158,11 @@ function Members() {
     onSuccess: refresh,
     onError: (e) => toast({ message: e.message, tone: "error" }),
   });
-  const revoke = useMutation({ mutationFn: (id: string) => api(`/w/${wid}/invites/${id}`, { method: "DELETE" }), onSuccess: refresh });
+  const revoke = useMutation({
+    mutationFn: (id: string) => api(`/w/${wid}/invites/${id}`, { method: "DELETE" }),
+    onSuccess: refresh,
+    onError: (e) => toast({ message: e.message, tone: "error" }),
+  });
   const transfer = useMutation({
     mutationFn: (uid: string) => api(`/w/${wid}/transfer-ownership`, { body: { user_id: uid } }),
     onSuccess: () => {
@@ -173,6 +175,8 @@ function Members() {
 
   return (
     <Card title="Members">
+      {members.isLoading && <SkeletonList rows={2} />}
+      {members.error && <QueryError error={members.error} retry={() => members.refetch()} title="Couldn't load members" />}
       <ul className="divide-y divide-border">
         {members.data?.members.map((m) => (
           <li key={m.id} className="flex items-center gap-3 py-2 text-sm">
@@ -182,17 +186,26 @@ function Members() {
             </div>
             {isAdmin && m.role !== "owner" && m.id !== userId ? (
               <>
-                <Select aria-label={`Role for ${m.email}`} className="w-28" value={m.role} onChange={(e) => changeRole.mutate({ uid: m.id, role: e.target.value })}>
+                <Select aria-label={`Role for ${m.email}`} className="w-32" value={m.role} disabled={changeRole.isPending} onChange={(e) => changeRole.mutate({ uid: m.id, role: e.target.value })}>
                   <option value="admin">Admin</option>
                   <option value="member">Member</option>
                   <option value="viewer">Viewer</option>
                 </Select>
                 {myRole === "owner" && (
-                  <Button size="sm" variant="ghost" onClick={() => confirm(`Make ${m.name ?? m.email} the owner? You'll become an admin.`) && transfer.mutate(m.id)}>
+                  <Button size="sm" variant="ghost" loading={transfer.isPending && transfer.variables === m.id} onClick={async () => (await confirm({ title: `Make ${m.name ?? m.email} the owner?`, body: "They'll be able to delete the workspace and manage backups. You'll become an admin.", action: "Make owner" })) && transfer.mutate(m.id)}>
                     Make owner
                   </Button>
                 )}
-                <Button size="sm" variant="ghost" className="text-danger" onClick={() => removeMember.mutate(m.id)}>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="text-danger"
+                  loading={removeMember.isPending && removeMember.variables === m.id}
+                  onClick={async () =>
+                    (await confirm({ title: `Remove ${m.name ?? m.email}?`, body: "They lose access to this workspace straight away. Records they own stay as they are.", action: "Remove member", danger: true })) &&
+                    removeMember.mutate(m.id)
+                  }
+                >
                   Remove
                 </Button>
               </>
@@ -205,7 +218,7 @@ function Members() {
           <li key={i.id} className="flex items-center gap-3 py-2 text-sm">
             <p className="min-w-0 flex-1 truncate text-muted">{i.email}</p>
             <Badge tone="warning">invited · {i.role}</Badge>
-            <Button size="sm" variant="ghost" onClick={() => revoke.mutate(i.id)}>
+            <Button size="sm" variant="ghost" loading={revoke.isPending && revoke.variables === i.id} onClick={() => revoke.mutate(i.id)}>
               Revoke
             </Button>
           </li>
@@ -213,25 +226,46 @@ function Members() {
       </ul>
       {isAdmin && (
         <form
-          className="mt-4 flex flex-wrap items-end gap-2"
+          className="mt-4 flex flex-wrap items-start gap-2"
+          noValidate
           onSubmit={(e) => {
             e.preventDefault();
+            if (invite.isPending) return;
+            if (!EMAIL_RE.test(email.trim())) return setEmailError("Enter an email address like teammate@company.com.");
+            setEmailError(null);
             invite.mutate();
           }}
         >
           <div className="min-w-48 flex-1">
-            <Field label="Invite by email" error={invite.error?.message}>
-              {(p) => <Input {...p} type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="teammate@company.com" />}
+            <Field label="Invite by email" error={emailError ?? invite.error?.message}>
+              {(p) => (
+                <Input
+                  {...p}
+                  type="email"
+                  inputMode="email"
+                  autoComplete="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  value={email}
+                  onChange={(e) => {
+                    setEmail(e.target.value);
+                    if (emailError) setEmailError(null);
+                  }}
+                  placeholder="teammate@company.com"
+                />
+              )}
             </Field>
           </div>
-          <Select aria-label="Role" className="w-28" value={role} onChange={(e) => setRole(e.target.value)}>
-            <option value="member">Member</option>
-            <option value="admin">Admin</option>
-            <option value="viewer">Viewer</option>
-          </Select>
-          <Button type="submit" variant="primary" loading={invite.isPending} disabled={!email}>
-            Invite
-          </Button>
+          <FieldAction>
+            <Select aria-label="Role" className="w-32" value={role} onChange={(e) => setRole(e.target.value)}>
+              <option value="member">Member</option>
+              <option value="admin">Admin</option>
+              <option value="viewer">Viewer</option>
+            </Select>
+            <Button type="submit" variant="primary" loading={invite.isPending} disabled={!email.trim()}>
+              Invite
+            </Button>
+          </FieldAction>
         </form>
       )}
       {devLink && (
@@ -256,9 +290,11 @@ function CustomObjects() {
   const [icon, setIcon] = useState(ICONS[1]);
   const [links, setLinks] = useState({ companies: true, people: false, deals: false });
   const [deleting, setDeleting] = useState<ObjectDef | null>(null);
-  const refresh = () => qc.invalidateQueries({ queryKey: ["w", wid] });
+  const toast = useToast();
+  // Object definitions feed the sidebar, the field list and the report catalog.
+  const refresh = () => invalidateConfig(qc, wid, "objects", "fields", "reports");
   const create = useMutation({
-    mutationFn: () => api<ObjectDef>(`/w/${wid}/objects`, { body: { singular, plural: plural || `${singular}s`, icon, links } }),
+    mutationFn: () => api<ObjectDef>(`/w/${wid}/objects`, { body: { singular: singular.trim(), plural: plural.trim() || `${singular.trim()}s`, icon, links } }),
     onSuccess: (o) => {
       setSingular("");
       setPlural("");
@@ -269,12 +305,15 @@ function CustomObjects() {
   const toggle = useMutation({
     mutationFn: (v: { id: string; links: Record<string, boolean> }) => api(`/w/${wid}/objects/${v.id}`, { method: "PATCH", body: { links: v.links } }),
     onSuccess: refresh,
+    onError: (e) => toast({ message: e.message, tone: "error" }),
   });
   const remove = useMutation({
     mutationFn: (id: string) => api(`/w/${wid}/objects/${id}`, { method: "DELETE" }),
     onSuccess: () => {
       setDeleting(null);
       refresh();
+      // Its records disappear from related lists, search and reports too.
+      invalidateRecords(qc, wid);
     },
   });
   const LINKS = [
@@ -288,6 +327,8 @@ function CustomObjects() {
         Track things beyond people, companies and deals, like projects, contracts, properties or tickets. Each gets its own page, fields, timeline
         and tasks, and can link to companies, people or deals.
       </p>
+      {objects.isLoading && <SkeletonList rows={1} className="mb-4" />}
+      {objects.error && <QueryError className="mb-4" error={objects.error} retry={() => objects.refetch()} title="Couldn't load custom objects" />}
       {objects.data?.length ? (
         <ul className="mb-4 divide-y divide-border">
           {objects.data.map((o) => (
@@ -303,6 +344,7 @@ function CustomObjects() {
                     <input
                       type="checkbox"
                       checked={!!o[`link_${k}`]}
+                      disabled={toggle.isPending}
                       onChange={(e) => toggle.mutate({ id: o.id, links: { [k]: e.target.checked } })}
                     />
                     {label}
@@ -317,15 +359,15 @@ function CustomObjects() {
         </ul>
       ) : null}
       <form
-        className="grid gap-2 sm:grid-cols-[auto_1fr_1fr_auto] sm:items-end"
+        className="grid grid-cols-1 gap-2 sm:grid-cols-[auto_minmax(0,1fr)_minmax(0,1fr)_auto] sm:items-start"
         onSubmit={(e: FormEvent) => {
           e.preventDefault();
-          create.mutate();
+          if (singular.trim() && !create.isPending) create.mutate();
         }}
       >
         <Field label="Icon">
           {(p) => (
-            <Select {...p} value={icon} onChange={(e) => setIcon(e.target.value)} className="w-16">
+            <Select {...p} value={icon} onChange={(e) => setIcon(e.target.value)} className="w-20">
               {ICONS.map((i) => (
                 <option key={i} value={i}>
                   {i}
@@ -335,14 +377,16 @@ function CustomObjects() {
           )}
         </Field>
         <Field label="Name (one)" error={create.error?.message}>
-          {(p) => <Input {...p} value={singular} onChange={(e) => setSingular(e.target.value)} placeholder="Project" />}
+          {(p) => <Input {...p} autoComplete="off" maxLength={40} value={singular} onChange={(e) => setSingular(e.target.value)} placeholder="Project" />}
         </Field>
         <Field label="Name (many)">
-          {(p) => <Input {...p} value={plural} onChange={(e) => setPlural(e.target.value)} placeholder={singular ? `${singular}s` : "Projects"} />}
+          {(p) => <Input {...p} autoComplete="off" maxLength={40} value={plural} onChange={(e) => setPlural(e.target.value)} placeholder={singular ? `${singular}s` : "Projects"} />}
         </Field>
-        <Button type="submit" loading={create.isPending} disabled={!singular.trim()}>
-          Add object
-        </Button>
+        <FieldAction className="max-sm:pt-0">
+          <Button type="submit" className="max-sm:w-full" loading={create.isPending} disabled={!singular.trim()}>
+            Add object
+          </Button>
+        </FieldAction>
         <fieldset className="flex flex-wrap gap-4 text-sm sm:col-span-4">
           <legend className="mb-1 text-xs text-muted">Can link to</legend>
           {LINKS.map(([k, label]) => (
@@ -372,24 +416,35 @@ function CustomObjects() {
   );
 }
 
+const FIELD_TYPES = [
+  ["text", "Text"],
+  ["number", "Number"],
+  ["date", "Date"],
+  ["select", "Dropdown"],
+  ["checkbox", "Checkbox"],
+  ["url", "Link (URL)"],
+] as const;
+
 function CustomFields() {
   const { wid } = useWorkspace();
   const fields = useFields(wid);
   const objects = useObjects(wid);
   const qc = useQueryClient();
   const toast = useToast();
+  const confirm = useConfirm();
   const [objectType, setObjectType] = useState<FieldDef["object_type"]>("deals");
   const scopeLabel = (t: string) => TYPE_LABEL[t]?.many ?? objects.data?.find((o) => o.id === t)?.plural;
   const [label, setLabel] = useState("");
   const [type, setType] = useState<FieldDef["type"]>("text");
   const [options, setOptions] = useState("");
-  const refresh = () => qc.invalidateQueries({ queryKey: ["w", wid, "fields"] });
+  // Field definitions also shape the report catalog.
+  const refresh = () => invalidateConfig(qc, wid, "fields", "reports");
   const create = useMutation({
     mutationFn: () =>
       api(`/w/${wid}/fields`, {
         body: {
           object_type: objectType,
-          label,
+          label: label.trim(),
           type,
           options: type === "select" ? options.split(",").map((o) => o.trim()).filter(Boolean) : undefined,
         },
@@ -407,7 +462,11 @@ function CustomFields() {
   });
   return (
     <Card title="Custom fields">
-      {fields.data?.length ? (
+      {fields.isLoading ? (
+        <SkeletonList rows={2} className="mb-4" />
+      ) : fields.error ? (
+        <QueryError className="mb-4" error={fields.error} retry={() => fields.refetch()} title="Couldn't load custom fields" />
+      ) : fields.data?.length ? (
         <ul className="mb-4 divide-y divide-border">
           {fields.data.filter((f) => scopeLabel(f.object_type)).map((f) => (
             <li key={f.id} className="flex items-center gap-3 py-2 text-sm">
@@ -419,7 +478,10 @@ function CustomFields() {
                 size="sm"
                 variant="ghost"
                 className="text-danger"
-                onClick={() => confirm(`Delete "${f.label}" and its values on every record?`) && remove.mutate(f.id)}
+                loading={remove.isPending && remove.variables === f.id}
+                onClick={async () =>
+                  (await confirm({ title: `Delete the "${f.label}" field?`, body: "Its values are removed from every record. This can't be undone.", action: "Delete field", danger: true })) && remove.mutate(f.id)
+                }
               >
                 Delete
               </Button>
@@ -430,14 +492,14 @@ function CustomFields() {
         <p className="mb-4 text-sm text-muted">Add fields that match how you sell, like lead source, product interest or contract term.</p>
       )}
       <form
-        className="grid gap-2 sm:grid-cols-[1fr_1fr_1fr_auto] sm:items-end"
+        className="grid grid-cols-1 gap-2 sm:grid-cols-[repeat(3,minmax(0,1fr))_auto] sm:items-start"
         onSubmit={(e: FormEvent) => {
           e.preventDefault();
-          create.mutate();
+          if (label.trim() && !create.isPending) create.mutate();
         }}
       >
         <Field label="Label" error={create.error?.message}>
-          {(p) => <Input {...p} value={label} onChange={(e) => setLabel(e.target.value)} placeholder="Lead source" />}
+          {(p) => <Input {...p} autoComplete="off" maxLength={60} value={label} onChange={(e) => setLabel(e.target.value)} placeholder="Lead source" />}
         </Field>
         <Field label="Applies to">
           {(p) => (
@@ -456,21 +518,23 @@ function CustomFields() {
         <Field label="Type">
           {(p) => (
             <Select {...p} value={type} onChange={(e) => setType(e.target.value as FieldDef["type"])}>
-              {["text", "number", "date", "select", "checkbox", "url"].map((t) => (
+              {FIELD_TYPES.map(([t, name]) => (
                 <option key={t} value={t}>
-                  {t}
+                  {name}
                 </option>
               ))}
             </Select>
           )}
         </Field>
-        <Button type="submit" loading={create.isPending} disabled={!label.trim()}>
-          Add field
-        </Button>
+        <FieldAction className="max-sm:pt-0">
+          <Button type="submit" className="max-sm:w-full" loading={create.isPending} disabled={!label.trim() || (type === "select" && !options.trim())}>
+            Add field
+          </Button>
+        </FieldAction>
         {type === "select" && (
           <div className="sm:col-span-4">
             <Field label="Options (comma-separated)">
-              {(p) => <Input {...p} value={options} onChange={(e) => setOptions(e.target.value)} placeholder="Inbound, Referral, Outbound" />}
+              {(p) => <Input {...p} autoComplete="off" value={options} onChange={(e) => setOptions(e.target.value)} placeholder="Inbound, Referral, Outbound" />}
             </Field>
           </div>
         )}
@@ -486,15 +550,32 @@ function Import() {
   const [rows, setRows] = useState<string[][] | null>(null);
   const [mapping, setMapping] = useState<string[]>([]);
   const [result, setResult] = useState<{ created: number; skipped: { index: number; reason: string }[] } | null>(null);
+  const [fileError, setFileError] = useState<string | null>(null);
+  // Bumped to remount the file input, so the same file can be chosen again after an import.
+  const [inputKey, setInputKey] = useState(0);
   const fields = IMPORT_FIELDS[type];
+  const guess = (header: string[], t: "people" | "companies") => header.map((h) => guessField(h, IMPORT_FIELDS[t] as unknown as { key: string; aliases: string[] }[]));
 
   const onFile = async (file: File | undefined) => {
     setResult(null);
-    if (!file) return;
-    if (file.size > 5_000_000) return alert("Please split files larger than 5 MB.");
-    const parsed = parseCsv(await file.text());
-    setRows(parsed);
-    setMapping((parsed[0] ?? []).map((h) => guessField(h, fields as unknown as { key: string; aliases: string[] }[])));
+    setFileError(null);
+    if (!file) return setRows(null);
+    if (file.size > 5_000_000) {
+      setRows(null);
+      return setFileError("That file is over 5 MB. Split it into smaller files and import them one at a time.");
+    }
+    try {
+      const parsed = parseCsv(await file.text());
+      if (parsed.length < 2) {
+        setRows(null);
+        return setFileError("That file has no rows to import. It needs a header row and at least one more row.");
+      }
+      setRows(parsed);
+      setMapping(guess(parsed[0] ?? [], type));
+    } catch {
+      setRows(null);
+      setFileError("Couldn't read that file. Check that it's a CSV and try again.");
+    }
   };
 
   const run = useMutation({
@@ -514,24 +595,38 @@ function Import() {
     onSuccess: (r) => {
       setResult(r);
       setRows(null);
-      qc.invalidateQueries({ queryKey: ["w", wid] });
+      setInputKey((k) => k + 1);
+      invalidateRecords(qc, wid);
     },
   });
 
   return (
     <Card title="Import from CSV">
-      <div className="flex flex-wrap items-end gap-2">
+      <div className="flex flex-wrap items-start gap-2">
         <Field label="Import">
           {(p) => (
-            <Select {...p} value={type} onChange={(e) => { setType(e.target.value as "people" | "companies"); setRows(null); }}>
+            <Select
+              {...p}
+              className="w-40"
+              value={type}
+              onChange={(e) => {
+                const t = e.target.value as "people" | "companies";
+                setType(t);
+                setResult(null);
+                // The chosen file stays: only the column matching depends on the type.
+                if (rows) setMapping(guess(rows[0] ?? [], t));
+              }}
+            >
               <option value="people">People</option>
               <option value="companies">Companies</option>
             </Select>
           )}
         </Field>
-        <Field label="CSV file" hint="Exports from HubSpot, Pipedrive, Salesforce and spreadsheets work.">
-          {(p) => <Input {...p} type="file" accept=".csv,text/csv" onChange={(e) => onFile(e.target.files?.[0])} className="h-auto py-1.5" />}
-        </Field>
+        <div className="min-w-56 flex-1">
+          <Field label="CSV file" error={fileError ?? undefined} hint="Exports from HubSpot, Pipedrive, Salesforce and spreadsheets work.">
+            {(p) => <Input key={inputKey} {...p} type="file" accept=".csv,text/csv" onChange={(e) => onFile(e.target.files?.[0])} className="py-1.5" />}
+          </Field>
+        </div>
       </div>
       {rows && rows.length > 1 && (
         <div className="mt-4 space-y-3">
@@ -553,7 +648,12 @@ function Import() {
             disabled={!mapping.includes(type === "people" ? "first_name" : "name")}>
             Import {rows.length - 1} rows
           </Button>
-          {run.error && <p className="text-sm text-danger">{run.error instanceof ApiError ? run.error.message : "Import failed"}</p>}
+          {run.error && (
+            <p role="alert" className="text-sm text-danger">
+              {run.error instanceof ApiError ? run.error.message : "The import stopped because the server couldn't be reached."} Rows before the failure may already be
+              imported; running it again skips or matches those.
+            </p>
+          )}
         </div>
       )}
       {result && (
@@ -605,6 +705,8 @@ function Export() {
       <Button onClick={() => start.mutate()} loading={start.isPending} disabled={jobs.data?.items.some((j) => j.status === "running")}>
         Start export
       </Button>
+      {jobs.isLoading && <SkeletonList rows={1} className="mt-3" />}
+      {jobs.error && <QueryError className="mt-3" error={jobs.error} retry={() => jobs.refetch()} title="Couldn't load exports" />}
       <ul className="mt-3 divide-y divide-border">
         {jobs.data?.items.map((j) => (
           <li key={j.id} className="flex items-center gap-3 py-2 text-sm">
@@ -631,6 +733,7 @@ function Backups() {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const toast = useToast();
+  const confirm = useConfirm();
   const backups = useQuery({ queryKey: ["w", wid, "backups"], queryFn: () => api<{ items: Job[] }>(`/w/${wid}/backups`) });
   const restore = useMutation({
     mutationFn: (id: string) => api<{ workspace_id: string }>(`/w/${wid}/backups/${id}/restore`, { method: "POST" }),
@@ -648,7 +751,11 @@ function Backups() {
         Automatic nightly backups, kept for 30 days. Restoring creates a <strong>new</strong> workspace from the backup, so your live data is never
         overwritten. Compare the two, then keep whichever you need.
       </p>
-      {done.length === 0 ? (
+      {backups.isLoading ? (
+        <SkeletonList rows={1} />
+      ) : backups.error ? (
+        <QueryError error={backups.error} retry={() => backups.refetch()} title="Couldn't load backups" />
+      ) : done.length === 0 ? (
         <p className="text-sm text-muted">The first backup runs tonight.</p>
       ) : (
         <ul className="divide-y divide-border">
@@ -659,7 +766,7 @@ function Backups() {
               <Button
                 size="sm"
                 loading={restore.isPending && restore.variables === b.id}
-                onClick={() => confirm("Restore this backup into a new workspace?") && restore.mutate(b.id)}
+                onClick={async () => (await confirm({ title: "Restore this backup?", body: "It's restored into a new workspace. Your live data isn't changed.", action: "Restore into a new workspace" })) && restore.mutate(b.id)}
               >
                 Restore…
               </Button>
@@ -674,6 +781,7 @@ function Backups() {
 function Passkeys() {
   const qc = useQueryClient();
   const toast = useToast();
+  const confirm = useConfirm();
   const list = useQuery({
     queryKey: ["passkeys"],
     queryFn: () => api<{ items: { id: string; name: string; created_at: number; last_used_at: number | null }[] }>("/auth/passkeys"),
@@ -681,6 +789,8 @@ function Passkeys() {
   const add = useMutation({
     mutationFn: async () => {
       const { challenge_id, options } = await api<{ challenge_id: string; options: never }>("/auth/passkeys/register/options", { method: "POST" });
+      // Loaded on demand: most visits to Settings never add a passkey.
+      const { startRegistration } = await import("@simplewebauthn/browser");
       const response = await startRegistration({ optionsJSON: options });
       const name = /Mac|iPhone|iPad/.test(navigator.userAgent) ? "Apple device" : /Android/.test(navigator.userAgent) ? "Android" : /Windows/.test(navigator.userAgent) ? "Windows" : "Passkey";
       return api("/auth/passkeys/register/verify", { body: { challenge_id, response, name } });
@@ -694,10 +804,13 @@ function Passkeys() {
   const remove = useMutation({
     mutationFn: (id: string) => api(`/auth/passkeys/${encodeURIComponent(id)}`, { method: "DELETE" }),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["passkeys"] }),
+    onError: (e) => toast({ message: e.message, tone: "error" }),
   });
   return (
     <Card title="Passkeys">
       <p className="mb-3 text-sm text-muted">Sign in with your fingerprint, face or device PIN: faster than email links and phishing-resistant.</p>
+      {list.isLoading && <SkeletonList rows={1} className="mb-3" />}
+      {list.error && <QueryError className="mb-3" error={list.error} retry={() => list.refetch()} title="Couldn't load your passkeys" />}
       <ul className="mb-3 divide-y divide-border">
         {list.data?.items.map((p) => (
           <li key={p.id} className="flex items-center gap-3 py-2 text-sm">
@@ -705,7 +818,7 @@ function Passkeys() {
               🔑 {p.name}
               <span className="ml-2 text-xs text-muted">{p.last_used_at ? `last used ${new Date(p.last_used_at).toLocaleDateString()}` : "never used"}</span>
             </span>
-            <Button size="sm" variant="ghost" className="text-danger" onClick={() => confirm(`Remove "${p.name}"?`) && remove.mutate(p.id)}>
+            <Button size="sm" variant="ghost" className="text-danger" loading={remove.isPending && remove.variables === p.id} onClick={async () => (await confirm({ title: `Remove "${p.name}"?`, body: "You won't be able to sign in with this passkey any more.", action: "Remove passkey", danger: true })) && remove.mutate(p.id)}>
               Remove
             </Button>
           </li>
@@ -723,12 +836,22 @@ function Account() {
   const qc = useQueryClient();
   const navigate = useNavigate();
   const toast = useToast();
-  const [name, setName] = useState(me.data?.user.name ?? "");
+  const current = me.data?.user.name ?? "";
+  const [name, setName] = useState(current);
+  // If the profile arrives (or changes) after first render, show it unless the user is mid-edit.
+  const [seen, setSeen] = useState(current);
+  useEffect(() => {
+    if (current !== seen) {
+      if (name === seen) setName(current);
+      setSeen(current);
+    }
+  }, [current, seen, name]);
   const save = useMutation({
-    mutationFn: () => api("/me", { method: "PATCH", body: { name } }),
+    mutationFn: () => api("/me", { method: "PATCH", body: { name: name.trim() } }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["me"] });
-      qc.invalidateQueries({ queryKey: ["w"] });
+      // Member lists (in every workspace) show this name.
+      qc.invalidateQueries({ predicate: (q) => q.queryKey[0] === "w" && q.queryKey[2] === "members" });
       toast({ message: "Saved", tone: "info" });
     },
   });
@@ -737,25 +860,28 @@ function Account() {
     mutationFn: () => api("/me", { method: "DELETE", body: { confirm_email: me.data?.user.email } }),
     onSuccess: () => {
       qc.clear();
-      navigate({ to: "/login", search: { next: undefined } });
+      navigate({ to: "/login", search: { next: undefined, error: undefined } });
     },
   });
   const logoutAll = useMutation({
     mutationFn: () => api("/auth/logout-all", { method: "POST" }),
     onSuccess: () => {
       qc.clear();
-      navigate({ to: "/login", search: { next: undefined } });
+      navigate({ to: "/login", search: { next: undefined, error: undefined } });
     },
+    onError: (e) => toast({ message: e.message, tone: "error" }),
   });
   return (
     <Card title="Your account">
-      <form className="flex items-end gap-2" onSubmit={(e) => { e.preventDefault(); save.mutate(); }}>
-        <div className="flex-1">
-          <Field label="Display name" hint={me.data?.user.email}>
-            {(p) => <Input {...p} value={name} onChange={(e) => setName(e.target.value)} />}
+      <form className="flex items-start gap-2" onSubmit={(e) => { e.preventDefault(); if (name.trim() && !save.isPending) save.mutate(); }}>
+        <div className="min-w-0 flex-1">
+          <Field label="Display name" error={save.error?.message} hint={me.data?.user.email}>
+            {(p) => <Input {...p} autoComplete="name" maxLength={80} value={name} onChange={(e) => setName(e.target.value)} />}
           </Field>
         </div>
-        <Button type="submit" loading={save.isPending} disabled={!name.trim()}>Save</Button>
+        <FieldAction>
+          <Button type="submit" loading={save.isPending} disabled={!name.trim() || name.trim() === current}>Save</Button>
+        </FieldAction>
       </form>
       <div className="mt-4 flex flex-wrap gap-2">
         <Button variant="ghost" onClick={() => logoutAll.mutate()} loading={logoutAll.isPending}>

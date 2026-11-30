@@ -329,6 +329,22 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   );
 }
 
+/** Copy to the clipboard and say so; clipboard access can be denied, which must not throw. */
+export function useCopy() {
+  const toast = useToast();
+  return useCallback(
+    async (text: string, done: string) => {
+      try {
+        await navigator.clipboard.writeText(text);
+        toast({ message: done, tone: "info" });
+      } catch {
+        toast({ message: "Couldn't copy automatically. Select the text and copy it yourself.", tone: "error" });
+      }
+    },
+    [toast],
+  );
+}
+
 // ---------------------------------------------------------------- confirm
 
 interface ConfirmOptions {

@@ -14,7 +14,7 @@ interface TodayData {
 }
 
 export function Today() {
-  const { wid, openCreate, canEdit, inboundAddress, userId } = useWorkspace();
+  const { wid, openCreate, canEdit, inboundAddress } = useWorkspace();
   // The server works out "today" and "overdue" on the user's local day, not UTC's.
   const tzOffset = new Date().getTimezoneOffset();
   const today = useQuery({
@@ -33,7 +33,7 @@ export function Today() {
         </div>
         {canEdit && (
           <div className="flex gap-2">
-            <Button onClick={() => openCreate("tasks", { assignee_id: userId })}>New task</Button>
+            <Button onClick={() => openCreate("tasks")}>New task</Button>
             <Button variant="primary" onClick={() => openCreate("deals")}>
               New deal
             </Button>
