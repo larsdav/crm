@@ -115,7 +115,8 @@ export function ReportsPage() {
   const result = useQuery({
     queryKey: ["w", wid, "reports", "run", runKey],
     queryFn: ({ signal }) => api<Result>(`/w/${wid}/reports/run`, { body: { spec: runSpec }, signal }),
-    enabled: !!findObject(catalog, runSpec) && !waitingForSaved,
+    // Only once the debounced spec has caught up with what's on screen: never a stale or default spec.
+    enabled: !!findObject(catalog, runSpec) && !waitingForSaved && runKey === specKey,
     placeholderData: keepPreviousData,
     retry: false,
   });

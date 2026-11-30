@@ -14,6 +14,7 @@ interface __BaseEnv_Env {
 	RL_SEARCH: RateLimit;
 	RL_EMAIL: RateLimit;
 	RL_AI: RateLimit;
+		RL_IP: RateLimit;
 	AI: Ai;
 	ENVIRONMENT: string;
 	APP_URL: string;
@@ -45,6 +46,7 @@ declare namespace Cloudflare {
 		RL_SEARCH: RateLimit;
 		RL_EMAIL: RateLimit;
 		RL_AI: RateLimit;
+		RL_IP: RateLimit;
 		AI: Ai;
 		ENVIRONMENT: string;
 		APP_URL: string;

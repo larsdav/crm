@@ -158,6 +158,8 @@ const BASE = process.env.E2E_BASE || "http://localhost:5173";
     await page.getByRole("link", { name: "Settings" }).click();
     const dups = page.locator("section", { has: page.getByRole("heading", { name: "Duplicates" }) });
     await dups.getByRole("button", { name: "Merge into first" }).click();
+    // Merging is irreversible, so it asks first.
+    await page.getByRole("dialog", { name: "Merge these two records?" }).getByRole("button", { name: "Merge", exact: true }).click();
     await dups.getByText("No likely duplicates found.").waitFor();
 
     await page.getByRole("link", { name: "People" }).click();
@@ -314,7 +316,10 @@ const BASE = process.env.E2E_BASE || "http://localhost:5173";
     await page.getByText("Total amount of deals, by owner, where status is open.").waitFor();
     // Time series uses the column chart with a table view.
     await page.getByLabel("Group by").selectOption({ label: "Created" });
-    await page.getByRole("button", { name: "Table" }).click();
+    // The report re-runs a moment after the last change; wait for the time-series chart before using its toggle.
+    const overTime = page.getByRole("figure", { name: "Over time" });
+    await overTime.waitFor();
+    await overTime.getByRole("button", { name: "Table" }).click();
     await page.getByRole("columnheader", { name: "Month" }).waitFor();
   });
   await step("mobile layout", async () => {

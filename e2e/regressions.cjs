@@ -591,7 +591,8 @@ function assert(cond, message) {
     await dialog.getByLabel("Email").fill("nope");
     await dialog.getByRole("button", { name: "Create" }).click();
     await dialog.getByText(/Enter an email address like/).waitFor();
-    assert((await activeElement()).label.includes("Email"), "focus didn't move to the invalid field");
+    // Focus lands on the first field that needs fixing.
+    await page.waitForFunction(() => document.activeElement?.getAttribute("type") === "email" && document.activeElement.getAttribute("aria-invalid") === "true");
   });
 
   await check("create form: contact fields opt out of browser autofill and use the right keyboards", async () => {
@@ -871,7 +872,7 @@ function assert(cond, message) {
       await r.fulfill({ response: res, json: { items: [...json.items, { ...json.items[0], id: "01ARZ3NDEKTSV4RRFFQ69G5FAV", name: "Renewals" }] } });
     });
     await page.goto(W("/dashboard"));
-    const select = page.getByLabel("Pipeline");
+    const select = page.getByLabel("Pipeline", { exact: true });
     await select.waitFor();
     assert((await select.inputValue()) === "", "a pipeline looks selected although none is applied");
     assert((await select.locator("option").first().innerText()) === "All pipelines", "no 'All pipelines' option");
@@ -879,6 +880,75 @@ function assert(cond, message) {
     await select.selectOption({ label: "Sales" });
     await sleep(500);
     assert(requests.some((r) => /dashboard\?.*pipeline_id=/.test(r.url)), "choosing the first pipeline didn't filter");
+  });
+
+  await check("rewind: owner sees the card, a future time is refused in the browser, and the server's reason is shown", async () => {
+    await go("/settings");
+    const c = card("Rewind workspace");
+    await c.waitFor();
+    assert(/live/.test(await c.innerText()) && /not\s+removed/.test(await c.innerText()), "the card doesn't explain what a rewind does");
+    const input = c.getByLabel("Go back to");
+    assert((await input.getAttribute("type")) === "datetime-local" && (await input.getAttribute("min")) && (await input.getAttribute("max")), "not a bounded datetime-local input");
+    const local = (ms) =>
+      page.evaluate((ms) => {
+        const d = new Date(Date.now() + ms);
+        const p = (n) => String(n).padStart(2, "0");
+        return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+      }, ms);
+    requests = [];
+    await c.getByRole("button", { name: "Rewind…" }).click();
+    await c.getByText("Choose the date and time to go back to.").waitFor();
+    await input.fill(await local(86400000));
+    await c.getByRole("button", { name: "Rewind…" }).click();
+    await c.getByText("Choose a time in the past.").waitFor();
+    await input.fill(await local(-40 * 86400000));
+    await c.getByRole("button", { name: "Rewind…" }).click();
+    await c.getByText(/30 days at most/).waitFor();
+    assert(!requests.some((r) => /\/rewind/.test(r.url)), "an invalid time was sent to the server");
+    // A valid time needs the workspace name typed; then whatever the server answers is shown.
+    await input.fill(await local(-3600000));
+    await c.getByRole("button", { name: "Rewind…" }).click();
+    const dialog = page.getByRole("dialog", { name: "Rewind workspace" });
+    await dialog.waitFor();
+    assert(await dialog.getByRole("button", { name: "Rewind workspace" }).isDisabled(), "confirm is enabled before the name is typed");
+    await dialog.getByRole("textbox").fill("Regression Co");
+    const [response] = await Promise.all([page.waitForResponse((r) => /\/rewind$/.test(r.url())), dialog.getByRole("button", { name: "Rewind workspace" }).click()]);
+    const sent = JSON.parse(response.request().postData());
+    assert(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$/.test(sent.to) && sent.confirm_name === "Regression Co", `request body: ${JSON.stringify(sent)}`);
+    if (response.ok()) {
+      // Where the platform can rewind: the undo bookmark is offered, with Copy and Undo.
+      await c.getByLabel("Undo bookmark").waitFor();
+      await c.getByRole("button", { name: "Undo rewind" }).waitFor();
+    } else {
+      const detail = (await response.json()).detail;
+      assert(detail, "error response has no detail");
+      await dialog.getByText(detail).waitFor();
+    }
+  });
+
+  await check("rewind: a successful rewind shows the undo bookmark with Copy, and Undo asks for confirmation", async () => {
+    await page.route("**/api/w/*/rewind", (r) => r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, undo_bookmark: "bookmark-abc123" }) }));
+    await go("/settings");
+    const c = card("Rewind workspace");
+    await c.getByLabel("Go back to").fill(
+      await page.evaluate(() => {
+        const d = new Date(Date.now() - 7200000);
+        const p = (n) => String(n).padStart(2, "0");
+        return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+      }),
+    );
+    await c.getByRole("button", { name: "Rewind…" }).click();
+    const dialog = page.getByRole("dialog", { name: "Rewind workspace" });
+    await dialog.getByRole("textbox").fill("Regression Co");
+    await dialog.getByRole("button", { name: "Rewind workspace" }).click();
+    assert((await c.getByLabel("Undo bookmark").inputValue()) === "bookmark-abc123", "bookmark not shown");
+    await c.getByRole("button", { name: "Copy" }).waitFor();
+    await c.getByRole("button", { name: "Undo rewind" }).click();
+    const undo = page.getByRole("dialog", { name: "Undo the rewind" });
+    await undo.getByRole("textbox").fill("Regression Co");
+    const [request] = await Promise.all([page.waitForRequest((r) => /\/rewind$/.test(r.url())), undo.getByRole("button", { name: "Undo rewind" }).click()]);
+    const body = JSON.parse(request.postData());
+    assert(body.bookmark === "bookmark-abc123" && body.confirm_name === "Regression Co" && !("to" in body), `undo body: ${JSON.stringify(body)}`);
   });
 
   // ---------------------------------------------------------------- summary

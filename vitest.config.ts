@@ -12,6 +12,9 @@ import { defineConfig } from "vitest/config";
 function testWranglerConfig(): string {
   const { rawConfig } = experimental_readRawConfig({ config: path.join(import.meta.dirname, "wrangler.jsonc") });
   const { ai: _ai, vectorize: _vectorize, browser: _browser, env: _env, ...rest } = rawConfig as Record<string, unknown>;
+  // The per-IP ceiling is 1,500/min in production; a low one here lets a test reach it quickly.
+  // Only requests that carry a client IP count, and tests give each simulated user their own.
+  for (const rl of (rest.ratelimits ?? []) as { name: string; simple: { limit: number } }[]) if (rl.name === "RL_IP") rl.simple.limit = 60;
   const out = path.join(import.meta.dirname, ".wrangler.test.json");
   writeFileSync(out, JSON.stringify(rest, null, 2));
   return out;

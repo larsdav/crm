@@ -59,7 +59,9 @@
     { "name": "RL_API", "namespace_id": "730102", "simple": { "limit": 600, "period": 60 } },
     { "name": "RL_SEARCH", "namespace_id": "730103", "simple": { "limit": 120, "period": 60 } },
     { "name": "RL_EMAIL", "namespace_id": "730104", "simple": { "limit": 20, "period": 60 } },
-    { "name": "RL_AI", "namespace_id": "730105", "simple": { "limit": 30, "period": 60 } }
+    { "name": "RL_AI", "namespace_id": "730105", "simple": { "limit": 30, "period": 60 } },
+    // Per-IP ceiling on all API traffic, checked before any database work (signed in or not).
+    { "name": "RL_IP", "namespace_id": "730106", "simple": { "limit": 1500, "period": 60 } }
   ],
 
   // Phase 3: Workers AI (through AI Gateway) and a Vectorize index for semantic search.
@@ -127,7 +129,9 @@
         { "name": "RL_API", "namespace_id": "730102", "simple": { "limit": 600, "period": 60 } },
         { "name": "RL_SEARCH", "namespace_id": "730103", "simple": { "limit": 120, "period": 60 } },
         { "name": "RL_EMAIL", "namespace_id": "730104", "simple": { "limit": 20, "period": 60 } },
-        { "name": "RL_AI", "namespace_id": "730105", "simple": { "limit": 30, "period": 60 } }
+        { "name": "RL_AI", "namespace_id": "730105", "simple": { "limit": 30, "period": 60 } },
+    // Per-IP ceiling on all API traffic, checked before any database work (signed in or not).
+    { "name": "RL_IP", "namespace_id": "730106", "simple": { "limit": 1500, "period": 60 } }
       ],
       "ai": { "binding": "AI" },
       "browser": { "binding": "BROWSER" },

@@ -163,6 +163,7 @@ npm run deploy
 - **Rewind (point-in-time recovery).** `POST /api/w/:wid/rewind` with `{ "to": "<ISO time>", "confirm_name": "<workspace name>" }` returns the live workspace to any moment in the last 30 days. Owner-only; the response includes an `undo_bookmark`, and posting `{ "bookmark": ..., "confirm_name": ... }` undoes it. Files and search vectors created after that moment are not removed. Not available in local development.
 - **R2 lifecycle rules** on `crm-files` delete `backups/` after 31 days and `exports/` after 8, as a safety net behind the nightly clean-up (30 and 7 days).
 - **Edge rate limit.** A zone rate-limiting rule blocks an IP for 10 seconds after 30 requests in 10 seconds to `crm.predigg.com/api/auth/*`, before the Worker runs.
+- **Per-IP ceiling.** The zone is on the Free plan, which allows one edge rate-limit rule, so the general cap is in the Worker: 1,500 API requests a minute per IP, checked before any database work.
 - **Daily caps.** Emails sent from the CRM: 100 per user and 500 per workspace per day. Website lookups: 300 per workspace per day.
 
 ## Sign-in methods

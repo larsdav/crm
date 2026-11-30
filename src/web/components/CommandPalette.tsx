@@ -54,6 +54,8 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
       <Command shouldFilter={false} label="Command palette" className="-mx-1">
         <Command.Input
           autoFocus
+          // cmdk's wrapper is itself focusable, so tell the dialog explicitly where the cursor goes.
+          data-autofocus
           value={q}
           onValueChange={setQ}
           placeholder="Search people, companies, deals, notes… or type a command"

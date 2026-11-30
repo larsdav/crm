@@ -50,6 +50,17 @@ app.use("*", async (c, next) => {
   }
 });
 
+// Per-IP ceiling on everything, before any database work. The zone's plan allows a single
+// edge rate-limit rule (used for sign-in), so the general cap lives here: an abusive
+// client is turned away after one cheap counter check instead of a session lookup.
+app.use("*", async (c, next) => {
+  const ip = c.req.header("cf-connecting-ip");
+  if (ip && c.env.RL_IP && !(await c.env.RL_IP.limit({ key: ip })).success) {
+    throw new AppError("rate_limited", "Too many requests from this network. Wait a minute and try again.");
+  }
+  await next();
+});
+
 // One D1 session per request (read replicas, with read-your-own-writes per browser).
 app.use("*", (c, next) => withDbSession(c, next, !c.req.header("authorization")?.startsWith("Bearer ")));
 

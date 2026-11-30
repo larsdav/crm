@@ -29,6 +29,7 @@ export function SettingsPage() {
       {canEdit && <Import />}
       {isAdmin && <Export />}
       {role === "owner" && <Backups />}
+      {role === "owner" && <Rewind />}
       {isAdmin && <ApiKeys />}
       {isAdmin && <Webhooks />}
       <Passkeys />
@@ -774,6 +775,138 @@ function Backups() {
           ))}
         </ul>
       )}
+    </Card>
+  );
+}
+
+const pad = (n: number) => String(n).padStart(2, "0");
+/** Value for <input type="datetime-local"> (local time, minute precision). */
+const toLocalInput = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+/** A datetime-local value as ISO 8601 with the browser's UTC offset at that moment, e.g. 2026-11-30T09:15:00-05:00. */
+function toIsoWithOffset(local: string): string {
+  const d = new Date(local);
+  const off = -d.getTimezoneOffset();
+  return `${toLocalInput(d)}:00${off >= 0 ? "+" : "-"}${pad(Math.floor(Math.abs(off) / 60))}:${pad(Math.abs(off) % 60)}`;
+}
+const REWIND_DAYS = 30;
+
+/** Owner-only: return the live workspace to an earlier moment (and undo that). */
+function Rewind() {
+  const { wid } = useWorkspace();
+  const me = useMe();
+  const qc = useQueryClient();
+  const toast = useToast();
+  const copy = useCopy();
+  const workspaceName = me.data?.workspaces.find((w) => w.id === wid)?.name ?? "";
+  const [when, setWhen] = useState("");
+  const [invalid, setInvalid] = useState<string | null>(null);
+  const [confirming, setConfirming] = useState<{ kind: "rewind"; to: string } | { kind: "undo"; bookmark: string } | null>(null);
+  const [bookmark, setBookmark] = useState<string | null>(null);
+  const now = new Date();
+  const earliest = new Date(now.getTime() - REWIND_DAYS * 86_400_000);
+
+  const rewind = useMutation({
+    mutationFn: (v: { kind: "rewind"; to: string } | { kind: "undo"; bookmark: string }) =>
+      api<{ ok: true; undo_bookmark: string }>(`/w/${wid}/rewind`, {
+        body: v.kind === "rewind" ? { to: v.to, confirm_name: workspaceName } : { bookmark: v.bookmark, confirm_name: workspaceName },
+      }),
+    onSuccess: (r, v) => {
+      setConfirming(null);
+      setWhen("");
+      // Undoing an undo is possible too: the server hands back a bookmark for the state just left.
+      setBookmark(r.undo_bookmark ?? null);
+      // Every record, setting and list may have changed.
+      qc.invalidateQueries({ queryKey: ["w", wid] });
+      qc.invalidateQueries({ queryKey: ["me"] });
+      toast({ message: v.kind === "rewind" ? "Workspace rewound" : "Rewind undone", tone: "info" });
+    },
+  });
+
+  const start = () => {
+    if (!when) return setInvalid("Choose the date and time to go back to.");
+    const t = new Date(when).getTime();
+    if (Number.isNaN(t)) return setInvalid("That isn't a valid date and time.");
+    if (t > Date.now()) return setInvalid("Choose a time in the past.");
+    if (t < Date.now() - REWIND_DAYS * 86_400_000) return setInvalid(`You can go back ${REWIND_DAYS} days at most.`);
+    setInvalid(null);
+    rewind.reset();
+    setConfirming({ kind: "rewind", to: toIsoWithOffset(when) });
+  };
+
+  return (
+    <Card title="Rewind workspace">
+      <p className="mb-3 text-sm text-muted">
+        Return this workspace to how it was at any moment in the last {REWIND_DAYS} days. This changes the <strong>live</strong> workspace for everyone:
+        records, settings and anything else changed after that moment go back to how they were. Files and search entries created after that moment are not
+        removed. You can undo a rewind afterwards.
+      </p>
+      <form
+        className="flex flex-wrap items-start gap-2"
+        noValidate
+        onSubmit={(e) => {
+          e.preventDefault();
+          start();
+        }}
+      >
+        <Field label="Go back to" error={invalid ?? undefined} hint="In your local time.">
+          {(p) => (
+            <Input
+              {...p}
+              type="datetime-local"
+              className="w-60"
+              min={toLocalInput(earliest)}
+              max={toLocalInput(now)}
+              value={when}
+              onChange={(e) => {
+                setWhen(e.target.value);
+                if (invalid) setInvalid(null);
+              }}
+            />
+          )}
+        </Field>
+        <FieldAction>
+          <Button type="submit" variant="danger">
+            Rewind…
+          </Button>
+        </FieldAction>
+      </form>
+      {bookmark && (
+        <div role="status" className="mt-4 rounded-md border border-warning/40 bg-warning/10 p-3 text-sm">
+          <p className="mb-2 font-medium">Rewound. Keep this undo bookmark if you might want to go back to how things were just before.</p>
+          <div className="flex flex-wrap gap-2">
+            <Input readOnly className="min-w-40 flex-1" value={bookmark} aria-label="Undo bookmark" onFocus={(e) => e.target.select()} />
+            <Button onClick={() => copy(bookmark, "Bookmark copied")}>Copy</Button>
+            <Button
+              onClick={() => {
+                rewind.reset();
+                setConfirming({ kind: "undo", bookmark });
+              }}
+            >
+              Undo rewind
+            </Button>
+          </div>
+        </div>
+      )}
+      <TypeToConfirm
+        open={!!confirming}
+        onClose={() => setConfirming(null)}
+        title={confirming?.kind === "undo" ? "Undo the rewind" : "Rewind workspace"}
+        description={
+          confirming?.kind === "undo" ? (
+            <>Puts the live workspace back to how it was just before the rewind, for everyone.</>
+          ) : (
+            <>
+              Returns the live workspace to <strong className="text-fg">{when ? new Date(when).toLocaleString(undefined, { dateStyle: "full", timeStyle: "short" }) : ""}</strong> for
+              everyone. Changes made after that moment are rolled back; files and search entries created since then are not removed.
+            </>
+          )
+        }
+        phrase={workspaceName}
+        action={confirming?.kind === "undo" ? "Undo rewind" : "Rewind workspace"}
+        pending={rewind.isPending}
+        error={rewind.error ? (rewind.error instanceof ApiError ? rewind.error.message : "Couldn't reach the server. Nothing was changed.") : undefined}
+        onConfirm={() => confirming && rewind.mutate(confirming)}
+      />
     </Card>
   );
 }

@@ -391,6 +391,25 @@ describe("control plane", () => {
     if (prepare.mock.calls.length) expect(reads).toHaveLength(1);
   });
 
+  it("turns away a flood from one IP before doing any database work", async () => {
+    const ip = { "cf-connecting-ip": "198.51.100.77" };
+    const hit = () => exports.default.fetch(`${ORIGIN}/api/me`, { headers: ip });
+    const prepare = vi.spyOn(env.DB, "prepare");
+    // The test runtime's ceiling is 60 a minute (see vitest.config.ts).
+    const statuses: number[] = [];
+    for (let i = 0; i < 90; i++) statuses.push((await hit()).status);
+    const limited = statuses.filter((s) => s === 429).length;
+    expect(statuses.slice(0, 50).every((s) => s === 401)).toBe(true);
+    expect(limited).toBeGreaterThan(0);
+    const before = prepare.mock.calls.length;
+    const res = await hit();
+    expect(res.status).toBe(429);
+    expect(((await res.json()) as { detail: string }).detail).toMatch(/this network/);
+    expect(prepare.mock.calls.length).toBe(before);
+    // Other networks are unaffected.
+    expect((await exports.default.fetch(`${ORIGIN}/api/health`, { headers: { "cf-connecting-ip": "198.51.100.78" } })).status).toBe(200);
+  }, 60_000);
+
   it("lets browsers and the edge cache the public config", async () => {
     const res = await api("/config");
     expect(res.headers.get("cache-control")).toBe("public, max-age=300");
