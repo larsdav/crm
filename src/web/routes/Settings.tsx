@@ -7,6 +7,7 @@ import { api, ApiError, type FieldDef } from "../lib/api";
 import { guessField, IMPORT_FIELDS, parseCsv } from "../lib/csv";
 import { TYPE_LABEL } from "../lib/format";
 import { useFields, useMe, useMembers } from "../lib/hooks";
+import { ApiKeys, Automations, Duplicates, Webhooks } from "./Automation";
 
 export function SettingsPage() {
   const { isAdmin, canEdit } = useWorkspace();
@@ -17,8 +18,12 @@ export function SettingsPage() {
       {isAdmin && <WorkspaceSettings />}
       <Members />
       {isAdmin && <CustomFields />}
+      {canEdit && <Automations />}
+      {canEdit && <Duplicates />}
       {canEdit && <Import />}
       {isAdmin && <Export />}
+      {isAdmin && <ApiKeys />}
+      {isAdmin && <Webhooks />}
       <Account />
     </div>
   );

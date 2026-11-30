@@ -1,6 +1,6 @@
 # CRM on Cloudflare: Product & Technical Spec (DRAFT v0.1, for review)
 
-Status: **Approved; Phase 0 and Phase 1 built** (see README for what works). Section 11 records the decisions.
+Status: **Approved; Phases 0, 1 and 2 built** (see README). Production resources are provisioned for crm.predigg.com. Section 11 records the decisions.
 
 ---
 
@@ -262,6 +262,8 @@ The $5/month base covers Workers, KV and DO usage at this scale. D1, Queues, Wor
 - **Auth v1** is email magic links + Turnstile. Passkeys and Google/Microsoft sign-in move to Phase 2.
 - **Inbound email** also requires SPF/DKIM/DMARC to pass for the *sender's own domain*. Email Routing alone accepts mail that passes for any domain, so a member's address could otherwise be forged.
 - **Rate limiting** uses a separate search limiter instead of weighted `delta`. The local test runtime doesn't support `delta` yet.
+- **Phase 2** shipped API keys + OpenAPI, webhooks (outbox → Queue, HMAC-signed), automations (delays via Workflows), duplicate merge, and sending email from the CRM. Still to come from the Phase 2 list: passkeys and Google/Microsoft sign-in, and a Zapier/Make app. The API and webhooks already make the latter possible.
+- **Email replies** to CRM-sent email go to the rep's inbox rather than being captured automatically. Capturing them would need multi-address Reply-To, which the Email Service docs don't cover.
 
 ---
 

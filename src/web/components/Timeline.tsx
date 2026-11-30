@@ -12,6 +12,8 @@ export function Timeline({ type, id }: { type: "people" | "companies" | "deals";
   const { wid, canEdit } = useWorkspace();
   const members = useMembers(wid);
   const memberName = (uid: string | null) => {
+    if (uid?.startsWith("automation:")) return "an automation";
+    if (uid?.startsWith("apikey:")) return "the API";
     const m = members.data?.members.find((x) => x.id === uid);
     return m ? (m.name ?? m.email) : "Someone";
   };

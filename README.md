@@ -15,6 +15,16 @@ A fast, keyboard-first CRM for sales teams, built entirely on Cloudflare's devel
 - **Live updates**: changes appear in every open browser instantly.
 - **CSV import** with column auto-mapping and dedupe, and **full JSON export**. Nightly backups of every workspace go to R2.
 
+## Phase 2 (built)
+
+- **Public REST API** with workspace-scoped API keys (read & write, or read only), stored hashed and shown once. OpenAPI document at `/api/openapi.json`.
+- **Webhooks**: subscribe to events like `deals.stage_changed` or `people.created`. Each delivery is signed with HMAC-SHA256 (`X-CRM-Signature: t=…,v1=…`) and carries a unique `X-CRM-Delivery` id for deduping. Failures retry with backoff for about an hour, then go to a dead-letter queue. An endpoint is disabled after 25 failures in a row. URLs must be public `https://` hostnames.
+- **Automations**: "when a deal enters Proposal, wait 3 days, and if it's still there, create a follow-up task for the owner". Triggers: record created, stage entered, deal won or lost. Actions: create task, assign owner, email owner. Delays run as durable **Workflows**.
+- **Duplicates**: same-name people at the same company and same-name companies are grouped; merging moves deals, tasks and timeline over and fills empty fields.
+- **Send email from the CRM**: from a person's page. It's logged to their timeline, company and open deals, and replies go to the rep's inbox.
+
+How events flow: every change writes an event row in the same transaction as the change (outbox). A Durable Object alarm drains new events, fans webhook deliveries out to a **Queue**, and runs or schedules automations. Delivery is at-least-once.
+
 ## Architecture
 
 ```
@@ -39,7 +49,7 @@ Cron (03:17 UTC) ──▶ backups + auth cleanup
 | Turnstile | Bot protection on sign-in |
 | Cron Triggers | Nightly backups |
 
-Queues, Workflows, Workers AI, Vectorize and Browser Run are planned for Phases 2 and 3 (see the spec). They aren't wired in yet, so there are no unused bindings.
+Queues (webhook delivery) and Workflows (delayed automations) arrived in Phase 2. Workers AI, Vectorize and Browser Run are Phase 3.
 
 ## Develop
 
@@ -68,34 +78,29 @@ npm run e2e       # browser smoke test against the preview (needs Playwright)
 
 ## Deploy
 
-1. Log in and create resources:
-   ```bash
-   npx wrangler login
-   ```
-   ```bash
-   npx wrangler d1 create crm-control
-   ```
-   ```bash
-   npx wrangler r2 bucket create crm-files
-   ```
-   Put the D1 `database_id` into `wrangler.jsonc`.
-2. Set production values in `wrangler.jsonc` `vars`: `ENVIRONMENT: "production"`, `APP_URL` (your app's URL), `MAIL_FROM`, `INBOUND_DOMAIN`, and `TURNSTILE_SITE_KEY` (create a Turnstile widget in the dashboard).
-3. Add the Turnstile secret:
-   ```bash
-   npx wrangler secret put TURNSTILE_SECRET
-   ```
-   With `ENVIRONMENT=production` sign-in refuses to work without it (fails closed).
-4. Email: in the dashboard, onboard your domain to **Email Service** (for sending). Then add an **Email Routing** catch-all rule on `INBOUND_DOMAIN` that sends to this Worker.
-5. Migrate and deploy:
-   ```bash
-   npm run db:migrate:remote
-   ```
-   ```bash
-   npm run deploy
-   ```
-6. Attach a custom domain to the Worker and set a Workers spending limit.
+Production is `crm.predigg.com` (the `production` environment in `wrangler.jsonc`). These already exist in the Cloudflare account:
+- **D1:** `crm-control`, with migrations 0001 and 0002 applied.
+- **R2:** the `crm-files` bucket.
+- **Queues:** `crm-events` and `crm-events-dlq`.
+- **Turnstile:** the sign-in widget.
+- **Email:** sending (DKIM/SPF/DMARC) and inbound MX for `crm.predigg.com`.
 
-**Verify after first deploy:** send a real email from a member address to the workspace address and confirm it's logged. Inbound mail is only accepted when the `Authentication-Results` header shows SPF, DKIM or DMARC passing for the sender's own domain. That logic is unit-tested against the RFC 8601 format, but I couldn't confirm Cloudflare's exact header output from here.
+**Deploys run from GitHub Actions** on every push to `main`, after the checks pass. One-time setup in the GitHub repo settings:
+1. Create a Cloudflare API token with these permissions: Account › Workers Scripts: Edit, D1: Edit, Workers R2 Storage: Edit, Queues: Edit, Workers Observability: Edit; Zone (predigg.com) › Workers Routes: Edit, DNS: Edit.
+2. Add it as the repository secret `CLOUDFLARE_API_TOKEN`.
+3. Add the repository variable `CLOUDFLARE_ACCOUNT_ID` = `5d52800e9af3efd357985ee6297e1025`.
+
+After the first deploy, two steps need the Worker to exist:
+- Store the Turnstile secret in the Worker. Sign-in stays off (it fails closed) until this is done.
+- Point Email Routing's catch-all for predigg.com at the Worker. predigg.com currently has no active routing rules.
+
+To deploy by hand instead:
+
+```bash
+npm run deploy
+```
+
+**Verify after first deploy:** send a real email from a member address to the workspace address and confirm it's logged. Inbound mail is only accepted when the `Authentication-Results` header shows SPF, DKIM or DMARC passing for the sender's own domain. That logic is unit-tested against the RFC 8601 format, but Cloudflare's exact header output hasn't been checked yet.
 
 ## Security notes
 

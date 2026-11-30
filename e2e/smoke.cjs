@@ -118,10 +118,11 @@ const BASE = process.env.E2E_BASE || "http://localhost:4173";
   });
   await step("settings: custom field + csv import", async () => {
     await page.getByRole("link", { name: "Settings" }).click();
-    await page.getByLabel("Label").fill("Lead source");
-    await page.getByLabel("Type").selectOption("select");
-    await page.getByLabel("Options (comma-separated)").fill("Inbound, Referral");
-    await page.getByRole("button", { name: "Add field" }).click();
+    const fields = page.locator("section", { has: page.getByRole("heading", { name: "Custom fields" }) });
+    await fields.getByLabel("Label").fill("Lead source");
+    await fields.getByLabel("Type", { exact: true }).selectOption("select");
+    await fields.getByLabel("Options (comma-separated)").fill("Inbound, Referral");
+    await fields.getByRole("button", { name: "Add field" }).click();
     await page.getByText("Lead source").first().waitFor();
     const csv = "First Name,Last Name,Email,Company\nAda,Lovelace,ada@engine.test,Analytical Engines\nGrace,Hopper,grace@navy.test,US Navy\nDup,Person,ada@engine.test,X\n";
     await page.getByLabel("CSV file").setInputFiles({ name: "contacts.csv", mimeType: "text/csv", buffer: Buffer.from(csv) });
@@ -129,11 +130,51 @@ const BASE = process.env.E2E_BASE || "http://localhost:4173";
     await page.getByText("Imported 2 people.").waitFor();
     await page.screenshot({ path: `${OUT}/05-settings.png`, fullPage: true });
   });
+  await step("phase 2: automation, API key, duplicates, send email", async () => {
+    await page.getByRole("link", { name: "Settings" }).click();
+    const autos = page.locator("section", { has: page.getByRole("heading", { name: "Automations" }) });
+    await autos.getByLabel("Name").fill("Chase proposals");
+    await autos.getByLabel("Stage").selectOption({ label: "Proposal" });
+    await autos.getByLabel("Wait (days)").fill("3");
+    await autos.getByRole("button", { name: "Create automation" }).click();
+    await autos.getByText(/When a deal enters Proposal, wait 3 day/).waitFor();
+
+    const keys = page.locator("section", { has: page.getByRole("heading", { name: "API keys" }) });
+    await keys.getByLabel("Key name").fill("Zapier");
+    await keys.getByRole("button", { name: "Create key" }).click();
+    const key = await keys.getByLabel("New API key").inputValue();
+    if (!key.startsWith("crm_")) throw new Error("no key shown");
+
+    // Two Hanks at Globex -> a duplicate group.
+    await page.getByRole("link", { name: "People" }).click();
+    await page.getByRole("button", { name: "New person" }).click();
+    await page.getByLabel("First name").fill("hank");
+    await page.getByLabel("Last name").fill("scorpio");
+    await page.getByRole("combobox", { name: "Select company" }).selectOption({ label: "Globex Corporation" });
+    await page.getByRole("button", { name: "Create" }).click();
+    await page.getByRole("heading", { name: "hank scorpio" }).waitFor();
+    await page.getByRole("link", { name: "Globex Corporation" }).waitFor({ timeout: 5000 });
+    await page.getByRole("link", { name: "Settings" }).click();
+    const dups = page.locator("section", { has: page.getByRole("heading", { name: "Duplicates" }) });
+    await dups.getByRole("button", { name: "Merge into first" }).click();
+    await dups.getByText("No likely duplicates found.").waitFor();
+
+    await page.getByRole("link", { name: "People" }).click();
+    await page.getByRole("link", { name: "Hank Scorpio" }).click();
+    await page.getByRole("button", { name: /Send email/ }).click();
+    await page.getByLabel("Subject").fill("Following up");
+    await page.getByRole("button", { name: "Send", exact: true }).click();
+    await page.getByText("Email sent").first().waitFor();
+    await page.getByRole("article").filter({ hasText: "Following up" }).waitFor();
+    await page.getByText("Merged duplicate").waitFor();
+    await page.screenshot({ path: `${OUT}/07-person-phase2.png` });
+  });
   await step("live update across tabs", async () => {
     const ctx2 = await browser.newContext({ viewport: { width: 1200, height: 800 } });
     await ctx2.addCookies(await page.context().cookies());
     const page2 = await ctx2.newPage();
-    await page2.goto(page.url().replace("/settings", "/people"));
+    const wid = new URL(page.url()).pathname.split("/")[2];
+    await page2.goto(`${BASE}/w/${wid}/people`);
     await page2.getByRole("cell", { name: "ada@engine.test" }).waitFor();
     await page.getByRole("link", { name: "People" }).click();
     await page.getByRole("button", { name: "New person" }).click();

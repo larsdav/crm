@@ -1,10 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
+import { useState } from "react";
 import { EditableField } from "../components/EditableField";
 import { RecordPicker } from "../components/RecordForms";
 import { useWorkspace } from "../components/Shell";
 import { Timeline } from "../components/Timeline";
-import { Button, Card, EmptyState, Skeleton, useToast } from "../components/ui";
+import { Button, Card, Dialog, EmptyState, Field, Input, Skeleton, Textarea, useToast } from "../components/ui";
 import { api, ApiError, type FieldDef, type Rec } from "../lib/api";
 import { date, initials, money, personName, recordTitle, relative, TYPE_LABEL } from "../lib/format";
 import { useFields, useMembers, usePipelines } from "../lib/hooks";
@@ -82,6 +83,7 @@ export function RecordPage() {
             {type === "deals" && <StageBadge kind={r.stage_kind as string} name={r.stage_name as string} />}
           </div>
         </header>
+        {type === "people" && canEdit && Boolean(r.email) && <SendEmail wid={wid} personId={id} to={String(r.email)} firstName={String(r.first_name)} />}
 
         <Card title="Details">
           {type === "people" && (
@@ -248,5 +250,51 @@ function RelatedList({
         </ul>
       )}
     </Card>
+  );
+}
+
+function SendEmail({ wid, personId, to, firstName }: { wid: string; personId: string; to: string; firstName: string }) {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const [open, setOpen] = useState(false);
+  const [subject, setSubject] = useState("");
+  const [body, setBody] = useState(`Hi ${firstName},\n\n`);
+  const send = useMutation({
+    mutationFn: () => api(`/w/${wid}/emails`, { body: { person_id: personId, subject, body } }),
+    onSuccess: () => {
+      setOpen(false);
+      setSubject("");
+      setBody(`Hi ${firstName},\n\n`);
+      qc.invalidateQueries({ queryKey: ["w", wid] });
+      toast({ message: "Email sent and logged", tone: "info" });
+    },
+  });
+  return (
+    <>
+      <Button variant="primary" onClick={() => setOpen(true)}>
+        ✉ Send email
+      </Button>
+      <Dialog open={open} onClose={() => setOpen(false)} title={`Email ${to}`}>
+        <form
+          className="space-y-3"
+          onSubmit={(e) => {
+            e.preventDefault();
+            send.mutate();
+          }}
+        >
+          <Field label="Subject">{(p) => <Input {...p} autoFocus value={subject} onChange={(e) => setSubject(e.target.value)} />}</Field>
+          <Field label="Message" hint="Sent as plain text. Replies go to your own inbox. BCC your workspace address on replies to log them.">
+            {(p) => <Textarea {...p} className="min-h-48" value={body} onChange={(e) => setBody(e.target.value)} />}
+          </Field>
+          {send.error && <p role="alert" className="text-sm text-danger">{send.error.message}</p>}
+          <div className="flex justify-end gap-2">
+            <Button onClick={() => setOpen(false)}>Cancel</Button>
+            <Button type="submit" variant="primary" loading={send.isPending} disabled={!subject.trim() || !body.trim()}>
+              Send
+            </Button>
+          </div>
+        </form>
+      </Dialog>
+    </>
   );
 }
