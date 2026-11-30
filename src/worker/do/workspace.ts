@@ -29,6 +29,7 @@ import { TENANT_MIGRATIONS } from "./tenant-schema";
 import { buildCatalog, type ReportObjectInfo, type ReportSpec } from "../../shared/reports";
 import { compileReport } from "../reports";
 import { isReservedDomain } from "../enrich";
+import { computeTotals, type ProductInput, type QuoteInput, type QuoteSettings, type QuoteStatus, quotePatch, quoteSettingsInput } from "../../shared/quotes";
 import { MAX_OBJECT_DEFS, type objectDefPatch } from "../../shared/schema";
 import type { z } from "zod";
 
@@ -53,6 +54,9 @@ export const EXPORT_TABLES: Record<string, string[]> = {
   records: ["id"],
   automations: ["id"],
   reports: ["id"],
+  products: ["id"],
+  quotes: ["id"],
+  quote_lines: ["id"],
   events: ["seq"],
 };
 
@@ -252,6 +256,12 @@ export class WorkspaceDO extends DurableObject<Env> {
       related.records = this.rows(
         `${SELECT.records} WHERE t.${RECORD_LINK_COL[type]} = ? AND t.deleted_at IS NULL AND o.deleted_at IS NULL
          ORDER BY o.position, t.updated_at DESC LIMIT 200`,
+        id,
+      );
+    }
+    if (type === "deals") {
+      related.quotes = this.rows(
+        `SELECT id, number, title, status, currency, total_minor, valid_until, sent_at, updated_at FROM quotes WHERE deal_id = ? AND deleted_at IS NULL ORDER BY number DESC`,
         id,
       );
     }
@@ -514,6 +524,12 @@ export class WorkspaceDO extends DurableObject<Env> {
       }
       this.sql.exec(`UPDATE deals SET person_id = NULL WHERE person_id = ?`, id);
       this.sql.exec(`UPDATE records SET person_id = NULL WHERE person_id = ?`, id);
+      // Quotes keep a copy of who they were addressed to: scrub it and drop rendered PDFs.
+      for (const q of this.sql.exec(`SELECT id, bill_to, pdf_key FROM quotes WHERE json_extract(bill_to, '$.person_id') = ?`, id).toArray()) {
+        const bill = { ...JSON.parse(q.bill_to as string), person_id: null, person_name: "[erased]", person_email: null };
+        this.sql.exec(`UPDATE quotes SET bill_to = ?, sent_to = CASE WHEN sent_to IS NOT NULL THEN '[erased]' END, pdf_key = NULL, pdf_version = NULL WHERE id = ?`, JSON.stringify(bill), q.id);
+        if (q.pdf_key) raw_keys.push(q.pdf_key as string);
+      }
       this.sql.exec(`DELETE FROM tasks WHERE related_type = 'people' AND related_id = ?`, id);
       this.sql.exec(`DELETE FROM suggestions WHERE object_type = 'people' AND object_id = ?`, id);
       this.sql.exec(`UPDATE events SET data = '{}' WHERE object_type = 'people' AND object_id = ?`, id);
@@ -1233,9 +1249,12 @@ export class WorkspaceDO extends DurableObject<Env> {
     const type = e.object_type as string;
     let record: Values | null = null;
     if (!String(e.type).match(/deleted/) && e.object_id) {
-      if (["people", "companies", "deals", "tasks"].includes(type)) {
+      if (["people", "companies", "deals", "tasks", "records"].includes(type)) {
         const r = this.sql.exec(`${SELECT[type as ObjectType]} WHERE t.id = ?`, e.object_id).toArray()[0];
         record = r ? parseRow(r) : null;
+      } else if (type === "quotes") {
+        const r = this.sql.exec(`SELECT * FROM quotes WHERE id = ?`, e.object_id).toArray()[0];
+        if (r) record = { ...parseRow(r), lines: this.rows(`SELECT * FROM quote_lines WHERE quote_id = ? ORDER BY position`, e.object_id) };
       } else if (type === "activities") {
         const r = this.sql.exec(`SELECT * FROM activities WHERE id = ?`, e.object_id).toArray()[0];
         if (r) {
@@ -1494,6 +1513,244 @@ export class WorkspaceDO extends DurableObject<Env> {
     });
     this.broadcast({ type: "change", object_type: "activities", id, op: "create", actor_id: actor.id });
     return parseRow(this.sql.exec(`SELECT * FROM activities WHERE id = ?`, id).one());
+  }
+
+  // ---------------------------------------------------------------- price book and quotes
+
+  async listProducts(includeInactive = false): Promise<Values[]> {
+    return this.rows(`SELECT * FROM products ${includeInactive ? "" : "WHERE active = 1"} ORDER BY lower(name)`);
+  }
+
+  async saveProduct(input: ProductInput, id?: string): Promise<Values> {
+    const now = Date.now();
+    const pid = id ?? ulid();
+    if (id) {
+      const res = this.sql.exec(
+        `UPDATE products SET name = ?, sku = ?, description = ?, unit_price_minor = ?, currency = ?, active = ?, updated_at = ? WHERE id = ?`,
+        input.name, input.sku ?? null, input.description ?? null, input.unit_price_minor, input.currency, +input.active, now, id,
+      );
+      if (res.rowsWritten === 0) throw new AppError("not_found", "Product not found");
+    } else {
+      if ((this.sql.exec(`SELECT count(*) AS n FROM products`).one().n as number) >= 5000) throw new AppError("validation", "Up to 5,000 products");
+      this.sql.exec(
+        `INSERT INTO products (id, name, sku, description, unit_price_minor, currency, active, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        pid, input.name, input.sku ?? null, input.description ?? null, input.unit_price_minor, input.currency, +input.active, now, now,
+      );
+    }
+    this.broadcast({ type: "change", object_type: "products", id: pid, op: id ? "update" : "create", actor_id: null });
+    return this.rows(`SELECT * FROM products WHERE id = ?`, pid)[0];
+  }
+
+  /** Quotes keep their own copy of each line, so deleting a product never changes a quote. */
+  async deleteProduct(id: string): Promise<void> {
+    if (this.sql.exec(`DELETE FROM products WHERE id = ?`, id).rowsWritten === 0) throw new AppError("not_found", "Product not found");
+    this.broadcast({ type: "change", object_type: "products", id, op: "delete", actor_id: null });
+  }
+
+  async quoteSettings(): Promise<QuoteSettings> {
+    const raw = this.sql.exec(`SELECT value FROM meta WHERE key = 'quote_settings'`).toArray()[0]?.value as string | undefined;
+    return quoteSettingsInput.parse(raw ? JSON.parse(raw) : {});
+  }
+
+  async saveQuoteSettings(input: QuoteSettings): Promise<QuoteSettings> {
+    this.sql.exec(`INSERT OR REPLACE INTO meta (key, value) VALUES ('quote_settings', ?)`, JSON.stringify(input));
+    return input;
+  }
+
+  async listQuotes(dealId?: string): Promise<Values[]> {
+    return this.rows(
+      `SELECT q.id, q.number, q.title, q.status, q.currency, q.total_minor, q.valid_until, q.sent_at, q.updated_at, q.deal_id, d.name AS deal_name
+       FROM quotes q JOIN deals d ON d.id = q.deal_id WHERE q.deleted_at IS NULL ${dealId ? "AND q.deal_id = ?" : ""} ORDER BY q.number DESC LIMIT 500`,
+      ...(dealId ? [dealId] : []),
+    );
+  }
+
+  async getQuote(id: string): Promise<Values> {
+    const q = this.rows(
+      `SELECT q.*, d.name AS deal_name, d.person_id AS deal_person_id FROM quotes q JOIN deals d ON d.id = q.deal_id WHERE q.id = ? AND q.deleted_at IS NULL`,
+      id,
+    )[0];
+    if (!q) throw new AppError("not_found", "Quote not found");
+    return { ...q, lines: this.rows(`SELECT * FROM quote_lines WHERE quote_id = ? ORDER BY position`, id) };
+  }
+
+  async createQuote(input: QuoteInput, actor: Actor): Promise<Values> {
+    const settings = await this.quoteSettings();
+    const id = ulid();
+    this.ctx.storage.transactionSync(() => {
+      const deal = this.sql.exec(`SELECT * FROM deals WHERE id = ? AND deleted_at IS NULL`, input.deal_id).toArray()[0];
+      if (!deal) throw new AppError("validation", "Deal not found");
+      const n = this.sql.exec(`SELECT value FROM meta WHERE key = 'quote_seq'`).toArray()[0]?.value;
+      const number = n ? Number(n) + 1 : 1001;
+      this.sql.exec(`INSERT OR REPLACE INTO meta (key, value) VALUES ('quote_seq', ?)`, String(number));
+      const now = Date.now();
+      const validUntil = input.valid_until ?? new Date(now + settings.valid_days * DAY).toISOString().slice(0, 10);
+      this.sql.exec(
+        `INSERT INTO quotes (id, number, deal_id, title, currency, valid_until, discount_bp, tax_bp, tax_label, notes, terms, created_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        id, number, input.deal_id, input.title ?? (deal.name as string), deal.currency as string, validUntil,
+        input.discount_bp, input.tax_bp || settings.default_tax_bp, input.tax_label ?? settings.tax_label, input.notes ?? null,
+        input.terms ?? (settings.default_terms || null), actor.id, now, now,
+      );
+      this.writeQuoteLines(id, deal.currency as string, input.lines);
+      this.refreshQuote(id);
+      this.quoteActivity(id, `Quote Q-${number} created`, actor.id);
+      this.event("created", "quotes", id, actor.id, { number, deal_id: input.deal_id });
+    });
+    this.broadcast({ type: "change", object_type: "quotes", id, op: "create", actor_id: actor.id });
+    return this.getQuote(id);
+  }
+
+  async updateQuote(id: string, patch: z.infer<typeof quotePatch>, actor: Actor, expectedVersion?: number): Promise<Values> {
+    this.ctx.storage.transactionSync(() => {
+      const q = this.sql.exec(`SELECT * FROM quotes WHERE id = ? AND deleted_at IS NULL`, id).toArray()[0];
+      if (!q) throw new AppError("not_found", "Quote not found");
+      if (q.status !== "draft") throw new AppError("conflict", "This quote has been sent, so it can't be changed. Duplicate it to make a new version.");
+      if (expectedVersion !== undefined && q.version !== expectedVersion) {
+        throw new AppError("conflict", "This quote was changed by someone else. Reload to see the latest version.");
+      }
+      const cols = ["title", "valid_until", "discount_bp", "tax_bp", "tax_label", "notes", "terms"] as const;
+      const sets: string[] = [];
+      const args: SqlStorageValue[] = [];
+      for (const c of cols) if (patch[c] !== undefined) sets.push(`${c} = ?`), args.push(patch[c] as SqlStorageValue);
+      if (sets.length) this.sql.exec(`UPDATE quotes SET ${sets.join(", ")} WHERE id = ?`, ...args, id);
+      if (patch.lines) this.writeQuoteLines(id, q.currency as string, patch.lines);
+      this.sql.exec(`UPDATE quotes SET updated_at = ?, version = version + 1 WHERE id = ?`, Date.now(), id);
+      this.refreshQuote(id);
+      this.event("updated", "quotes", id, actor.id, {});
+    });
+    this.broadcast({ type: "change", object_type: "quotes", id, op: "update", actor_id: actor.id });
+    return this.getQuote(id);
+  }
+
+  /** Statuses move draft → sent → accepted/declined (a verbal yes can go straight from draft). */
+  async setQuoteStatus(id: string, status: QuoteStatus, actor: Actor, sentTo?: string): Promise<Values> {
+    this.ctx.storage.transactionSync(() => {
+      const q = this.sql.exec(`SELECT * FROM quotes WHERE id = ? AND deleted_at IS NULL`, id).toArray()[0];
+      if (!q) throw new AppError("not_found", "Quote not found");
+      const allowed: Record<string, QuoteStatus[]> = { draft: ["sent", "accepted", "declined"], sent: ["accepted", "declined"], accepted: ["sent"], declined: ["sent"] };
+      if (!allowed[q.status as string].includes(status)) throw new AppError("conflict", `A ${q.status} quote can't be marked ${status}`);
+      const now = Date.now();
+      const label = `Q-${q.number}`;
+      if (status === "sent") {
+        this.refreshQuote(id); // freeze the latest bill-to details
+        this.sql.exec(`UPDATE quotes SET status = 'sent', sent_at = coalesce(sent_at, ?), sent_to = coalesce(?, sent_to), decided_at = NULL, updated_at = ?, version = version + 1 WHERE id = ?`, now, sentTo ?? null, now, id);
+        this.quoteActivity(id, sentTo ? `Quote ${label} sent to ${sentTo}` : `Quote ${label} marked as sent`, actor.id);
+      } else {
+        this.sql.exec(`UPDATE quotes SET status = ?, decided_at = ?, updated_at = ?, version = version + 1 WHERE id = ?`, status, now, now, id);
+        const amount = new Intl.NumberFormat("en-US", { style: "currency", currency: q.currency as string }).format((q.total_minor as number) / 100);
+        if (status === "accepted") {
+          // The accepted quote is the deal's value now.
+          const deal = this.sql.exec(`SELECT * FROM deals WHERE id = ? AND deleted_at IS NULL`, q.deal_id).toArray()[0];
+          if (deal) {
+            this.sql.exec(`UPDATE deals SET amount_minor = ?, currency = ?, updated_at = ?, version = version + 1 WHERE id = ?`, q.total_minor, q.currency, now, q.deal_id);
+            this.event("updated", "deals", q.deal_id as string, actor.id, { amount_minor: { from: deal.amount_minor, to: q.total_minor } });
+          }
+        }
+        this.quoteActivity(id, `Quote ${label} ${status} (${amount})`, actor.id);
+      }
+      this.event(status, "quotes", id, actor.id, { number: q.number, total_minor: q.total_minor, currency: q.currency });
+    });
+    this.broadcast({ type: "change", object_type: "quotes", id, op: "update", actor_id: actor.id });
+    return this.getQuote(id);
+  }
+
+  async duplicateQuote(id: string, actor: Actor): Promise<Values> {
+    const q = await this.getQuote(id);
+    return this.createQuote(
+      {
+        deal_id: q.deal_id as string,
+        title: q.title as string | null,
+        valid_until: null,
+        discount_bp: q.discount_bp as number,
+        tax_bp: q.tax_bp as number,
+        tax_label: q.tax_label as string | null,
+        notes: q.notes as string | null,
+        terms: q.terms as string | null,
+        lines: (q.lines as Values[]).map((l) => ({
+          product_id: null,
+          name: l.name as string,
+          description: l.description as string | null,
+          quantity_milli: l.quantity_milli as number,
+          unit_price_minor: l.unit_price_minor as number,
+          discount_bp: l.discount_bp as number,
+        })),
+      },
+      actor,
+    );
+  }
+
+  async deleteQuote(id: string, actor: Actor): Promise<string | null> {
+    let key: string | null = null;
+    this.ctx.storage.transactionSync(() => {
+      const q = this.sql.exec(`SELECT * FROM quotes WHERE id = ? AND deleted_at IS NULL`, id).toArray()[0];
+      if (!q) throw new AppError("not_found", "Quote not found");
+      if (q.status !== "draft") throw new AppError("conflict", "Only draft quotes can be deleted. Sent quotes stay as a record of what the customer saw.");
+      key = (q.pdf_key as string) ?? null;
+      this.sql.exec(`UPDATE quotes SET deleted_at = ?, pdf_key = NULL WHERE id = ?`, Date.now(), id);
+      this.event("deleted", "quotes", id, actor.id, { number: q.number });
+    });
+    this.broadcast({ type: "change", object_type: "quotes", id, op: "delete", actor_id: actor.id });
+    return key;
+  }
+
+  /** Remember the rendered PDF for this version of the quote; returns the key it replaced. */
+  async setQuotePdf(id: string, version: number, key: string): Promise<string | null> {
+    const q = this.sql.exec(`SELECT pdf_key, version FROM quotes WHERE id = ?`, id).toArray()[0];
+    if (!q || q.version !== version) return null;
+    this.sql.exec(`UPDATE quotes SET pdf_key = ?, pdf_version = ? WHERE id = ?`, key, version, id);
+    return q.pdf_key && q.pdf_key !== key ? (q.pdf_key as string) : null;
+  }
+
+  private writeQuoteLines(quoteId: string, currency: string, lines: QuoteInput["lines"]) {
+    this.sql.exec(`DELETE FROM quote_lines WHERE quote_id = ?`, quoteId);
+    lines.forEach((l, i) => {
+      if (l.product_id) {
+        const p = this.sql.exec(`SELECT currency, name FROM products WHERE id = ?`, l.product_id).toArray()[0];
+        if (!p) throw new AppError("validation", `Line ${i + 1}: product not found`);
+        if (p.currency !== currency) throw new AppError("validation", `Line ${i + 1}: ${p.name} is priced in ${p.currency}, but this quote is in ${currency}`);
+      }
+      this.sql.exec(
+        `INSERT INTO quote_lines (id, quote_id, position, product_id, name, description, quantity_milli, unit_price_minor, discount_bp, total_minor)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+        ulid(), quoteId, i, l.product_id ?? null, l.name, l.description ?? null, l.quantity_milli, l.unit_price_minor, l.discount_bp ?? 0,
+      );
+    });
+  }
+
+  /** Recompute stored totals and (while a draft) the bill-to details from the deal. */
+  private refreshQuote(id: string) {
+    const q = this.sql.exec(`SELECT * FROM quotes WHERE id = ?`, id).one();
+    const lines = this.sql.exec(`SELECT id, quantity_milli, unit_price_minor, discount_bp FROM quote_lines WHERE quote_id = ? ORDER BY position`, id).toArray();
+    const t = computeTotals(lines as never, q.discount_bp as number, q.tax_bp as number);
+    lines.forEach((l, i) => this.sql.exec(`UPDATE quote_lines SET total_minor = ? WHERE id = ?`, t.lines[i], l.id));
+    let bill = q.bill_to as string;
+    if (q.status === "draft") {
+      const d = this.sql
+        .exec(
+          `SELECT d.person_id, c.name AS company_name, c.domain AS company_domain, p.first_name || coalesce(' ' || p.last_name, '') AS person_name, p.email AS person_email, p.title AS person_title
+           FROM deals d LEFT JOIN companies c ON c.id = d.company_id LEFT JOIN people p ON p.id = d.person_id AND p.deleted_at IS NULL WHERE d.id = ?`,
+          q.deal_id,
+        )
+        .one();
+      bill = JSON.stringify({
+        company_name: d.company_name ?? null,
+        company_domain: d.company_domain ?? null,
+        person_id: d.person_name ? d.person_id : null,
+        person_name: d.person_name ?? null,
+        person_email: d.person_email ?? null,
+        person_title: d.person_title ?? null,
+      });
+    }
+    this.sql.exec(
+      `UPDATE quotes SET subtotal_minor = ?, discount_minor = ?, tax_minor = ?, total_minor = ?, bill_to = ? WHERE id = ?`,
+      t.subtotal, t.discount, t.tax, t.total, bill, id,
+    );
+  }
+
+  private quoteActivity(quoteId: string, subject: string, actorId: string) {
+    const q = this.sql.exec(`SELECT deal_id FROM quotes WHERE id = ?`, quoteId).one();
+    this.insertActivity({ type: "system", subject, actor_id: actorId, metadata: { quote_id: quoteId } }, [["deals", q.deal_id as string]]);
   }
 
   // ---------------------------------------------------------------- enrichment
@@ -2218,7 +2475,7 @@ export function ftsQuery(text: string): string | null {
 
 function parseRow(row: Row): Values {
   const out: Values = { ...row };
-  for (const k of ["custom", "metadata", "options", "data", "events", "trigger", "actions", "enrichment"]) {
+  for (const k of ["custom", "metadata", "options", "data", "events", "trigger", "actions", "enrichment", "bill_to"]) {
     if (typeof out[k] === "string") {
       try {
         out[k] = JSON.parse(out[k] as string);

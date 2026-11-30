@@ -327,4 +327,60 @@ export const TENANT_MIGRATIONS: string[] = [
   ALTER TABLE companies ADD COLUMN enrichment TEXT;
   ALTER TABLE companies ADD COLUMN enriched_at INTEGER;
   `,
+  /* 9: price book and quotes */ `
+  CREATE TABLE products (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    sku TEXT,
+    description TEXT,
+    unit_price_minor INTEGER NOT NULL,
+    currency TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE TABLE quotes (
+    id TEXT PRIMARY KEY,
+    number INTEGER NOT NULL UNIQUE,
+    deal_id TEXT NOT NULL REFERENCES deals(id),
+    title TEXT,
+    status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'sent', 'accepted', 'declined')),
+    currency TEXT NOT NULL,
+    valid_until TEXT,
+    discount_bp INTEGER NOT NULL DEFAULT 0,
+    tax_bp INTEGER NOT NULL DEFAULT 0,
+    tax_label TEXT,
+    notes TEXT,
+    terms TEXT,
+    bill_to TEXT NOT NULL DEFAULT '{}',
+    subtotal_minor INTEGER NOT NULL DEFAULT 0,
+    discount_minor INTEGER NOT NULL DEFAULT 0,
+    tax_minor INTEGER NOT NULL DEFAULT 0,
+    total_minor INTEGER NOT NULL DEFAULT 0,
+    pdf_key TEXT,
+    pdf_version INTEGER,
+    sent_at INTEGER,
+    sent_to TEXT,
+    decided_at INTEGER,
+    created_by TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    deleted_at INTEGER
+  );
+  CREATE INDEX quotes_deal ON quotes(deal_id, created_at DESC);
+  CREATE TABLE quote_lines (
+    id TEXT PRIMARY KEY,
+    quote_id TEXT NOT NULL REFERENCES quotes(id),
+    position INTEGER NOT NULL,
+    product_id TEXT,
+    name TEXT NOT NULL,
+    description TEXT,
+    quantity_milli INTEGER NOT NULL,
+    unit_price_minor INTEGER NOT NULL,
+    discount_bp INTEGER NOT NULL DEFAULT 0,
+    total_minor INTEGER NOT NULL
+  );
+  CREATE INDEX quote_lines_quote ON quote_lines(quote_id, position);
+  `,
 ];

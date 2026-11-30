@@ -317,6 +317,51 @@ const BASE = process.env.E2E_BASE || "http://localhost:5173";
     await page.getByRole("button", { name: "Table" }).click();
     await page.getByRole("columnheader", { name: "Month" }).waitFor();
   });
+  await step("quotes: price book, build a quote, preview, accept", async () => {
+    await page.getByRole("link", { name: "Settings" }).click();
+    const qs = page.locator("section", { has: page.getByRole("heading", { name: "Quotes", exact: true }) });
+    await qs.getByLabel("Your company details").fill("Acme Sales Ltd.\n1 Market Street, Chicago");
+    await qs.getByLabel("Default tax %").fill("10");
+    await qs.getByRole("button", { name: "Save quote settings" }).click();
+    await page.getByText("Quote settings saved").waitFor();
+    const pb = page.locator("section", { has: page.getByRole("heading", { name: "Price book" }) });
+    await pb.getByLabel("Product").fill("Seat licence");
+    await pb.getByLabel("Unit price").fill("480");
+    await pb.getByRole("button", { name: "Add product" }).click();
+    await pb.getByText("$480.00").waitFor();
+
+    await page.getByRole("link", { name: "Deals" }).first().click();
+    await page.getByRole("link", { name: "Globex pilot" }).first().click();
+    await page.getByRole("heading", { name: "Globex pilot" }).waitFor();
+    const card = page.locator("section", { has: page.getByRole("heading", { name: /^Quotes \(/ }) });
+    await card.getByRole("button", { name: "New quote" }).click();
+    await page.getByRole("heading", { name: /^Q-1001/ }).waitFor();
+    await page.getByLabel("Add from price book").selectOption({ label: "Seat licence · $480.00" });
+    await page.getByLabel("Item 1 quantity").fill("10");
+    await page.getByRole("button", { name: "+ Custom line" }).click();
+    await page.getByLabel("Item 2 name").fill("Onboarding <workshop>");
+    await page.getByLabel("Item 2 unit price").fill("1500");
+    await page.getByLabel("Item 2 discount %").fill("10");
+    // 10 × 480 + 1,500 − 10% = 6,150; + 10% tax = 6,765.
+    await page.getByText("$6,765.00").first().waitFor();
+    await page.getByRole("button", { name: "Save quote" }).click();
+    await page.getByText("Quote saved").waitFor();
+    await page.screenshot({ path: `${OUT}/12-quote.png` });
+
+    const [preview] = await Promise.all([page.waitForEvent("popup"), page.getByRole("link", { name: "Preview" }).click()]);
+    await preview.getByText("Onboarding <workshop>").waitFor();
+    await preview.getByText("Acme Sales Ltd.").waitFor();
+    await preview.getByText("$6,765.00").waitFor();
+    await preview.screenshot({ path: `${OUT}/13-quote-preview.png`, fullPage: true });
+    await preview.close();
+    await page.bringToFront();
+
+    await page.getByRole("button", { name: "Mark accepted" }).click();
+    await page.getByText("Accepted. The deal's amount now matches this quote.").waitFor();
+    await page.getByText("Sent quotes are locked").waitFor();
+    await page.getByRole("link", { name: "Globex pilot" }).click();
+    await page.getByText("$6,765.00").first().waitFor();
+  });
   await step("mobile layout", async () => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.getByRole("button", { name: "Open navigation" }).click();

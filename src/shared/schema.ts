@@ -199,7 +199,7 @@ export const profileInput = z.object({ name: trimmed(120).min(1) });
 /** Live-update message pushed from the workspace Durable Object to browsers. */
 export interface ChangeEvent {
   type: "change";
-  object_type: ObjectType | "activities" | "pipelines" | "fields" | "objects" | "reports";
+  object_type: ObjectType | "activities" | "pipelines" | "fields" | "objects" | "reports" | "quotes" | "products";
   id: string | null;
   op: "create" | "update" | "delete" | "restore";
   actor_id: string | null;
@@ -224,6 +224,7 @@ export const WEBHOOK_EVENTS = [
   "deals.created", "deals.updated", "deals.deleted", "deals.stage_changed",
   "tasks.created", "tasks.updated", "tasks.deleted",
   "records.created", "records.updated", "records.deleted",
+  "quotes.created", "quotes.sent", "quotes.accepted", "quotes.declined",
   "activities.created",
 ] as const;
 

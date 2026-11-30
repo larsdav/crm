@@ -10,6 +10,7 @@ import { useFields, useMe, useMembers, useObjects } from "../lib/hooks";
 import type { ObjectDef } from "../lib/api";
 import { ApiKeys, Automations, Duplicates, Webhooks } from "./Automation";
 import { SwitchCrm } from "./Importer";
+import { ProductsCard, QuoteSettingsCard } from "./QuoteSettings";
 import { startRegistration } from "@simplewebauthn/browser";
 
 export function SettingsPage() {
@@ -22,6 +23,8 @@ export function SettingsPage() {
       <Members />
       {isAdmin && <CustomObjects />}
       {isAdmin && <CustomFields />}
+      {isAdmin && <QuoteSettingsCard />}
+      {isAdmin && <ProductsCard />}
       {canEdit && <Automations />}
       {canEdit && <Duplicates />}
       {canEdit && <SwitchCrm />}

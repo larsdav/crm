@@ -12,9 +12,10 @@ import { date, initials, money, personName, recordTitle, relative, TYPE_LABEL } 
 import { useFields, useMembers, useObjects, usePipelines } from "../lib/hooks";
 import { StageBadge } from "./Deals";
 import { TaskRow } from "./Tasks";
+import { DealQuotes } from "./Quote";
 
 type RecordType = "people" | "companies" | "deals" | "records";
-type Full = Rec & { related: { people?: Rec[]; deals?: Rec[]; tasks?: Rec[]; records?: Rec[] } };
+type Full = Rec & { related: { people?: Rec[]; deals?: Rec[]; tasks?: Rec[]; records?: Rec[]; quotes?: Rec[] } };
 const LINK_DEFAULT = { people: "person_id", companies: "company_id", deals: "deal_id" } as const;
 
 export function RecordPage() {
@@ -161,6 +162,7 @@ export function RecordPage() {
         </Card>
 
         {type === "companies" && <CompanyWebsite company={r} />}
+        {type === "deals" && <DealQuotes wid={wid} deal={r} items={r.related.quotes ?? []} />}
 
         {r.related.people && (
           <RelatedList title="People" wid={wid} type="people" items={r.related.people} label={(p) => personName(p)} sub={(p) => (p.title as string) ?? ""}

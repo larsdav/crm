@@ -154,6 +154,16 @@ npm run deploy
   - **Safety:** robots.txt is respected, and every redirect is re-checked against the outbound-URL guard (public https hosts only). Pages are capped at 1.5 MB and 8 seconds, and the page text is treated as untrusted data in the AI prompt.
   - **Tested** on real homepages (Basecamp, Shopify, Linear), including a prompt-injection attempt in the page text.
 
+- **PDF quotes**: on any deal, "New quote" creates a numbered draft (Q-1001, Q-1002…).
+  - **Building a quote:** add lines from the price book (Settings → Price book) or as custom lines, with quantities (decimals allowed), unit prices and per-line discounts, plus a quote discount, tax, a valid-until date, notes and terms.
+  - **Totals:** calculated in integer cents by one shared function, so the editor, the stored quote and the PDF always match.
+  - **Preview:** a printable page that works anywhere (Print → Save as PDF).
+  - **Download PDF:** rendered by Browser Run with JavaScript off and every network request blocked, then cached in R2 per quote version.
+  - **Send to customer:** emails the PDF to the deal's contact, logs the email on the timeline, and marks the quote sent. Sent quotes are locked; "Duplicate" starts a new draft.
+  - **Accepting** a quote sets the deal's amount to the quote total.
+  - **Settings:** seller details, default terms, tax, validity and paper size (Letter/A4) live in Settings → Quotes.
+  - **Data handling:** quotes are included in backups. Erasing a person scrubs them from quotes and deletes affected PDFs. Webhooks: `quotes.created`, `quotes.sent`, `quotes.accepted`, `quotes.declined`.
+
 ## Sign-in methods
 
 - **Email link** (always on) with Turnstile bot protection.

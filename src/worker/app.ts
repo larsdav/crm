@@ -12,6 +12,7 @@ import { data } from "./routes/data";
 import { account, privacy } from "./routes/privacy";
 import { importer } from "./routes/importer";
 import { reports } from "./routes/reports";
+import { quotes } from "./routes/quotes";
 import { mcp } from "./routes/mcp";
 import { sha256 } from "./lib/util";
 import { workspaceAdmin, workspaces } from "./routes/workspaces";
@@ -35,7 +36,8 @@ app.use("*", async (c, next) => {
   h.set("x-content-type-options", "nosniff");
   h.set("referrer-policy", "strict-origin-when-cross-origin");
   h.set("x-frame-options", "DENY");
-  h.set("content-security-policy", "default-src 'none'; frame-ancestors 'none'");
+  // Routes that serve a document (quote preview) set their own, still script-free, policy.
+  if (!h.has("content-security-policy")) h.set("content-security-policy", "default-src 'none'; frame-ancestors 'none'");
   h.set("strict-transport-security", "max-age=63072000; includeSubDomains; preload");
   try {
     c.env.METRICS?.writeDataPoint({
@@ -109,6 +111,7 @@ app.route("/w/:wid", data);
 app.route("/w/:wid", privacy);
 app.route("/w/:wid", importer);
 app.route("/w/:wid", reports);
+app.route("/w/:wid", quotes);
 app.route("/w/:wid", crm);
 
 app.notFound(() => problem(new AppError("not_found", "Not found")));
