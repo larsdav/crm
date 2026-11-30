@@ -199,6 +199,18 @@ const BASE = process.env.E2E_BASE || "http://localhost:4173";
     await page2.getByRole("link", { name: "Livewire" }).waitFor({ timeout: 5000 });
     await ctx2.close();
   });
+  await step("privacy: erase a person by typing their name", async () => {
+    await page.getByRole("link", { name: "People" }).click();
+    await page.getByRole("link", { name: "Livewire" }).click();
+    await page.getByRole("button", { name: "Erase permanently…" }).click();
+    const dialog = page.getByRole("dialog", { name: "Erase this person permanently" });
+    await dialog.getByRole("button", { name: "Erase permanently" }).isDisabled();
+    await dialog.getByLabel('Type "Livewire" to confirm').fill("Livewire");
+    await dialog.getByRole("button", { name: "Erase permanently" }).click();
+    await page.getByText(/Erased\./).waitFor();
+    await page.getByRole("heading", { name: "People" }).waitFor();
+    await page.getByRole("link", { name: "Livewire" }).waitFor({ state: "detached", timeout: 5000 });
+  });
   await step("mobile layout", async () => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.getByRole("button", { name: "Open navigation" }).click();

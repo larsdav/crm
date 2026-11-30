@@ -342,6 +342,100 @@ export class WorkspaceDO extends DurableObject<Env> {
       .map(parseRow);
   }
 
+  // ---------------------------------------------------------------- privacy (GDPR / CCPA)
+
+  /** Everything held about one person (data subject access request). */
+  async exportPerson(id: string): Promise<Values> {
+    const person = this.rows(`SELECT * FROM people WHERE id = ?`, id)[0];
+    if (!person) throw new AppError("not_found", "Person not found");
+    return {
+      format: "crm-person-export/v1",
+      exported_at: new Date().toISOString(),
+      person,
+      company: person.company_id ? (this.rows(`SELECT id, name, domain FROM companies WHERE id = ?`, person.company_id as string)[0] ?? null) : null,
+      activities: this.rows(
+        `SELECT a.* FROM activity_links l JOIN activities a ON a.id = l.activity_id WHERE l.object_type = 'people' AND l.object_id = ? ORDER BY a.occurred_at`,
+        id,
+      ),
+      deals: this.rows(`SELECT id, name, amount_minor, currency, close_date, created_at FROM deals WHERE person_id = ?`, id),
+      tasks: this.rows(`SELECT * FROM tasks WHERE related_type = 'people' AND related_id = ?`, id),
+      history: this.rows(`SELECT seq, type, data, at FROM events WHERE object_type = 'people' AND object_id = ? ORDER BY seq`, id),
+    };
+  }
+
+  /**
+   * Permanently erase a person. Emails/notes that involve only them are
+   * deleted; shared ones are kept but their address and name are redacted.
+   * Returns the raw email files and activity ids the caller must also purge
+   * (R2 and Vectorize). Backups age out within 30 days.
+   */
+  async erasePerson(id: string, actor: Actor): Promise<{ raw_keys: string[]; activity_ids: string[]; deleted: number; redacted: number }> {
+    const raw_keys: string[] = [];
+    const activity_ids: string[] = [];
+    let deleted = 0;
+    let redacted = 0;
+    this.ctx.storage.transactionSync(() => {
+      const person = this.sql.exec(`SELECT * FROM people WHERE id = ?`, id).toArray()[0];
+      if (!person) throw new AppError("not_found", "Person not found");
+      const email = (person.email as string | null)?.toLowerCase() ?? null;
+      const names = [person.first_name, person.last_name].filter(Boolean).join(" ");
+      const acts = this.sql
+        .exec(`SELECT a.id, a.body, a.subject, a.metadata FROM activity_links l JOIN activities a ON a.id = l.activity_id WHERE l.object_type = 'people' AND l.object_id = ?`, id)
+        .toArray();
+      for (const a of acts) {
+        const others = this.sql
+          .exec(`SELECT count(*) AS n FROM activity_links WHERE activity_id = ? AND object_type = 'people' AND object_id <> ?`, a.id, id)
+          .one().n as number;
+        const meta = JSON.parse((a.metadata as string) || "{}");
+        if (others === 0) {
+          if (meta.raw_key) raw_keys.push(meta.raw_key);
+          activity_ids.push(a.id as string);
+          this.sql.exec(`DELETE FROM activity_links WHERE activity_id = ?`, a.id);
+          this.sql.exec(`DELETE FROM suggestions WHERE activity_id = ?`, a.id);
+          this.sql.exec(`DELETE FROM activities WHERE id = ?`, a.id);
+          this.unindex("activities", a.id as string);
+          deleted++;
+        } else {
+          const scrub = (v: unknown): unknown =>
+            Array.isArray(v)
+              ? v.filter((x) => !(email && String(x?.email ?? "").toLowerCase() === email))
+              : v && typeof v === "object" && email && String((v as { email?: string }).email ?? "").toLowerCase() === email
+                ? { email: "[erased]", name: null }
+                : v;
+          for (const k of ["from", "to", "cc", "forwarded"]) if (k in meta) meta[k] = scrub(meta[k]);
+          let body = (a.body as string) ?? "";
+          if (email) body = body.split(email).join("[erased]");
+          if (names.length > 2) body = body.split(names).join("[erased]");
+          this.sql.exec(`UPDATE activities SET body = ?, metadata = ? WHERE id = ?`, body, JSON.stringify(meta), a.id);
+          this.sql.exec(`DELETE FROM activity_links WHERE activity_id = ? AND object_type = 'people' AND object_id = ?`, a.id, id);
+          this.index("activities", a.id as string);
+          redacted++;
+        }
+      }
+      this.sql.exec(`UPDATE deals SET person_id = NULL WHERE person_id = ?`, id);
+      this.sql.exec(`DELETE FROM tasks WHERE related_type = 'people' AND related_id = ?`, id);
+      this.sql.exec(`DELETE FROM suggestions WHERE object_type = 'people' AND object_id = ?`, id);
+      this.sql.exec(`UPDATE events SET data = '{}' WHERE object_type = 'people' AND object_id = ?`, id);
+      this.unindex("people", id);
+      this.sql.exec(`DELETE FROM people WHERE id = ?`, id);
+      this.event("erased", "people", id, actor.id, { activities_deleted: deleted, activities_redacted: redacted });
+    });
+    this.broadcast({ type: "change", object_type: "people", id, op: "delete", actor_id: actor.id });
+    return { raw_keys, activity_ids, deleted, redacted };
+  }
+
+  /** Page of activity ids (for purging vectors when a workspace is deleted). */
+  async activityIdPage(after: string | null, limit = 1000): Promise<string[]> {
+    return this.sql.exec(`SELECT id FROM activities WHERE id > ? ORDER BY id LIMIT ?`, after ?? "", limit).toArray().map((r) => r.id as string);
+  }
+
+  /** Irreversibly delete all of this workspace's data and disconnect everyone. */
+  async wipe(): Promise<void> {
+    for (const ws of this.ctx.getWebSockets()) ws.close(4404, "Workspace deleted");
+    await this.ctx.storage.deleteAlarm();
+    await this.ctx.storage.deleteAll();
+  }
+
   // ---------------------------------------------------------------- export / backup / restore
 
   /**

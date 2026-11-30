@@ -6,7 +6,7 @@ import { RecordPicker } from "../components/RecordForms";
 import { useWorkspace } from "../components/Shell";
 import { Timeline } from "../components/Timeline";
 import { CatchMeUp, DealHealth, Suggestions } from "../components/Intel";
-import { Button, Card, Dialog, EmptyState, Field, Input, Skeleton, Textarea, useToast } from "../components/ui";
+import { Button, Card, Dialog, EmptyState, Field, Input, Skeleton, Textarea, TypeToConfirm, useToast } from "../components/ui";
 import { api, ApiError, type FieldDef, type Rec } from "../lib/api";
 import { date, initials, money, personName, recordTitle, relative, TYPE_LABEL } from "../lib/format";
 import { useFields, useMembers, usePipelines } from "../lib/hooks";
@@ -19,7 +19,7 @@ type Full = Rec & { related: { people?: Rec[]; deals?: Rec[]; tasks?: Rec[] } };
 export function RecordPage() {
   const { wid, type: rawType, id } = useParams({ from: "/w/$wid/$type/$id" });
   const type = (["people", "companies", "deals"].includes(rawType) ? rawType : null) as RecordType | null;
-  const { canEdit, openCreate } = useWorkspace();
+  const { canEdit, openCreate, isAdmin } = useWorkspace();
   const qc = useQueryClient();
   const toast = useToast();
   const navigate = useNavigate();
@@ -153,6 +153,7 @@ export function RecordPage() {
             Delete {TYPE_LABEL[type].one.toLowerCase()}
           </Button>
         )}
+        {type === "people" && isAdmin && <PrivacyActions wid={wid} id={id} name={title} />}
       </div>
 
       <div className="min-w-0 space-y-4">
@@ -302,5 +303,53 @@ function SendEmail({ wid, personId, to, firstName }: { wid: string; personId: st
         </form>
       </Dialog>
     </>
+  );
+}
+
+/** GDPR/CCPA tools for a person: export their data, or erase them permanently. */
+function PrivacyActions({ wid, id, name }: { wid: string; id: string; name: string }) {
+  const [open, setOpen] = useState(false);
+  const qc = useQueryClient();
+  const toast = useToast();
+  const navigate = useNavigate();
+  const erase = useMutation({
+    mutationFn: () => api<{ activities_deleted: number; activities_redacted: number }>(`/w/${wid}/people/${id}/erase`, { method: "POST" }),
+    onSuccess: async (r) => {
+      // Leave the page first so nothing refetches the erased record.
+      await navigate({ to: "/w/$wid/people", params: { wid } });
+      qc.removeQueries({ queryKey: ["w", wid, "people", id] });
+      qc.removeQueries({ queryKey: ["w", wid, "timeline", "people", id] });
+      qc.invalidateQueries({ queryKey: ["w", wid] });
+      toast({ message: `Erased. ${r.activities_deleted} private items deleted, ${r.activities_redacted} shared items redacted.`, tone: "info" });
+    },
+  });
+  return (
+    <Card title="Privacy">
+      <p className="mb-3 text-xs text-muted">For data access and deletion requests (GDPR, CCPA).</p>
+      <div className="flex flex-wrap gap-2">
+        <a href={`/api/w/${wid}/people/${id}/privacy-export`} download className="inline-flex h-7 items-center rounded-md border border-border bg-surface px-2.5 text-xs font-medium hover:bg-surface-2">
+          Export their data
+        </a>
+        <Button size="sm" variant="ghost" className="text-danger" onClick={() => setOpen(true)}>
+          Erase permanently…
+        </Button>
+      </div>
+      <TypeToConfirm
+        open={open}
+        onClose={() => setOpen(false)}
+        title="Erase this person permanently"
+        description={
+          <>
+            Deletes this person, their tasks, and every email or note that involves only them. Shared emails are kept for the other people but their
+            name and address are removed. This can't be undone. Copies in backups expire within 30 days.
+          </>
+        }
+        phrase={name}
+        action="Erase permanently"
+        pending={erase.isPending}
+        error={erase.error?.message}
+        onConfirm={() => erase.mutate()}
+      />
+    </Card>
   );
 }

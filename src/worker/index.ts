@@ -4,7 +4,7 @@ import { handleQueue, type QueueMessage } from "./queue";
 
 export { WorkspaceDO } from "./do/workspace";
 export { AutomationWorkflow } from "./workflows";
-export { ExportWorkflow, RestoreWorkflow } from "./jobs";
+export { ExportWorkflow, RestoreWorkflow, WorkspaceDeletionWorkflow } from "./jobs";
 import { deletePrefix } from "./jobs";
 
 export default {

@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { type FormEvent, useState } from "react";
 import { useWorkspace } from "../components/Shell";
-import { Badge, Button, Card, Field, Input, Select, useToast } from "../components/ui";
+import { Badge, Button, Card, Field, Input, Select, TypeToConfirm, useToast } from "../components/ui";
 import { api, ApiError, type FieldDef } from "../lib/api";
 import { guessField, IMPORT_FIELDS, parseCsv } from "../lib/csv";
 import { TYPE_LABEL } from "../lib/format";
@@ -55,7 +55,7 @@ function EmailCapture() {
 }
 
 function WorkspaceSettings() {
-  const { wid } = useWorkspace();
+  const { wid, role } = useWorkspace();
   const me = useMe();
   const qc = useQueryClient();
   const toast = useToast();
@@ -86,12 +86,48 @@ function WorkspaceSettings() {
           Save
         </Button>
       </form>
+      {role === "owner" && <DeleteWorkspace name={current} />}
     </Card>
   );
 }
 
+function DeleteWorkspace({ name }: { name: string }) {
+  const { wid } = useWorkspace();
+  const [open, setOpen] = useState(false);
+  const qc = useQueryClient();
+  const navigate = useNavigate();
+  const del = useMutation({
+    mutationFn: () => api(`/w/${wid}`, { method: "DELETE", body: { confirm_name: name } }),
+    onSuccess: async () => {
+      localStorage.removeItem("last-workspace");
+      await qc.invalidateQueries({ queryKey: ["me"] });
+      navigate({ to: "/" });
+    },
+  });
+  return (
+    <div className="mt-5 border-t border-border pt-4">
+      <p className="text-sm font-medium text-danger">Danger zone</p>
+      <p className="mb-2 text-xs text-muted">Deletes every record, email, export and backup in this workspace for everyone. This can't be undone.</p>
+      <Button variant="danger" size="sm" onClick={() => setOpen(true)}>
+        Delete workspace…
+      </Button>
+      <TypeToConfirm
+        open={open}
+        onClose={() => setOpen(false)}
+        title="Delete workspace"
+        description={<>All members lose access immediately and all data is permanently deleted. Download an export first if you might need it.</>}
+        phrase={name}
+        action="Delete workspace"
+        pending={del.isPending}
+        error={del.error?.message}
+        onConfirm={() => del.mutate()}
+      />
+    </div>
+  );
+}
+
 function Members() {
-  const { wid, isAdmin, userId } = useWorkspace();
+  const { wid, isAdmin, userId, role: myRole } = useWorkspace();
   const members = useMembers(wid);
   const qc = useQueryClient();
   const toast = useToast();
@@ -119,6 +155,15 @@ function Members() {
     onError: (e) => toast({ message: e.message, tone: "error" }),
   });
   const revoke = useMutation({ mutationFn: (id: string) => api(`/w/${wid}/invites/${id}`, { method: "DELETE" }), onSuccess: refresh });
+  const transfer = useMutation({
+    mutationFn: (uid: string) => api(`/w/${wid}/transfer-ownership`, { body: { user_id: uid } }),
+    onSuccess: () => {
+      refresh();
+      qc.invalidateQueries({ queryKey: ["me"] });
+      toast({ message: "Ownership transferred", tone: "info" });
+    },
+    onError: (e) => toast({ message: e.message, tone: "error" }),
+  });
 
   return (
     <Card title="Members">
@@ -136,6 +181,11 @@ function Members() {
                   <option value="member">Member</option>
                   <option value="viewer">Viewer</option>
                 </Select>
+                {myRole === "owner" && (
+                  <Button size="sm" variant="ghost" onClick={() => confirm(`Make ${m.name ?? m.email} the owner? You'll become an admin.`) && transfer.mutate(m.id)}>
+                    Make owner
+                  </Button>
+                )}
                 <Button size="sm" variant="ghost" className="text-danger" onClick={() => removeMember.mutate(m.id)}>
                   Remove
                 </Button>
@@ -493,6 +543,14 @@ function Account() {
       toast({ message: "Saved", tone: "info" });
     },
   });
+  const [deleting, setDeleting] = useState(false);
+  const delAccount = useMutation({
+    mutationFn: () => api("/me", { method: "DELETE", body: { confirm_email: me.data?.user.email } }),
+    onSuccess: () => {
+      qc.clear();
+      navigate({ to: "/login", search: { next: undefined } });
+    },
+  });
   const logoutAll = useMutation({
     mutationFn: () => api("/auth/logout-all", { method: "POST" }),
     onSuccess: () => {
@@ -510,9 +568,27 @@ function Account() {
         </div>
         <Button type="submit" loading={save.isPending} disabled={!name.trim()}>Save</Button>
       </form>
-      <Button className="mt-4" variant="ghost" onClick={() => logoutAll.mutate()} loading={logoutAll.isPending}>
-        Sign out of all devices
-      </Button>
+      <div className="mt-4 flex flex-wrap gap-2">
+        <Button variant="ghost" onClick={() => logoutAll.mutate()} loading={logoutAll.isPending}>
+          Sign out of all devices
+        </Button>
+        <Button variant="ghost" className="text-danger" onClick={() => setDeleting(true)}>
+          Delete my account…
+        </Button>
+      </div>
+      <TypeToConfirm
+        open={deleting}
+        onClose={() => setDeleting(false)}
+        title="Delete your account"
+        description={
+          <>Removes your account and sign-in methods. Workspaces only you belong to are deleted. If you own a workspace with other members, make someone else the owner first.</>
+        }
+        phrase={me.data?.user.email ?? ""}
+        action="Delete account"
+        pending={delAccount.isPending}
+        error={delAccount.error?.message}
+        onConfirm={() => delAccount.mutate()}
+      />
     </Card>
   );
 }

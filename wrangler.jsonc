@@ -79,7 +79,8 @@
   "workflows": [
     { "name": "crm-automations", "binding": "AUTOMATIONS", "class_name": "AutomationWorkflow" },
     { "name": "crm-exports", "binding": "EXPORTS", "class_name": "ExportWorkflow" },
-    { "name": "crm-restores", "binding": "RESTORES", "class_name": "RestoreWorkflow" }
+    { "name": "crm-restores", "binding": "RESTORES", "class_name": "RestoreWorkflow" },
+    { "name": "crm-deletions", "binding": "DELETIONS", "class_name": "WorkspaceDeletionWorkflow" }
   ],
 
   // Nightly backup of every workspace to R2 (03:17 UTC).
@@ -130,7 +131,8 @@
       "workflows": [
         { "name": "crm-automations", "binding": "AUTOMATIONS", "class_name": "AutomationWorkflow" },
         { "name": "crm-exports", "binding": "EXPORTS", "class_name": "ExportWorkflow" },
-        { "name": "crm-restores", "binding": "RESTORES", "class_name": "RestoreWorkflow" }
+        { "name": "crm-restores", "binding": "RESTORES", "class_name": "RestoreWorkflow" },
+        { "name": "crm-deletions", "binding": "DELETIONS", "class_name": "WorkspaceDeletionWorkflow" }
       ],
       "triggers": { "crons": ["17 3 * * *"] }
     }

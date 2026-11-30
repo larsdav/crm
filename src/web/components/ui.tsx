@@ -249,3 +249,53 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     </ToastCtx.Provider>
   );
 }
+
+/** Destructive action confirmed by typing an exact phrase (a name or email). */
+export function TypeToConfirm({
+  open,
+  onClose,
+  title,
+  description,
+  phrase,
+  action,
+  onConfirm,
+  pending,
+  error,
+}: {
+  open: boolean;
+  onClose: () => void;
+  title: string;
+  description: ReactNode;
+  phrase: string;
+  action: string;
+  onConfirm: (typed: string) => void;
+  pending?: boolean;
+  error?: string;
+}) {
+  const [typed, setTyped] = useState("");
+  useEffect(() => {
+    if (open) setTyped("");
+  }, [open]);
+  return (
+    <Dialog open={open} onClose={onClose} title={title}>
+      <form
+        className="space-y-3"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (typed === phrase) onConfirm(typed);
+        }}
+      >
+        <div className="text-sm text-muted">{description}</div>
+        <Field label={`Type "${phrase}" to confirm`} error={error}>
+          {(p) => <Input {...p} autoFocus value={typed} onChange={(e) => setTyped(e.target.value)} autoComplete="off" />}
+        </Field>
+        <div className="flex justify-end gap-2">
+          <Button onClick={onClose}>Cancel</Button>
+          <Button type="submit" variant="danger" disabled={typed !== phrase} loading={pending}>
+            {action}
+          </Button>
+        </div>
+      </form>
+    </Dialog>
+  );
+}

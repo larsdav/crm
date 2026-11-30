@@ -8,6 +8,7 @@ import { crm } from "./routes/crm";
 import { openApiDocument, phase2 } from "./routes/phase2";
 import { intel } from "./routes/intel";
 import { data } from "./routes/data";
+import { account, privacy } from "./routes/privacy";
 import { mcp } from "./routes/mcp";
 import { sha256 } from "./lib/util";
 import { workspaceAdmin, workspaces } from "./routes/workspaces";
@@ -84,6 +85,7 @@ app.use("*", async (c, next) => {
 
 app.route("/", auth);
 app.route("/", workspaces);
+app.route("/", account);
 
 // Workspace membership check for every tenant route.
 app.use("/w/:wid/*", async (c, next) => {
@@ -99,6 +101,7 @@ app.route("/w/:wid", phase2);
 app.route("/w/:wid/mcp", mcp);
 app.route("/w/:wid", intel);
 app.route("/w/:wid", data);
+app.route("/w/:wid", privacy);
 app.route("/w/:wid", crm);
 
 app.notFound(() => problem(new AppError("not_found", "Not found")));

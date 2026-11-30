@@ -154,3 +154,36 @@ export async function deletePrefix(bucket: R2Bucket, prefix: string): Promise<nu
   } while (cursor);
   return n;
 }
+
+export interface DeletionParams {
+  workspace_id: string;
+}
+
+/**
+ * Deletes everything a workspace left behind once its control-plane row is
+ * gone (access is already revoked): search vectors, raw emails, exports,
+ * backups, and finally the workspace database itself.
+ */
+export class WorkspaceDeletionWorkflow extends WorkflowEntrypoint<Env, DeletionParams> {
+  async run(event: WorkflowEvent<DeletionParams>, step: WorkflowStep) {
+    const wid = event.payload.workspace_id;
+    const stub = this.env.WORKSPACE.getByName(wid);
+    let after: string | null = null;
+    for (let page = 0; ; page++) {
+      const cursor: string | null = after;
+      after = (await step.do(`vectors ${page}`, STEP_RETRY, async () => {
+        const ids = (await stub.activityIdPage(cursor, 250)) as string[];
+        if (ids.length && (this.env as { VECTORS?: unknown }).VECTORS) {
+          await this.env.VECTORS.deleteByIds(ids.flatMap((id) => [0, 1, 2, 3].map((i) => `${id}:${i}`)));
+        }
+        return ids.length === 250 ? ids[ids.length - 1] : null;
+      })) as string | null;
+      if (!after) break;
+    }
+    for (const prefix of ["emails", "exports", "backups"]) {
+      await step.do(`r2 ${prefix}`, STEP_RETRY, async () => deletePrefix(this.env.FILES, `${prefix}/${wid}/`));
+    }
+    await step.do("database", STEP_RETRY, async () => stub.wipe());
+    return { ok: true };
+  }
+}
