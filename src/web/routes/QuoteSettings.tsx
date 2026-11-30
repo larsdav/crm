@@ -2,9 +2,10 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type FormEvent, useEffect, useState } from "react";
 import type { QuoteSettings } from "../../shared/quotes";
 import { useWorkspace } from "../components/Shell";
-import { Badge, Button, Card, Dialog, Field, Input, Select, Textarea, useToast } from "../components/ui";
+import { Badge, Button, Card, Dialog, Field, FieldAction, Input, QueryError, Select, Skeleton, SkeletonList, Textarea, useConfirm, useToast } from "../components/ui";
 import { api } from "../lib/api";
 import { money } from "../lib/format";
+import { MoneyInput } from "../components/MoneyInput";
 import type { Product } from "./Quote";
 
 const CURRENCIES = ["USD", "EUR", "GBP", "CAD", "AUD", "JPY", "INR", "BRL", "CHF", "SEK"];
@@ -14,6 +15,7 @@ export function ProductsCard() {
   const { wid } = useWorkspace();
   const qc = useQueryClient();
   const toast = useToast();
+  const confirm = useConfirm();
   const list = useQuery({ queryKey: ["w", wid, "products", "all"], queryFn: () => api<{ items: Product[] }>(`/w/${wid}/products?all=1`).then((r) => r.items) });
   const [name, setName] = useState("");
   const [sku, setSku] = useState("");
@@ -41,11 +43,14 @@ export function ProductsCard() {
   const remove = useMutation({
     mutationFn: (id: string) => api(`/w/${wid}/products/${id}`, { method: "DELETE" }),
     onSuccess: refresh,
+    onError: (e) => toast({ message: e.message, tone: "error" }),
   });
   const [editing, setEditing] = useState<Product | null>(null);
   return (
     <Card title="Price book">
       <p className="mb-3 text-sm text-muted">Products and services reps can add to quotes. Changing a price never changes quotes already made.</p>
+      {list.isLoading && <SkeletonList rows={2} className="mb-4" />}
+      {list.error && <QueryError className="mb-4" error={list.error} retry={() => list.refetch()} title="Couldn't load the price book" />}
       {list.data?.length ? (
         <ul className="mb-4 divide-y divide-border">
           {list.data.map((p) => (
@@ -57,10 +62,23 @@ export function ProductsCard() {
               <Button size="sm" variant="ghost" onClick={() => setEditing(p)}>
                 Edit
               </Button>
-              <Button size="sm" variant="ghost" onClick={() => save.mutate({ ...p, active: p.active ? 0 : 1 })}>
+              <Button size="sm" variant="ghost" loading={save.isPending && save.variables?.id === p.id && save.variables.active !== p.active} onClick={() => save.mutate({ ...p, active: p.active ? 0 : 1 })}>
                 {p.active ? "Archive" : "Restore"}
               </Button>
-              <Button size="sm" variant="ghost" className="text-danger" onClick={() => confirm(`Delete ${p.name}?`) && remove.mutate(p.id)}>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="text-danger"
+                loading={remove.isPending && remove.variables === p.id}
+                onClick={async () =>
+                  (await confirm({
+                    title: `Delete ${p.name}?`,
+                    body: "It's removed from the price book. Quotes that already include it keep their own copy of the line.",
+                    action: "Delete product",
+                    danger: true,
+                  })) && remove.mutate(p.id)
+                }
+              >
                 Delete
               </Button>
             </li>
@@ -68,17 +86,17 @@ export function ProductsCard() {
         </ul>
       ) : null}
       <form
-        className="grid gap-2 sm:grid-cols-[1fr_120px_120px_90px_auto] sm:items-end"
+        className="grid gap-2 sm:grid-cols-[1fr_120px_120px_90px_auto] sm:items-start"
         onSubmit={(e: FormEvent) => {
           e.preventDefault();
-          create.mutate();
+          if (name.trim() && price !== "" && !create.isPending) create.mutate();
         }}
       >
         <Field label="Product" error={create.error?.message}>
           {(p) => <Input {...p} value={name} onChange={(e) => setName(e.target.value)} placeholder="Seat licence" />}
         </Field>
         <Field label="SKU">{(p) => <Input {...p} value={sku} onChange={(e) => setSku(e.target.value)} />}</Field>
-        <Field label="Unit price">{(p) => <Input {...p} type="number" min="0" step="0.01" inputMode="decimal" value={price} onChange={(e) => setPrice(e.target.value)} />}</Field>
+        <Field label="Unit price">{(p) => <MoneyInput {...p} currency={currency} value={price} onValueChange={setPrice} />}</Field>
         <Field label="Currency">
           {(p) => (
             <Select {...p} value={currency} onChange={(e) => setCurrency(e.target.value)}>
@@ -88,9 +106,11 @@ export function ProductsCard() {
             </Select>
           )}
         </Field>
-        <Button type="submit" loading={create.isPending} disabled={!name.trim() || price === ""}>
-          Add product
-        </Button>
+        <FieldAction className="max-sm:pt-0">
+          <Button type="submit" className="max-sm:w-full" loading={create.isPending} disabled={!name.trim() || price === ""}>
+            Add product
+          </Button>
+        </FieldAction>
       </form>
       {editing && (
         <EditProduct
@@ -123,7 +143,24 @@ export function QuoteSettingsCard() {
     onSuccess: () => toast({ message: "Quote settings saved", tone: "info" }),
     onError: (e) => toast({ message: e.message, tone: "error" }),
   });
-  if (!s) return null;
+  if (!s) {
+    return (
+      <Card title="Quotes">
+        {q.error ? (
+          <QueryError error={q.error} retry={() => q.refetch()} title="Couldn't load quote settings" />
+        ) : (
+          // The form's shape: a wide text box, another, then two rows of two fields.
+          <div aria-hidden data-skeleton className="grid gap-3 sm:grid-cols-2">
+            <Skeleton className="h-24 sm:col-span-2" />
+            <Skeleton className="h-24 sm:col-span-2" />
+            {Array.from({ length: 4 }, (_, i) => (
+              <Skeleton key={i} className="h-14" />
+            ))}
+          </div>
+        )}
+      </Card>
+    );
+  }
   const set = (patch: Partial<QuoteSettings>) => setS({ ...s, ...patch });
   return (
     <Card title="Quotes">
@@ -197,7 +234,7 @@ function EditProduct({
         <Field label="Product">{(p) => <Input {...p} autoFocus value={name} onChange={(e) => setName(e.target.value)} />}</Field>
         <div className="grid grid-cols-3 gap-3">
           <Field label="SKU">{(p) => <Input {...p} value={sku} onChange={(e) => setSku(e.target.value)} />}</Field>
-          <Field label="Unit price">{(p) => <Input {...p} type="number" min="0" step="0.01" inputMode="decimal" value={price} onChange={(e) => setPrice(e.target.value)} />}</Field>
+          <Field label="Unit price">{(p) => <MoneyInput {...p} currency={currency} value={price} onValueChange={setPrice} />}</Field>
           <Field label="Currency">
             {(p) => (
               <Select {...p} value={currency} onChange={(e) => setCurrency(e.target.value)}>

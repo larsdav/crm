@@ -1,3 +1,4 @@
+import { MoneyInput } from "./MoneyInput";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type FormEvent, useEffect, useState } from "react";
 import { api, ApiError, type Page, type Rec } from "../lib/api";
@@ -253,7 +254,7 @@ export function CreateDialog({
             </Field>
             <div className="grid grid-cols-2 gap-3">
               <Field label="Amount" error={errors.amount_minor}>
-                {(p) => <Input {...p} type="number" min="0" step="0.01" inputMode="decimal" {...text("amount")} />}
+                {(p) => <MoneyInput {...p} currency="USD" value={(values.amount as string) ?? ""} onValueChange={set("amount")} />}
               </Field>
               <Field label="Expected close" error={errors.close_date}>
                 {(p) => <Input {...p} type="date" {...text("close_date")} />}

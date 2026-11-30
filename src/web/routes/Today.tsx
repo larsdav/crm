@@ -5,22 +5,13 @@ import { Badge, Button, Card, EmptyState, QueryError, SkeletonCard, useToast } f
 import { api, type Rec } from "../lib/api";
 import { date, money, relative } from "../lib/format";
 import { invalidateRecords } from "../lib/hooks";
+import { todayQuery } from "../lib/queries";
 
-interface TodayData {
-  overdue: Rec[];
-  due_today: Rec[];
-  closing_soon: Rec[];
-  gone_quiet: Rec[];
-}
 
 export function Today() {
   const { wid, openCreate, canEdit, inboundAddress } = useWorkspace();
   // The server works out "today" and "overdue" on the user's local day, not UTC's.
-  const tzOffset = new Date().getTimezoneOffset();
-  const today = useQuery({
-    queryKey: ["w", wid, "today", tzOffset],
-    queryFn: ({ signal }) => api<TodayData>(`/w/${wid}/today?tz_offset=${tzOffset}`, { signal }),
-  });
+  const today = useQuery(todayQuery(wid));
   const d = today.data;
   const nothing = d && !d.overdue.length && !d.due_today.length && !d.closing_soon.length && !d.gone_quiet.length;
 

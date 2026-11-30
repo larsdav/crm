@@ -16,6 +16,7 @@ import { useWorkspace } from "../components/Shell";
 import { Badge, Button, Card, cx, EmptyState, Field, Input, QueryError, Select, Skeleton, useConfirm, useToast } from "../components/ui";
 import { api, ApiError } from "../lib/api";
 import { money } from "../lib/format";
+import { MoneyInput } from "../components/MoneyInput";
 import { useDebounced, useFeatures, useMembers } from "../lib/hooks";
 
 interface Result {
@@ -542,7 +543,7 @@ function Builder({
                     ))}
                   </Select>
                 )}
-                {f && !["empty", "not_empty"].includes(flt.op) && <FilterValue field={f} value={flt.value} onChange={(value) => update({ value })} members={members} />}
+                {f && !["empty", "not_empty"].includes(flt.op) && <FilterValue field={f} value={flt.value} onChange={(value) => update({ value })} members={members} currency={spec.currency ?? currencies[0] ?? "USD"} />}
                 <Button variant="ghost" className="w-9 px-0" aria-label="Remove filter" onClick={() => set({ filters: spec.filters.filter((_, j) => j !== i) })}>
                   ✕
                 </Button>
@@ -572,8 +573,11 @@ function FilterValue({
   value,
   onChange,
   members,
+  currency,
 }: {
   field: ReportField;
+  /** The report's currency, for money filters. */
+  currency: string;
   value: unknown;
   onChange: (v: string | number | boolean | undefined) => void;
   members: { id: string; name: string | null; email: string }[];
@@ -614,7 +618,20 @@ function FilterValue({
   if (field.type === "date" || field.type === "time") {
     return <Input aria-label="Value" type="date" className="w-40" value={String(value ?? "")} onChange={(e) => onChange(e.target.value)} />;
   }
-  if (field.type === "number" || field.type === "money") {
+  if (field.type === "money") {
+    // Report filters take money in whole currency units ("10000" = $10,000); the server converts.
+    return (
+      <MoneyInput
+        aria-label="Value"
+        className="w-36"
+        currency={currency}
+        value={value === undefined ? "" : String(value)}
+        onValueChange={(v) => onChange(v === "" ? undefined : Number(v))}
+        placeholder="10,000"
+      />
+    );
+  }
+  if (field.type === "number") {
     return (
       <Input
         aria-label="Value"
@@ -624,7 +641,6 @@ function FilterValue({
         value={value === undefined ? "" : String(value)}
         // Empty means "no value yet" (the filter is left out), not zero.
         onChange={(e) => onChange(e.target.value === "" ? undefined : Number(e.target.value))}
-        placeholder={field.type === "money" ? "10000" : ""}
       />
     );
   }

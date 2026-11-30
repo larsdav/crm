@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { MoneyInput } from "./MoneyInput";
 import { Input, Select, cx } from "./ui";
 
 export type FieldKind = "text" | "email" | "tel" | "url" | "number" | "money" | "date" | "select" | "checkbox" | "textarea";
@@ -15,6 +16,7 @@ export function EditableField({
   options,
   disabled,
   action,
+  currency,
   onSave,
 }: {
   label: string;
@@ -25,6 +27,8 @@ export function EditableField({
   disabled?: boolean;
   /** A link or button shown beside the value (e.g. "send email"): kept outside the edit button, since interactive elements can't nest. */
   action?: React.ReactNode;
+  /** For kind "money": the currency whose symbol the editor shows (default USD). */
+  currency?: string;
   onSave: (v: string | number | boolean | null) => Promise<unknown>;
 }) {
   const [editing, setEditing] = useState(false);
@@ -79,6 +83,30 @@ export function EditableField({
     }
   };
 
+  /** Inline selects save one chosen value, not every option the keyboard passes over. */
+  const keyNav = useRef(false);
+  const commitSelect = async (v: string) => {
+    if (cancelled.current) {
+      cancelled.current = false;
+      return setEditing(false);
+    }
+    if (committing.current) return;
+    committing.current = true;
+    try {
+      if ((v || null) !== (value == null ? null : String(value))) {
+        setSaving(true);
+        await onSave(v || null);
+      }
+    } catch {
+      // Surfaced by the caller.
+    } finally {
+      setSaving(false);
+      setEditing(false);
+      committing.current = false;
+      keyNav.current = false;
+    }
+  };
+
   if (kind === "checkbox") {
     return (
       <label className="flex min-h-8 items-center justify-between gap-3 py-1.5 text-sm">
@@ -113,20 +141,24 @@ export function EditableField({
             aria-label={label}
             className="h-8"
             value={draft}
-            onChange={async (e) => {
+            disabled={saving}
+            // A pick from the open list (mouse, touch, or Enter in the list) saves at once. Arrow keys on
+            // the closed select only move the choice; it's saved on Enter or when focus leaves.
+            onPointerDown={() => (keyNav.current = false)}
+            onChange={(e) => {
               setDraft(e.target.value);
-              setSaving(true);
-              try {
-                await onSave(e.target.value || null);
-              } catch {
-                // Surfaced by the caller.
-              } finally {
-                setSaving(false);
-                setEditing(false);
-              }
+              if (!keyNav.current) commitSelect(e.target.value);
             }}
-            onBlur={() => setEditing(false)}
-            onKeyDown={(e) => e.key === "Escape" && cancel()}
+            onBlur={() => commitSelect(draft)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") return cancel();
+              if (e.key === "Enter") {
+                e.preventDefault();
+                return commitSelect(draft);
+              }
+              // Arrows, Home/End, Page keys and type-to-select change the value without opening the list.
+              if (!e.altKey && !e.metaKey && (/^(Arrow|Page|Home|End)/.test(e.key) || e.key.length === 1)) keyNav.current = e.key !== " ";
+            }}
           >
             <option value="">—</option>
             {options?.map((o) => (
@@ -135,7 +167,22 @@ export function EditableField({
               </option>
             ))}
           </Select>
-        ) : kind === "textarea" ? (
+        ) : kind === "money" ? (
+          <MoneyInput
+            ref={ref}
+            aria-label={label}
+            className="h-8"
+            currency={currency}
+            value={draft}
+            disabled={saving}
+            onValueChange={setDraft}
+            onBlur={commit}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") e.currentTarget.blur();
+              if (e.key === "Escape") cancel();
+            }}
+          />
+                ) : kind === "textarea" ? (
           <textarea
             ref={ref}
             aria-label={label}
@@ -153,12 +200,11 @@ export function EditableField({
             ref={ref}
             aria-label={label}
             className="h-8"
-            type={kind === "money" ? "number" : kind === "date" ? "date" : kind === "number" ? "number" : kind === "email" ? "email" : kind === "tel" ? "tel" : kind === "url" ? "url" : "text"}
-            inputMode={kind === "money" ? "decimal" : kind === "number" ? "decimal" : kind === "email" ? "email" : kind === "tel" ? "tel" : kind === "url" ? "url" : undefined}
+            type={kind === "date" ? "date" : kind === "number" ? "number" : kind === "email" ? "email" : kind === "tel" ? "tel" : kind === "url" ? "url" : "text"}
+            inputMode={kind === "number" ? "decimal" : kind === "email" ? "email" : kind === "tel" ? "tel" : kind === "url" ? "url" : undefined}
             autoComplete="off"
             autoCapitalize={kind === "email" || kind === "url" ? "none" : undefined}
             spellCheck={kind === "email" || kind === "url" || kind === "tel" ? false : undefined}
-            step={kind === "money" ? "0.01" : undefined}
             value={draft}
             disabled={saving}
             onChange={(e) => setDraft(e.target.value)}
@@ -176,6 +222,7 @@ export function EditableField({
             disabled={disabled}
             onClick={() => {
               cancelled.current = false;
+              keyNav.current = false;
               setDraft(toDraft());
               setEditing(true);
             }}
