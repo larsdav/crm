@@ -30,6 +30,12 @@ const recordId = (c: Ctx) => {
 // ------------------------------------------------------------- live updates
 crm.get("/live", async (c) => {
   if (c.req.header("upgrade") !== "websocket") throw new AppError("bad_request", "Expected a WebSocket upgrade");
+  // WebSocket handshakes are GETs, so the CSRF middleware skips them: check Origin here
+  // to stop other sites opening a socket with the user's cookies.
+  const origin = c.req.header("origin");
+  if (!origin || (origin !== new URL(c.env.APP_URL).origin && origin !== new URL(c.req.url).origin)) {
+    throw new AppError("forbidden", "Cross-site WebSocket blocked");
+  }
   // Build a fresh request so no client-supplied identity headers reach the DO.
   const headers = new Headers({ upgrade: "websocket", "x-user-id": c.get("user").id });
   for (const h of ["sec-websocket-key", "sec-websocket-version", "sec-websocket-extensions"]) {

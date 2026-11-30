@@ -1,0 +1,141 @@
+import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useState } from "react";
+import { type Activity, api, type Page } from "../lib/api";
+import { dateTime, relative } from "../lib/format";
+import { useMembers } from "../lib/hooks";
+import { useWorkspace } from "./Shell";
+import { Badge, Button, cx, Skeleton, Textarea, useToast } from "./ui";
+
+const ICON: Record<Activity["type"], string> = { note: "📝", email: "✉", call: "📞", meeting: "👥", system: "•" };
+
+export function Timeline({ type, id }: { type: "people" | "companies" | "deals"; id: string }) {
+  const { wid, canEdit } = useWorkspace();
+  const members = useMembers(wid);
+  const memberName = (uid: string | null) => {
+    const m = members.data?.members.find((x) => x.id === uid);
+    return m ? (m.name ?? m.email) : "Someone";
+  };
+  const q = useInfiniteQuery({
+    queryKey: ["w", wid, "timeline", type, id],
+    queryFn: ({ pageParam }) => api<Page<Activity>>(`/w/${wid}/${type}/${id}/timeline${pageParam ? `?cursor=${encodeURIComponent(pageParam)}` : ""}`),
+    initialPageParam: "",
+    getNextPageParam: (l) => l.next_cursor ?? undefined,
+  });
+  const items = q.data?.pages.flatMap((p) => p.items) ?? [];
+
+  return (
+    <section aria-label="Activity" className="space-y-4">
+      {canEdit && <Composer type={type} id={id} />}
+      {q.isLoading && <Skeleton className="h-32" />}
+      {!q.isLoading && items.length === 0 && (
+        <p className="text-sm text-muted">No activity yet. Log a note, or forward an email to your workspace address.</p>
+      )}
+      <ol className="relative space-y-4 border-l border-border pl-5">
+        {items.map((a) => (
+          <li key={a.id} className="relative">
+            <span aria-hidden className="absolute -left-[29px] flex size-5 items-center justify-center rounded-full border border-border bg-bg text-[10px]">
+              {ICON[a.type]}
+            </span>
+            {a.type === "system" ? (
+              <p className="text-xs text-muted">
+                {a.subject} · {memberName(a.actor_id)} · <time dateTime={new Date(a.occurred_at).toISOString()}>{relative(a.occurred_at)}</time>
+              </p>
+            ) : (
+              <ActivityItem a={a} who={memberName(a.actor_id)} />
+            )}
+          </li>
+        ))}
+      </ol>
+      {q.hasNextPage && (
+        <Button size="sm" onClick={() => q.fetchNextPage()} loading={q.isFetchingNextPage}>
+          Show older
+        </Button>
+      )}
+    </section>
+  );
+}
+
+function ActivityItem({ a, who }: { a: Activity; who: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const long = (a.body?.length ?? 0) > 400;
+  const label = a.type === "email" ? (a.direction === "outbound" ? "Email sent" : "Email received") : a.type[0].toUpperCase() + a.type.slice(1);
+  return (
+    <article className="rounded-[var(--radius-card)] border border-border bg-bg p-3">
+      <header className="mb-1 flex flex-wrap items-center gap-2 text-xs text-muted">
+        <Badge tone={a.type === "email" ? "accent" : "neutral"}>{label}</Badge>
+        {a.type === "email" && a.metadata.from && <span>from {a.metadata.from.name || a.metadata.from.email}</span>}
+        <span>logged by {who}</span>
+        <time className="ml-auto" dateTime={new Date(a.occurred_at).toISOString()} title={dateTime(a.occurred_at)}>
+          {relative(a.occurred_at)}
+        </time>
+      </header>
+      {a.subject && <p className="text-sm font-medium">{a.subject}</p>}
+      {a.body && (
+        <>
+          {/* Rendered as text, never HTML: email content is untrusted. */}
+          <p className={cx("whitespace-pre-wrap break-words text-sm", !expanded && long && "line-clamp-6")}>{a.body}</p>
+          {long && (
+            <button type="button" className="mt-1 text-xs text-accent hover:underline" onClick={() => setExpanded((e) => !e)}>
+              {expanded ? "Show less" : "Show more"}
+            </button>
+          )}
+        </>
+      )}
+    </article>
+  );
+}
+
+function Composer({ type, id }: { type: "people" | "companies" | "deals"; id: string }) {
+  const { wid } = useWorkspace();
+  const qc = useQueryClient();
+  const toast = useToast();
+  const [kind, setKind] = useState<"note" | "call" | "meeting">("note");
+  const [body, setBody] = useState("");
+  const add = useMutation({
+    mutationFn: () => api(`/w/${wid}/notes`, { body: { target_type: type, target_id: id, body, type: kind } }),
+    onSuccess: () => {
+      setBody("");
+      qc.invalidateQueries({ queryKey: ["w", wid] });
+    },
+    onError: (e) => toast({ message: e.message, tone: "error" }),
+  });
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (body.trim()) add.mutate();
+      }}
+      className="rounded-[var(--radius-card)] border border-border bg-surface p-3"
+    >
+      <div role="radiogroup" aria-label="Activity type" className="mb-2 flex gap-1">
+        {(["note", "call", "meeting"] as const).map((k) => (
+          <button
+            key={k}
+            type="button"
+            role="radio"
+            aria-checked={kind === k}
+            onClick={() => setKind(k)}
+            className={cx("rounded px-2 py-1 text-xs capitalize", kind === k ? "bg-accent-soft text-accent" : "text-muted hover:bg-surface-2")}
+          >
+            {ICON[k]} {k}
+          </button>
+        ))}
+      </div>
+      <Textarea
+        aria-label={`Log a ${kind}`}
+        placeholder={kind === "note" ? "Write a note…" : `What happened on the ${kind}?`}
+        value={body}
+        onChange={(e) => setBody(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && body.trim()) add.mutate();
+        }}
+      />
+      <div className="mt-2 flex items-center justify-between">
+        <span className="text-xs text-muted">⌘↵ to save</span>
+        <Button type="submit" size="sm" variant="primary" loading={add.isPending} disabled={!body.trim()}>
+          Log {kind}
+        </Button>
+      </div>
+    </form>
+  );
+}

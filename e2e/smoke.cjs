@@ -1,0 +1,156 @@
+// Browser smoke test of the main user journeys. Run against `npm run preview`:
+//   npm run preview & npm run e2e
+// Exits non-zero on the first failing step and saves a screenshot to E2E_OUT.
+const { chromium } = require("playwright");
+const OUT = process.env.E2E_OUT || require("node:os").tmpdir();
+const BASE = process.env.E2E_BASE || "http://localhost:4173";
+(async () => {
+  const browser = await chromium.launch();
+  const page = await browser.newPage({ viewport: { width: 1360, height: 860 } });
+  const problems = [];
+  page.on("console", (m) => { if (m.type() === "error" && !/challenges\.cloudflare\.com|turnstile/i.test(m.text())) problems.push("console: " + m.text()); });
+  page.on("pageerror", (e) => problems.push("pageerror: " + e.message));
+  const step = async (name, fn) => { try { await fn(); console.log("✓", name); } catch (e) { console.log("✗", name, e.message.split("\n")[0]); await page.screenshot({ path: `${OUT}/fail-${name.replace(/\W+/g, "_")}.png` }); throw e; } };
+
+  await step("login page", async () => {
+    await page.goto(BASE + "/");
+    await page.waitForURL(/\/login/);
+    await page.getByLabel("Work email").fill(`e2e${Date.now()}@acme.test`);
+    const [resp] = await Promise.all([
+      page.waitForResponse((r) => r.url().includes("/api/auth/magic-link")),
+      page.getByRole("button", { name: "Email me a sign-in link" }).click(),
+    ]);
+    const { dev_link } = await resp.json();
+    await page.getByText("Check your email").waitFor();
+    await page.goto(dev_link.replace("http://localhost:5173", BASE));
+    await page.getByRole("button", { name: "Continue" }).click();
+  });
+  await step("onboarding", async () => {
+    await page.waitForURL(/\/onboarding/);
+    await page.getByLabel("Company or team name").fill("Acme Sales");
+    await page.getByRole("button", { name: "Create workspace" }).click();
+    await page.getByRole("heading", { name: "Today" }).waitFor();
+    await page.screenshot({ path: `${OUT}/01-today-empty.png` });
+  });
+  await step("create company via shortcut + palette", async () => {
+    await page.keyboard.press("Control+k");
+    await page.getByPlaceholder(/Search people/).fill("");
+    await page.getByRole("option", { name: "New company" }).click();
+    await page.getByLabel("Name", { exact: true }).fill("Globex Corporation");
+    await page.getByLabel("Domain").fill("globex.test");
+    await page.getByRole("button", { name: "Create" }).click();
+    await page.getByRole("heading", { name: "Globex Corporation" }).waitFor();
+  });
+  await step("add person from company page", async () => {
+    await page.getByRole("region").filter({ hasText: "People (0)" }).getByRole("button", { name: "Add" }).click().catch(async () => {
+      await page.locator("section", { hasText: "People (0)" }).getByRole("button", { name: "Add" }).click();
+    });
+    await page.getByLabel("First name").fill("Hank");
+    await page.getByLabel("Last name").fill("Scorpio");
+    await page.getByLabel("Email").fill("hank@globex.test");
+    await page.getByRole("button", { name: "Create" }).click();
+    await page.getByRole("heading", { name: "Hank Scorpio" }).waitFor();
+  });
+  await step("log a note + inline edit", async () => {
+    await page.getByLabel("Log a note").fill("Met at the conference. Interested in the enterprise plan.");
+    await page.getByRole("button", { name: "Log note" }).click();
+    await page.getByText("Met at the conference").waitFor();
+    await page.getByRole("button", { name: "Edit Title" }).click();
+    await page.getByLabel("Title", { exact: true }).fill("CEO");
+    await page.keyboard.press("Enter");
+    await page.getByRole("button", { name: "Edit Title" }).filter({ hasText: "CEO" }).waitFor();
+    await page.screenshot({ path: `${OUT}/02-person.png` });
+  });
+  await step("create deals", async () => {
+    await page.getByRole("link", { name: "Deals" }).first().click();
+    for (const [name, amt] of [["Globex enterprise", "48000"], ["Globex pilot", "6500"]]) {
+      await page.getByRole("button", { name: "New deal" }).click();
+      await page.getByLabel("Deal name").fill(name);
+      await page.getByLabel("Amount").fill(amt);
+      await page.getByRole("button", { name: "Create" }).click();
+      await page.getByRole("heading", { name }).waitFor();
+      await page.goBack();
+    }
+    await page.getByRole("region", { name: /Lead, 2 deals/ }).waitFor();
+  });
+  await step("drag deal to Proposal (keyboard)", async () => {
+    const card = page.getByRole("button").filter({ hasText: "Globex enterprise" }).first();
+    await card.focus();
+    await page.keyboard.press("Space");
+    await page.waitForTimeout(100);
+    for (let i = 0; i < 2; i++) { await page.keyboard.press("ArrowRight"); await page.waitForTimeout(120); }
+    await page.keyboard.press("Space");
+    await page.getByRole("region", { name: /Proposal, 1 deals/ }).waitFor({ timeout: 5000 });
+    await page.screenshot({ path: `${OUT}/03-board.png` });
+  });
+  await step("drag deal with mouse", async () => {
+    const card = page.locator("li", { hasText: "Globex pilot" });
+    await page.getByRole("region", { name: /^Lead/ }).evaluate((el) => el.parentElement.scrollTo({ left: 0 }));
+    const target = page.getByRole("region", { name: /Qualified/ });
+    const a = await card.boundingBox(); const b = await target.boundingBox();
+    await page.mouse.move(a.x + 40, a.y + a.height - 12); await page.mouse.down();
+    await page.mouse.move(a.x + 60, a.y + 60, { steps: 4 });
+    await page.mouse.move(b.x + 100, b.y + 150, { steps: 12 }); await page.mouse.up();
+    await page.getByRole("region", { name: /Qualified, 1 deals/ }).waitFor({ timeout: 5000 });
+  });
+  await step("search via palette", async () => {
+    await page.keyboard.press("Control+k");
+    await page.getByPlaceholder(/Search people/).fill("confer");
+    await page.getByRole("option", { name: /conference/ }).click();
+    await page.getByRole("heading", { name: "Hank Scorpio" }).waitFor();
+  });
+  await step("tasks + today", async () => {
+    await page.locator("section", { hasText: "Tasks" }).filter({ has: page.getByRole("heading", { name: "Tasks" }) }).getByRole("button", { name: "Add" }).click();
+    await page.getByRole("textbox", { name: "Task" }).fill("Send proposal to Hank");
+    const y = new Date(Date.now() - 86400000); const ds = `${y.getFullYear()}-${String(y.getMonth()+1).padStart(2,"0")}-${String(y.getDate()).padStart(2,"0")}`;
+    await page.getByLabel("Due").fill(ds);
+    await page.getByRole("button", { name: "Create" }).click();
+    await page.getByText("Send proposal to Hank").first().waitFor();
+    await page.getByRole("link", { name: "Today" }).click();
+    await page.getByText("Send proposal to Hank").waitFor();
+    await page.screenshot({ path: `${OUT}/04-today.png` });
+  });
+  await step("table views", async () => {
+    await page.getByRole("link", { name: "People" }).click();
+    await page.getByRole("cell", { name: "hank@globex.test" }).waitFor();
+    await page.goto(page.url().replace("/people", "/deals?view=table"));
+    await page.getByRole("cell", { name: /Proposal/ }).waitFor();
+  });
+  await step("settings: custom field + csv import", async () => {
+    await page.getByRole("link", { name: "Settings" }).click();
+    await page.getByLabel("Label").fill("Lead source");
+    await page.getByLabel("Type").selectOption("select");
+    await page.getByLabel("Options (comma-separated)").fill("Inbound, Referral");
+    await page.getByRole("button", { name: "Add field" }).click();
+    await page.getByText("Lead source").first().waitFor();
+    const csv = "First Name,Last Name,Email,Company\nAda,Lovelace,ada@engine.test,Analytical Engines\nGrace,Hopper,grace@navy.test,US Navy\nDup,Person,ada@engine.test,X\n";
+    await page.getByLabel("CSV file").setInputFiles({ name: "contacts.csv", mimeType: "text/csv", buffer: Buffer.from(csv) });
+    await page.getByRole("button", { name: /Import 3 rows/ }).click();
+    await page.getByText("Imported 2 people.").waitFor();
+    await page.screenshot({ path: `${OUT}/05-settings.png`, fullPage: true });
+  });
+  await step("live update across tabs", async () => {
+    const ctx2 = await browser.newContext({ viewport: { width: 1200, height: 800 } });
+    await ctx2.addCookies(await page.context().cookies());
+    const page2 = await ctx2.newPage();
+    await page2.goto(page.url().replace("/settings", "/people"));
+    await page2.getByRole("cell", { name: "ada@engine.test" }).waitFor();
+    await page.getByRole("link", { name: "People" }).click();
+    await page.getByRole("button", { name: "New person" }).click();
+    await page.getByLabel("First name").fill("Livewire");
+    await page.getByRole("button", { name: "Create" }).click();
+    await page2.getByRole("link", { name: "Livewire" }).waitFor({ timeout: 5000 });
+    await ctx2.close();
+  });
+  await step("mobile layout", async () => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.getByRole("button", { name: "Open navigation" }).click();
+    await page.getByRole("link", { name: "Deals" }).click();
+    await page.screenshot({ path: `${OUT}/06-mobile.png` });
+  });
+  // The only expected error is the 401 from /api/me before signing in.
+  const unexpected = problems.filter((p) => !/status of 401/.test(p));
+  console.log(unexpected.length ? "PROBLEMS:\n" + unexpected.join("\n") : "no unexpected console errors");
+  if (unexpected.length) process.exitCode = 1;
+  await browser.close();
+})().catch((e) => { console.error(e.message); process.exit(1); });

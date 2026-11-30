@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { inviteInput, roleInput, tokenInput, workspaceInput } from "../../shared/schema";
-import { type AppEnv, jsonBody, parse, requireRole, workspaceStub } from "../lib/context";
+import { type AppEnv, exposeDevLinks, jsonBody, parse, requireRole, workspaceStub } from "../lib/context";
 import { AppError } from "../lib/errors";
 import { sendActionEmail } from "../lib/mail";
 import { DAY, randomAlias, randomToken, sha256, ulid } from "../lib/util";
@@ -120,7 +120,7 @@ workspaceAdmin.post("/invites", async (c) => {
     .bind(id, m.workspace_id, email, role, await sha256(token), c.get("user").id, now, now + 7 * DAY)
     .run();
   const url = `${c.env.APP_URL}/invite#token=${token}`;
-  if (c.env.ENVIRONMENT === "development") {
+  if (exposeDevLinks(c)) {
     console.log(`[dev] invite link for ${email}: ${url}`);
     return c.json({ id, dev_link: url }, 201);
   }

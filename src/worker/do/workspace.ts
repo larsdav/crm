@@ -237,7 +237,14 @@ export class WorkspaceDO extends DurableObject<Env> {
     if (!match) return [];
     return this.sql
       .exec(
-        `SELECT k.object_type, k.object_id, search.title, snippet(search, 1, '', '', '…', 12) AS snippet
+        `SELECT k.object_type, k.object_id, search.title, snippet(search, 1, '', '', '…', 12) AS snippet,
+           -- Where to open the hit: notes/emails and tasks open the record they belong to.
+           CASE k.object_type
+             WHEN 'activities' THEN (SELECT l.object_type || ':' || l.object_id FROM activity_links l WHERE l.activity_id = k.object_id
+                                     ORDER BY CASE l.object_type WHEN 'deals' THEN 0 WHEN 'people' THEN 1 ELSE 2 END LIMIT 1)
+             WHEN 'tasks' THEN (SELECT t.related_type || ':' || t.related_id FROM tasks t WHERE t.id = k.object_id AND t.related_id IS NOT NULL)
+             ELSE k.object_type || ':' || k.object_id
+           END AS target
          FROM search JOIN search_keys k ON k.rowid = search.rowid
          WHERE search MATCH ? ORDER BY bm25(search, 5.0, 1.0) LIMIT ?`,
         match,

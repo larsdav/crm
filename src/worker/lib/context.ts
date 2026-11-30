@@ -64,3 +64,14 @@ export function workspaceStub(env: Env, workspaceId: string) {
 export function clientIp(c: Ctx) {
   return c.req.header("cf-connecting-ip") ?? "unknown";
 }
+
+/**
+ * Whether sign-in/invite links may be returned in API responses instead of
+ * emailed. Only for local development on localhost and the test runner, so a
+ * deploy that forgot to change ENVIRONMENT still can't leak login links.
+ */
+export function exposeDevLinks(c: Ctx): boolean {
+  if (c.env.ENVIRONMENT === "test") return true;
+  const host = new URL(c.req.url).hostname;
+  return c.env.ENVIRONMENT === "development" && (host === "localhost" || host === "127.0.0.1");
+}

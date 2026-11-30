@@ -1,6 +1,6 @@
 # CRM on Cloudflare: Product & Technical Spec (DRAFT v0.1, for review)
 
-Status: **Draft, awaiting review.** No code has been written yet. Section 11 lists the decisions I need from you before building.
+Status: **Approved; Phase 0 and Phase 1 built** (see README for what works). Section 11 records the decisions.
 
 ---
 
@@ -216,20 +216,18 @@ Conventions: ULIDs for IDs; money as integer minor units + ISO currency; UTC tim
 
 ## 6. Repository layout
 
-```
-/apps/web          React SPA
-/apps/api          Worker (Hono routes, email handler, cron, queue consumers)
-/apps/api/src/do   WorkspaceDO, AgentDO
-/apps/api/src/workflows
-/packages/schema   zod schemas, shared types, OpenAPI generation
-/packages/ui       design system components + tokens
-/packages/sdk      generated TypeScript client
-/migrations        D1 control-plane migrations
-/docs              this spec, ADRs, runbooks
-wrangler.jsonc
-```
+A single Worker serves both the API and the SPA (Cloudflare Vite plugin). This is simpler than the monorepo first proposed, and shared code lives in `src/shared`.
 
----
+```
+src/shared/        zod schemas + types used by both sides
+src/worker/        Hono API, email handler, cron
+src/worker/do/     WorkspaceDO + tenant schema migrations
+src/web/           React SPA (routes, components, lib)
+migrations/        D1 control-plane migrations
+test/              Worker integration tests (vitest-pool-workers)
+e2e/               Browser smoke test
+docs/              this spec
+```
 
 ## 7. Performance and scale targets
 - 50 concurrent users per workspace with live updates; 1M records per workspace; table views over 100k rows stay smooth (virtualization + server-side filter/sort with indexes).
@@ -253,14 +251,17 @@ The $5/month base covers Workers, KV and DO usage at this scale. D1, Queues, Wor
 | 3 | AI features, semantic search, MCP server and assistant, dashboards |
 | 4 | Custom objects, offline PWA, PDFs, importers, warehouse export |
 
-## 11. Decisions needed from you
-1. **Who is it for?** (a) your own company/team only, or (b) a multi-tenant product you might sell? This picks the data placement in 3.2. I recommend DO-per-workspace either way, as it costs little extra now.
-2. **Team size and data volume** you expect in year one.
-3. **Email/calendar:** is BCC/forward capture enough for v1, or is Gmail/Outlook sync a must-have from the start?
-4. **Primary sales motion:** B2B deals (companies + pipeline), B2C contacts, or something specific (real estate, agency, recruiting)? This shapes default objects.
-5. **Frontend preference:** OK with React + TanStack + Tailwind, or do you prefer something else?
-6. **Domain:** do you have a domain on Cloudflare to use (needed for Email Routing and Email Service)?
-7. **Must-have or must-not-have features** I've missed.
+## 11. Decisions (confirmed)
+1. **Built for growth / multi-tenant**: one Durable Object per workspace with a D1 control plane.
+2. **Email**: forwarding/BCC capture for now; Gmail/Outlook sync later.
+3. **Sales motion**: B2B deals and contacts for salespeople (People, Companies, Deals, pipelines).
+4. **Frontend**: React + TanStack Router/Query + Tailwind.
+5. Everything else follows the recommendations in this spec.
+
+### Changes made during the build
+- **Auth v1** is email magic links + Turnstile. Passkeys and Google/Microsoft sign-in move to Phase 2.
+- **Inbound email** also requires SPF/DKIM/DMARC to pass for the *sender's own domain*. Email Routing alone accepts mail that passes for any domain, so a member's address could otherwise be forged.
+- **Rate limiting** uses a separate search limiter instead of weighted `delta`. The local test runtime doesn't support `delta` yet.
 
 ---
 

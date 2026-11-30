@@ -1,0 +1,87 @@
+/** Thin fetch wrapper: JSON in/out, problem+json errors as ApiError. */
+export class ApiError extends Error {
+  constructor(
+    public status: number,
+    message: string,
+    public errors?: { path: string; message: string }[],
+  ) {
+    super(message);
+  }
+}
+
+export async function api<T = unknown>(
+  path: string,
+  opts: { method?: string; body?: unknown; version?: number; signal?: AbortSignal } = {},
+): Promise<T> {
+  const headers: Record<string, string> = { accept: "application/json" };
+  if (opts.body !== undefined) headers["content-type"] = "application/json";
+  if (opts.version !== undefined) headers["if-match"] = `"${opts.version}"`;
+  const res = await fetch(`/api${path}`, {
+    method: opts.method ?? (opts.body !== undefined ? "POST" : "GET"),
+    headers,
+    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    credentials: "same-origin",
+    signal: opts.signal,
+  });
+  if (res.status === 204) return undefined as T;
+  const data = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw new ApiError(res.status, data?.detail ?? `Request failed (${res.status})`, data?.errors);
+  }
+  return data as T;
+}
+
+export interface Me {
+  user: { id: string; email: string; name: string | null };
+  workspaces: { id: string; name: string; role: Role; inbound_address: string }[];
+}
+export type Role = "owner" | "admin" | "member" | "viewer";
+
+export interface Rec {
+  id: string;
+  version: number;
+  created_at: number;
+  updated_at: number;
+  custom?: Record<string, string | number | boolean>;
+  [k: string]: unknown;
+}
+export interface Page<T> {
+  items: T[];
+  next_cursor: string | null;
+}
+export interface Stage {
+  id: string;
+  name: string;
+  kind: "open" | "won" | "lost";
+  probability: number;
+  position: number;
+}
+export interface Pipeline {
+  id: string;
+  name: string;
+  stages: Stage[];
+}
+export interface FieldDef {
+  id: string;
+  object_type: "people" | "companies" | "deals";
+  key: string;
+  label: string;
+  type: "text" | "number" | "date" | "select" | "checkbox" | "url";
+  options: string[];
+}
+export interface Activity {
+  id: string;
+  type: "note" | "email" | "call" | "meeting" | "system";
+  subject: string | null;
+  body: string | null;
+  direction: "inbound" | "outbound" | null;
+  occurred_at: number;
+  actor_id: string | null;
+  metadata: { from?: { email: string; name?: string }; to?: { email: string }[] };
+}
+export interface Member {
+  id: string;
+  email: string;
+  name: string | null;
+  role: Role;
+}

@@ -32,6 +32,19 @@ describe("authentication", () => {
     expect(me.json.user.email).toBe(email);
   });
 
+  it("never returns sign-in links outside local development", async () => {
+    const { app } = await import("../src/worker/app");
+    const { env } = await import("cloudflare:workers");
+    const res = await app.request(
+      "https://crm.example.com/api/auth/magic-link",
+      { method: "POST", headers: { origin: "https://crm.example.com", "content-type": "application/json", "cf-connecting-ip": "198.51.100.7" }, body: JSON.stringify({ email: uniqueEmail() }) },
+      { ...env, ENVIRONMENT: "development" },
+      { waitUntil: () => {}, passThroughOnException: () => {}, props: {} } as unknown as ExecutionContext,
+    );
+    expect(res.status).toBe(202);
+    expect((await res.json()) as object).not.toHaveProperty("dev_link");
+  });
+
   it("only lets a sign-in link be used once", async () => {
     const link = await api("/auth/magic-link", { body: { email: uniqueEmail() } });
     const token = new URL(link.json.dev_link).hash.replace("#token=", "");
@@ -108,6 +121,21 @@ describe("workspaces and permissions", () => {
     expect((await api(`/w/${wid}/people`, { body: { first_name: "Nope" }, session: viewer })).status).toBe(403);
     expect((await api(`/w/${wid}/invites`, { body: { email: uniqueEmail(), role: "member" }, session: viewer })).status).toBe(403);
     expect((await api(`/w/${wid}/export`, { session: viewer })).status).toBe(403);
+  });
+
+  it("blocks cross-site WebSocket connections", async () => {
+    const owner = await signIn(uniqueEmail());
+    const wid = await createWorkspace(owner);
+    const res = await exports.default.fetch(`${ORIGIN}/api/w/${wid}/live`, {
+      headers: { upgrade: "websocket", cookie: owner.cookie, origin: "https://evil.example" },
+    });
+    expect(res.status).toBe(403);
+    const ok = await exports.default.fetch(`${ORIGIN}/api/w/${wid}/live`, {
+      headers: { upgrade: "websocket", cookie: owner.cookie, origin: ORIGIN },
+    });
+    expect(ok.status).toBe(101);
+    ok.webSocket?.accept();
+    ok.webSocket?.close();
   });
 
   it("lists the workspace forwarding address in /me", async () => {

@@ -1,0 +1,426 @@
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useNavigate } from "@tanstack/react-router";
+import { type FormEvent, useState } from "react";
+import { useWorkspace } from "../components/Shell";
+import { Badge, Button, Card, Field, Input, Select, useToast } from "../components/ui";
+import { api, ApiError, type FieldDef } from "../lib/api";
+import { guessField, IMPORT_FIELDS, parseCsv } from "../lib/csv";
+import { TYPE_LABEL } from "../lib/format";
+import { useFields, useMe, useMembers } from "../lib/hooks";
+
+export function SettingsPage() {
+  const { isAdmin, canEdit } = useWorkspace();
+  return (
+    <div className="mx-auto max-w-3xl space-y-6 p-4 md:p-8">
+      <h1 className="text-xl font-semibold">Settings</h1>
+      <EmailCapture />
+      {isAdmin && <WorkspaceSettings />}
+      <Members />
+      {isAdmin && <CustomFields />}
+      {canEdit && <Import />}
+      {isAdmin && <Export />}
+      <Account />
+    </div>
+  );
+}
+
+function EmailCapture() {
+  const { inboundAddress } = useWorkspace();
+  const toast = useToast();
+  return (
+    <Card title="Email capture">
+      <p className="mb-3 text-sm text-muted">
+        BCC this address on emails you send, or forward emails you receive. They're logged to the right people, companies and open deals.
+        New contacts are created automatically. Only emails sent from members' addresses are accepted.
+      </p>
+      <div className="flex gap-2">
+        <Input readOnly value={inboundAddress} aria-label="Forwarding address" onFocus={(e) => e.target.select()} />
+        <Button
+          onClick={async () => {
+            await navigator.clipboard.writeText(inboundAddress);
+            toast({ message: "Address copied", tone: "info" });
+          }}
+        >
+          Copy
+        </Button>
+      </div>
+    </Card>
+  );
+}
+
+function WorkspaceSettings() {
+  const { wid } = useWorkspace();
+  const me = useMe();
+  const qc = useQueryClient();
+  const toast = useToast();
+  const current = me.data?.workspaces.find((w) => w.id === wid)?.name ?? "";
+  const [name, setName] = useState(current);
+  const save = useMutation({
+    mutationFn: () => api(`/w/${wid}`, { method: "PATCH", body: { name } }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["me"] });
+      toast({ message: "Saved", tone: "info" });
+    },
+  });
+  return (
+    <Card title="Workspace">
+      <form
+        className="flex items-end gap-2"
+        onSubmit={(e) => {
+          e.preventDefault();
+          save.mutate();
+        }}
+      >
+        <div className="flex-1">
+          <Field label="Name" error={save.error?.message}>
+            {(p) => <Input {...p} value={name} onChange={(e) => setName(e.target.value)} />}
+          </Field>
+        </div>
+        <Button type="submit" loading={save.isPending} disabled={!name.trim() || name === current}>
+          Save
+        </Button>
+      </form>
+    </Card>
+  );
+}
+
+function Members() {
+  const { wid, isAdmin, userId } = useWorkspace();
+  const members = useMembers(wid);
+  const qc = useQueryClient();
+  const toast = useToast();
+  const [email, setEmail] = useState("");
+  const [role, setRole] = useState("member");
+  const [devLink, setDevLink] = useState<string | null>(null);
+  const refresh = () => qc.invalidateQueries({ queryKey: ["w", wid, "members"] });
+  const invite = useMutation({
+    mutationFn: () => api<{ dev_link?: string }>(`/w/${wid}/invites`, { body: { email, role } }),
+    onSuccess: (r) => {
+      setEmail("");
+      setDevLink(r.dev_link ?? null);
+      refresh();
+      toast({ message: "Invite sent", tone: "info" });
+    },
+  });
+  const changeRole = useMutation({
+    mutationFn: ({ uid, role }: { uid: string; role: string }) => api(`/w/${wid}/members/${uid}`, { method: "PATCH", body: { role } }),
+    onSuccess: refresh,
+    onError: (e) => toast({ message: e.message, tone: "error" }),
+  });
+  const removeMember = useMutation({
+    mutationFn: (uid: string) => api(`/w/${wid}/members/${uid}`, { method: "DELETE" }),
+    onSuccess: refresh,
+    onError: (e) => toast({ message: e.message, tone: "error" }),
+  });
+  const revoke = useMutation({ mutationFn: (id: string) => api(`/w/${wid}/invites/${id}`, { method: "DELETE" }), onSuccess: refresh });
+
+  return (
+    <Card title="Members">
+      <ul className="divide-y divide-border">
+        {members.data?.members.map((m) => (
+          <li key={m.id} className="flex items-center gap-3 py-2 text-sm">
+            <div className="min-w-0 flex-1">
+              <p className="truncate font-medium">{m.name ?? m.email}</p>
+              {m.name && <p className="truncate text-xs text-muted">{m.email}</p>}
+            </div>
+            {isAdmin && m.role !== "owner" && m.id !== userId ? (
+              <>
+                <Select aria-label={`Role for ${m.email}`} className="w-28" value={m.role} onChange={(e) => changeRole.mutate({ uid: m.id, role: e.target.value })}>
+                  <option value="admin">Admin</option>
+                  <option value="member">Member</option>
+                  <option value="viewer">Viewer</option>
+                </Select>
+                <Button size="sm" variant="ghost" className="text-danger" onClick={() => removeMember.mutate(m.id)}>
+                  Remove
+                </Button>
+              </>
+            ) : (
+              <Badge>{m.role}</Badge>
+            )}
+          </li>
+        ))}
+        {members.data?.invites.map((i) => (
+          <li key={i.id} className="flex items-center gap-3 py-2 text-sm">
+            <p className="min-w-0 flex-1 truncate text-muted">{i.email}</p>
+            <Badge tone="warning">invited · {i.role}</Badge>
+            <Button size="sm" variant="ghost" onClick={() => revoke.mutate(i.id)}>
+              Revoke
+            </Button>
+          </li>
+        ))}
+      </ul>
+      {isAdmin && (
+        <form
+          className="mt-4 flex flex-wrap items-end gap-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            invite.mutate();
+          }}
+        >
+          <div className="min-w-48 flex-1">
+            <Field label="Invite by email" error={invite.error?.message}>
+              {(p) => <Input {...p} type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="teammate@company.com" />}
+            </Field>
+          </div>
+          <Select aria-label="Role" className="w-28" value={role} onChange={(e) => setRole(e.target.value)}>
+            <option value="member">Member</option>
+            <option value="admin">Admin</option>
+            <option value="viewer">Viewer</option>
+          </Select>
+          <Button type="submit" variant="primary" loading={invite.isPending} disabled={!email}>
+            Invite
+          </Button>
+        </form>
+      )}
+      {devLink && (
+        <p className="mt-2 break-all text-xs text-muted">
+          Development invite link: <a className="text-accent underline" href={devLink}>{devLink}</a>
+        </p>
+      )}
+    </Card>
+  );
+}
+
+function CustomFields() {
+  const { wid } = useWorkspace();
+  const fields = useFields(wid);
+  const qc = useQueryClient();
+  const toast = useToast();
+  const [objectType, setObjectType] = useState<FieldDef["object_type"]>("deals");
+  const [label, setLabel] = useState("");
+  const [type, setType] = useState<FieldDef["type"]>("text");
+  const [options, setOptions] = useState("");
+  const refresh = () => qc.invalidateQueries({ queryKey: ["w", wid, "fields"] });
+  const create = useMutation({
+    mutationFn: () =>
+      api(`/w/${wid}/fields`, {
+        body: {
+          object_type: objectType,
+          label,
+          type,
+          options: type === "select" ? options.split(",").map((o) => o.trim()).filter(Boolean) : undefined,
+        },
+      }),
+    onSuccess: () => {
+      setLabel("");
+      setOptions("");
+      refresh();
+    },
+  });
+  const remove = useMutation({
+    mutationFn: (id: string) => api(`/w/${wid}/fields/${id}`, { method: "DELETE" }),
+    onSuccess: refresh,
+    onError: (e) => toast({ message: e.message, tone: "error" }),
+  });
+  return (
+    <Card title="Custom fields">
+      {fields.data?.length ? (
+        <ul className="mb-4 divide-y divide-border">
+          {fields.data.map((f) => (
+            <li key={f.id} className="flex items-center gap-3 py-2 text-sm">
+              <span className="flex-1">
+                {f.label} <span className="text-xs text-muted">({f.type}{f.options.length ? `: ${f.options.join(", ")}` : ""})</span>
+              </span>
+              <Badge>{TYPE_LABEL[f.object_type].many}</Badge>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="text-danger"
+                onClick={() => confirm(`Delete "${f.label}" and its values on every record?`) && remove.mutate(f.id)}
+              >
+                Delete
+              </Button>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="mb-4 text-sm text-muted">Add fields that match how you sell, like lead source, product interest or contract term.</p>
+      )}
+      <form
+        className="grid gap-2 sm:grid-cols-[1fr_1fr_1fr_auto] sm:items-end"
+        onSubmit={(e: FormEvent) => {
+          e.preventDefault();
+          create.mutate();
+        }}
+      >
+        <Field label="Label" error={create.error?.message}>
+          {(p) => <Input {...p} value={label} onChange={(e) => setLabel(e.target.value)} placeholder="Lead source" />}
+        </Field>
+        <Field label="Applies to">
+          {(p) => (
+            <Select {...p} value={objectType} onChange={(e) => setObjectType(e.target.value as FieldDef["object_type"])}>
+              <option value="deals">Deals</option>
+              <option value="people">People</option>
+              <option value="companies">Companies</option>
+            </Select>
+          )}
+        </Field>
+        <Field label="Type">
+          {(p) => (
+            <Select {...p} value={type} onChange={(e) => setType(e.target.value as FieldDef["type"])}>
+              {["text", "number", "date", "select", "checkbox", "url"].map((t) => (
+                <option key={t} value={t}>
+                  {t}
+                </option>
+              ))}
+            </Select>
+          )}
+        </Field>
+        <Button type="submit" loading={create.isPending} disabled={!label.trim()}>
+          Add field
+        </Button>
+        {type === "select" && (
+          <div className="sm:col-span-4">
+            <Field label="Options (comma-separated)">
+              {(p) => <Input {...p} value={options} onChange={(e) => setOptions(e.target.value)} placeholder="Inbound, Referral, Outbound" />}
+            </Field>
+          </div>
+        )}
+      </form>
+    </Card>
+  );
+}
+
+function Import() {
+  const { wid } = useWorkspace();
+  const qc = useQueryClient();
+  const [type, setType] = useState<"people" | "companies">("people");
+  const [rows, setRows] = useState<string[][] | null>(null);
+  const [mapping, setMapping] = useState<string[]>([]);
+  const [result, setResult] = useState<{ created: number; skipped: { index: number; reason: string }[] } | null>(null);
+  const fields = IMPORT_FIELDS[type];
+
+  const onFile = async (file: File | undefined) => {
+    setResult(null);
+    if (!file) return;
+    if (file.size > 5_000_000) return alert("Please split files larger than 5 MB.");
+    const parsed = parseCsv(await file.text());
+    setRows(parsed);
+    setMapping((parsed[0] ?? []).map((h) => guessField(h, fields as unknown as { key: string; aliases: string[] }[])));
+  };
+
+  const run = useMutation({
+    mutationFn: async () => {
+      const data = rows!.slice(1).map((r) => Object.fromEntries(mapping.map((k, i) => [k, r[i] ?? ""]).filter(([k]) => k)));
+      let created = 0;
+      const skipped: { index: number; reason: string }[] = [];
+      for (let i = 0; i < data.length; i += 1000) {
+        const res = await api<{ created: number; skipped: { index: number; reason: string }[] }>(`/w/${wid}/import/${type}`, {
+          body: { rows: data.slice(i, i + 1000) },
+        });
+        created += res.created;
+        skipped.push(...res.skipped.map((s) => ({ ...s, index: s.index + i + 2 })));
+      }
+      return { created, skipped };
+    },
+    onSuccess: (r) => {
+      setResult(r);
+      setRows(null);
+      qc.invalidateQueries({ queryKey: ["w", wid] });
+    },
+  });
+
+  return (
+    <Card title="Import from CSV">
+      <div className="flex flex-wrap items-end gap-2">
+        <Field label="Import">
+          {(p) => (
+            <Select {...p} value={type} onChange={(e) => { setType(e.target.value as "people" | "companies"); setRows(null); }}>
+              <option value="people">People</option>
+              <option value="companies">Companies</option>
+            </Select>
+          )}
+        </Field>
+        <Field label="CSV file" hint="Exports from HubSpot, Pipedrive, Salesforce and spreadsheets work.">
+          {(p) => <Input {...p} type="file" accept=".csv,text/csv" onChange={(e) => onFile(e.target.files?.[0])} className="h-auto py-1.5" />}
+        </Field>
+      </div>
+      {rows && rows.length > 1 && (
+        <div className="mt-4 space-y-3">
+          <p className="text-sm text-muted">{rows.length - 1} rows found. Match your columns to CRM fields:</p>
+          <div className="grid gap-2 sm:grid-cols-2">
+            {rows[0].map((h, i) => (
+              <label key={i} className="flex items-center gap-2 text-sm">
+                <span className="w-32 truncate" title={h}>{h || `Column ${i + 1}`}</span>
+                <Select value={mapping[i]} onChange={(e) => setMapping((m) => m.map((x, j) => (j === i ? e.target.value : x)))}>
+                  <option value="">Skip</option>
+                  {fields.map((f) => (
+                    <option key={f.key} value={f.key}>{f.label}</option>
+                  ))}
+                </Select>
+              </label>
+            ))}
+          </div>
+          <Button variant="primary" loading={run.isPending} onClick={() => run.mutate()}
+            disabled={!mapping.includes(type === "people" ? "first_name" : "name")}>
+            Import {rows.length - 1} rows
+          </Button>
+          {run.error && <p className="text-sm text-danger">{run.error instanceof ApiError ? run.error.message : "Import failed"}</p>}
+        </div>
+      )}
+      {result && (
+        <div className="mt-4 text-sm" role="status">
+          <p>Imported {result.created} {TYPE_LABEL[type].many.toLowerCase()}.</p>
+          {result.skipped.length > 0 && (
+            <details className="mt-1">
+              <summary className="cursor-pointer text-muted">{result.skipped.length} rows skipped</summary>
+              <ul className="mt-1 max-h-40 overflow-auto text-xs text-muted">
+                {result.skipped.map((s) => <li key={s.index}>Row {s.index}: {s.reason}</li>)}
+              </ul>
+            </details>
+          )}
+        </div>
+      )}
+    </Card>
+  );
+}
+
+function Export() {
+  const { wid } = useWorkspace();
+  return (
+    <Card title="Export">
+      <p className="mb-3 text-sm text-muted">Download everything (records, relationships, activities, custom fields) as JSON. Your data is always yours.</p>
+      <a href={`/api/w/${wid}/export`} download className="inline-flex h-9 items-center rounded-md border border-border bg-surface px-3.5 text-sm font-medium hover:bg-surface-2">
+        Download export
+      </a>
+    </Card>
+  );
+}
+
+function Account() {
+  const me = useMe();
+  const qc = useQueryClient();
+  const navigate = useNavigate();
+  const toast = useToast();
+  const [name, setName] = useState(me.data?.user.name ?? "");
+  const save = useMutation({
+    mutationFn: () => api("/me", { method: "PATCH", body: { name } }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["me"] });
+      qc.invalidateQueries({ queryKey: ["w"] });
+      toast({ message: "Saved", tone: "info" });
+    },
+  });
+  const logoutAll = useMutation({
+    mutationFn: () => api("/auth/logout-all", { method: "POST" }),
+    onSuccess: () => {
+      qc.clear();
+      navigate({ to: "/login", search: { next: undefined } });
+    },
+  });
+  return (
+    <Card title="Your account">
+      <form className="flex items-end gap-2" onSubmit={(e) => { e.preventDefault(); save.mutate(); }}>
+        <div className="flex-1">
+          <Field label="Display name" hint={me.data?.user.email}>
+            {(p) => <Input {...p} value={name} onChange={(e) => setName(e.target.value)} />}
+          </Field>
+        </div>
+        <Button type="submit" loading={save.isPending} disabled={!name.trim()}>Save</Button>
+      </form>
+      <Button className="mt-4" variant="ghost" onClick={() => logoutAll.mutate()} loading={logoutAll.isPending}>
+        Sign out of all devices
+      </Button>
+    </Card>
+  );
+}

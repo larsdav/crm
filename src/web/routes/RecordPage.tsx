@@ -1,0 +1,252 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link, useNavigate, useParams } from "@tanstack/react-router";
+import { EditableField } from "../components/EditableField";
+import { RecordPicker } from "../components/RecordForms";
+import { useWorkspace } from "../components/Shell";
+import { Timeline } from "../components/Timeline";
+import { Button, Card, EmptyState, Skeleton, useToast } from "../components/ui";
+import { api, ApiError, type FieldDef, type Rec } from "../lib/api";
+import { date, initials, money, personName, recordTitle, relative, TYPE_LABEL } from "../lib/format";
+import { useFields, useMembers, usePipelines } from "../lib/hooks";
+import { StageBadge } from "./Deals";
+import { TaskRow } from "./Tasks";
+
+type RecordType = "people" | "companies" | "deals";
+type Full = Rec & { related: { people?: Rec[]; deals?: Rec[]; tasks?: Rec[] } };
+
+export function RecordPage() {
+  const { wid, type: rawType, id } = useParams({ from: "/w/$wid/$type/$id" });
+  const type = (["people", "companies", "deals"].includes(rawType) ? rawType : null) as RecordType | null;
+  const { canEdit, openCreate } = useWorkspace();
+  const qc = useQueryClient();
+  const toast = useToast();
+  const navigate = useNavigate();
+  const key = ["w", wid, type, id];
+  const rec = useQuery({ queryKey: key, queryFn: () => api<Full>(`/w/${wid}/${type}/${id}`), enabled: !!type });
+  const fields = useFields(wid);
+  const members = useMembers(wid);
+
+  /** Save one field with optimistic concurrency; on conflict, reload and tell the user. */
+  const save = useMutation({
+    mutationFn: (patch: Record<string, unknown>) => api<Full>(`/w/${wid}/${type}/${id}`, { method: "PATCH", body: patch, version: rec.data?.version }),
+    onSuccess: (data) => {
+      qc.setQueryData(key, (old: Full | undefined) => ({ ...data, related: old?.related ?? data.related }));
+      qc.invalidateQueries({ queryKey: ["w", wid] });
+    },
+    onError: (err) => {
+      if (err instanceof ApiError && err.status === 409) qc.invalidateQueries({ queryKey: key });
+      toast({ message: err.message, tone: "error" });
+    },
+  });
+  const set = (field: string) => (v: unknown) => save.mutateAsync({ [field]: v });
+  const setCustom = (k: string) => (v: unknown) => save.mutateAsync({ custom: { [k]: v } });
+
+  const remove = useMutation({
+    mutationFn: () => api(`/w/${wid}/${type}/${id}`, { method: "DELETE" }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["w", wid] });
+      navigate({ to: type === "deals" ? "/w/$wid/deals" : type === "people" ? "/w/$wid/people" : "/w/$wid/companies", params: { wid } });
+      toast({
+        message: `${TYPE_LABEL[type!].one} deleted`,
+        tone: "info",
+        action: {
+          label: "Undo",
+          onClick: async () => {
+            await api(`/w/${wid}/${type}/${id}/restore`, { method: "POST" });
+            qc.invalidateQueries({ queryKey: ["w", wid] });
+            navigate({ to: "/w/$wid/$type/$id", params: { wid, type: type!, id } });
+          },
+        },
+      });
+    },
+  });
+
+  if (!type) return <EmptyState title="Unknown record type" />;
+  if (rec.isLoading) return <Skeleton className="m-6 h-96" />;
+  if (rec.error || !rec.data) return <div className="p-6"><EmptyState title="Record not found">{rec.error?.message}</EmptyState></div>;
+  const r = rec.data;
+  const title = recordTitle(type, r);
+  const ownerOptions = members.data?.members.map((m) => ({ value: m.id, label: m.name ?? m.email })) ?? [];
+  const ownerName = ownerOptions.find((o) => o.value === r.owner_id)?.label;
+
+  return (
+    <div className="mx-auto grid max-w-6xl gap-6 p-4 md:p-8 lg:grid-cols-[360px_1fr]">
+      <div className="space-y-4">
+        <header className="flex items-start gap-3">
+          <div aria-hidden className="flex size-11 shrink-0 items-center justify-center rounded-full bg-accent-soft font-semibold text-accent">
+            {initials(title)}
+          </div>
+          <div className="min-w-0">
+            <p className="text-xs text-muted">{TYPE_LABEL[type].one}</p>
+            <h1 className="break-words text-xl font-semibold">{title}</h1>
+            {type === "deals" && <StageBadge kind={r.stage_kind as string} name={r.stage_name as string} />}
+          </div>
+        </header>
+
+        <Card title="Details">
+          {type === "people" && (
+            <>
+              <EditableField label="First name" value={r.first_name as string} disabled={!canEdit} onSave={set("first_name")} />
+              <EditableField label="Last name" value={r.last_name as string} disabled={!canEdit} onSave={set("last_name")} />
+              <EditableField
+                label="Email"
+                kind="email"
+                value={r.email as string}
+                display={<a className="text-accent hover:underline" href={`mailto:${r.email}`} onClick={(e) => e.stopPropagation()}>{String(r.email)}</a>}
+                disabled={!canEdit}
+                onSave={set("email")}
+              />
+              <EditableField label="Phone" value={r.phone as string} disabled={!canEdit} onSave={set("phone")} />
+              <EditableField label="Title" value={r.title as string} disabled={!canEdit} onSave={set("title")} />
+              <EditableField label="LinkedIn" kind="url" value={r.linkedin_url as string} disabled={!canEdit} onSave={set("linkedin_url")} />
+              <LinkField label="Company" wid={wid} type="companies" id={r.company_id as string} name={r.company_name as string} canEdit={canEdit} onSave={set("company_id")} />
+            </>
+          )}
+          {type === "companies" && (
+            <>
+              <EditableField label="Name" value={r.name as string} disabled={!canEdit} onSave={set("name")} />
+              <EditableField label="Domain" value={r.domain as string} disabled={!canEdit} onSave={set("domain")} />
+              <EditableField label="Industry" value={r.industry as string} disabled={!canEdit} onSave={set("industry")} />
+              <EditableField label="Size" value={r.size as string} disabled={!canEdit} onSave={set("size")} />
+              <EditableField label="About" kind="textarea" value={r.description as string} disabled={!canEdit} onSave={set("description")} />
+            </>
+          )}
+          {type === "deals" && <DealFields r={r} wid={wid} canEdit={canEdit} set={set} />}
+          <EditableField label="Owner" kind="select" value={r.owner_id as string} display={ownerName} options={ownerOptions} disabled={!canEdit} onSave={set("owner_id")} />
+          {fields.data
+            ?.filter((f) => f.object_type === type)
+            .map((f) => <CustomField key={f.id} def={f} value={r.custom?.[f.key]} disabled={!canEdit} onSave={setCustom(f.key)} />)}
+          <p className="mt-3 text-xs text-muted">
+            Created {relative(r.created_at)} · Updated {relative(r.updated_at)}
+          </p>
+        </Card>
+
+        {r.related.people && (
+          <RelatedList title="People" wid={wid} type="people" items={r.related.people} label={(p) => personName(p)} sub={(p) => (p.title as string) ?? ""}
+            onAdd={canEdit ? () => openCreate("people", { company_id: id }) : undefined} />
+        )}
+        {r.related.deals && (
+          <RelatedList title="Deals" wid={wid} type="deals" items={r.related.deals} label={(d) => String(d.name)}
+            sub={(d) => `${d.stage_name} · ${money(d.amount_minor as number, d.currency as string, true)}`}
+            onAdd={canEdit ? () => openCreate("deals", type === "companies" ? { company_id: id } : { person_id: id, company_id: r.company_id }) : undefined} />
+        )}
+
+        <Card
+          title="Tasks"
+          actions={canEdit && <Button size="sm" onClick={() => openCreate("tasks", { related_type: type, related_id: id })}>Add</Button>}
+        >
+          {r.related.tasks?.length ? (
+            <ul className="-mx-4 -my-4 divide-y divide-border">
+              {r.related.tasks.map((t) => <TaskRow key={t.id} task={t} wid={wid} />)}
+            </ul>
+          ) : (
+            <p className="text-sm text-muted">No tasks.</p>
+          )}
+        </Card>
+
+        {canEdit && (
+          <Button variant="ghost" className="text-danger" onClick={() => remove.mutate()} loading={remove.isPending}>
+            Delete {TYPE_LABEL[type].one.toLowerCase()}
+          </Button>
+        )}
+      </div>
+
+      <Timeline type={type} id={id} />
+    </div>
+  );
+}
+
+function DealFields({ r, wid, canEdit, set }: { r: Rec; wid: string; canEdit: boolean; set: (f: string) => (v: unknown) => Promise<unknown> }) {
+  const pipelines = usePipelines(wid);
+  const pipeline = pipelines.data?.find((p) => p.id === r.pipeline_id);
+  return (
+    <>
+      <EditableField label="Name" value={r.name as string} disabled={!canEdit} onSave={set("name")} />
+      <EditableField
+        label="Stage"
+        kind="select"
+        value={r.stage_id as string}
+        display={String(r.stage_name)}
+        options={pipeline?.stages.map((s) => ({ value: s.id, label: s.name })) ?? []}
+        disabled={!canEdit}
+        onSave={(v) => (v ? set("stage_id")(v) : Promise.resolve())}
+      />
+      <EditableField label="Amount" kind="money" value={r.amount_minor as number} display={money(r.amount_minor as number, r.currency as string)} disabled={!canEdit} onSave={set("amount_minor")} />
+      <EditableField
+        label="Currency"
+        kind="select"
+        value={r.currency as string}
+        options={["USD", "EUR", "GBP", "CAD", "AUD", "JPY", "INR", "BRL", "CHF", "SEK"].map((c) => ({ value: c, label: c }))}
+        disabled={!canEdit}
+        onSave={(v) => (v ? set("currency")(v) : Promise.resolve())}
+      />
+      <EditableField label="Close date" kind="date" value={r.close_date as string} display={date(r.close_date as string)} disabled={!canEdit} onSave={set("close_date")} />
+      <LinkField label="Company" wid={wid} type="companies" id={r.company_id as string} name={r.company_name as string} canEdit={canEdit} onSave={set("company_id")} />
+      <LinkField label="Contact" wid={wid} type="people" id={r.person_id as string} name={r.person_name as string} canEdit={canEdit} onSave={set("person_id")} />
+    </>
+  );
+}
+
+function LinkField({
+  label, wid, type, id, name, canEdit, onSave,
+}: { label: string; wid: string; type: "people" | "companies"; id: string | null; name: string | null; canEdit: boolean; onSave: (v: string | null) => Promise<unknown> }) {
+  return (
+    <details className="group py-1.5 text-sm">
+      <summary className="grid cursor-pointer grid-cols-[110px_1fr] gap-2 list-none">
+        <span className="pt-1 text-muted">{label}</span>
+        <span className="rounded-md px-2 py-1 hover:bg-surface-2">
+          {id ? (
+            <Link to="/w/$wid/$type/$id" params={{ wid, type, id }} className="text-accent hover:underline" onClick={(e) => e.stopPropagation()}>
+              {name ?? "View"}
+            </Link>
+          ) : (
+            <span className="text-muted">{canEdit ? "Add…" : "—"}</span>
+          )}
+        </span>
+      </summary>
+      {canEdit && (
+        <div className="mt-2 pl-[118px]">
+          <RecordPicker wid={wid} type={type} value={id} onChange={(v) => onSave(v)} />
+        </div>
+      )}
+    </details>
+  );
+}
+
+function CustomField({ def, value, disabled, onSave }: { def: FieldDef; value: unknown; disabled: boolean; onSave: (v: unknown) => Promise<unknown> }) {
+  const kind = def.type === "select" ? "select" : def.type === "checkbox" ? "checkbox" : def.type;
+  return (
+    <EditableField
+      label={def.label}
+      kind={kind}
+      value={value as string | number | boolean | null}
+      display={def.type === "date" ? date(value as string) : undefined}
+      options={def.options.map((o) => ({ value: o, label: o }))}
+      disabled={disabled}
+      onSave={onSave}
+    />
+  );
+}
+
+function RelatedList({
+  title, wid, type, items, label, sub, onAdd,
+}: { title: string; wid: string; type: string; items: Rec[]; label: (r: Rec) => string; sub: (r: Rec) => string; onAdd?: () => void }) {
+  return (
+    <Card title={`${title} (${items.length})`} actions={onAdd && <Button size="sm" onClick={onAdd}>Add</Button>}>
+      {items.length === 0 ? (
+        <p className="text-sm text-muted">None yet.</p>
+      ) : (
+        <ul className="space-y-2">
+          {items.map((x) => (
+            <li key={x.id} className="text-sm">
+              <Link to="/w/$wid/$type/$id" params={{ wid, type, id: x.id }} className="font-medium hover:underline">
+                {label(x)}
+              </Link>
+              <p className="truncate text-xs text-muted">{sub(x)}</p>
+            </li>
+          ))}
+        </ul>
+      )}
+    </Card>
+  );
+}

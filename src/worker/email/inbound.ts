@@ -3,7 +3,9 @@
  * <workspace-alias>@INBOUND_DOMAIN and they are logged to the right records.
  *
  * Security: only emails whose envelope sender is a workspace member are
- * accepted, so outsiders can't inject records by mailing the address.
+ * accepted, AND the sender's own domain must have authenticated the message
+ * (SPF or DKIM aligned with that domain). Email Routing alone only requires
+ * *some* SPF/DKIM pass, which a forger can get for their own domain.
  */
 import PostalMime, { type Address } from "postal-mime";
 import type { EmailAddress } from "../do/workspace";
@@ -27,6 +29,7 @@ export async function handleInboundEmail(message: ForwardableEmailMessage, env: 
     .all<{ id: string; email: string; role: string }>();
   const actor = members.find((m) => m.email === sender);
   if (!actor || actor.role === "viewer") return message.setReject("Sender is not allowed to log to this workspace");
+  if (!senderAuthenticated(message.headers, sender)) return message.setReject("Sender could not be authenticated");
 
   const raw = await new Response(message.raw).arrayBuffer();
   const parsed = await PostalMime.parse(raw);
@@ -56,6 +59,29 @@ export async function handleInboundEmail(message: ForwardableEmailMessage, env: 
     },
     { id: actor.id },
   );
+}
+
+/**
+ * True when an RFC 8601 Authentication-Results header shows DMARC pass, or
+ * SPF/DKIM pass for the sender's own domain (or a parent domain of it).
+ */
+export function senderAuthenticated(headers: Headers, sender: string): boolean {
+  const domain = sender.split("@")[1]?.toLowerCase();
+  if (!domain) return false;
+  const aligned = (d: string | undefined) => {
+    const v = (d ?? "").toLowerCase().replace(/^.*@/, "");
+    return !!v && (v === domain || domain.endsWith(`.${v}`));
+  };
+  const raw = headers.get("authentication-results") ?? "";
+  for (const clause of raw.split(";").map((c) => c.trim().toLowerCase())) {
+    const m = /^(spf|dkim|dmarc)=(\w+)(.*)$/s.exec(clause);
+    if (!m || m[2] !== "pass") continue;
+    const props = Object.fromEntries([...m[3].matchAll(/([\w.]+)=("[^"]*"|\S+)/g)].map((x) => [x[1], x[2].replace(/"/g, "")]));
+    if (m[1] === "dmarc" && aligned(props["header.from"])) return true;
+    if (m[1] === "spf" && aligned(props["smtp.mailfrom"])) return true;
+    if (m[1] === "dkim" && (aligned(props["header.d"]) || aligned(props["header.i"]))) return true;
+  }
+  return false;
 }
 
 export function aliasFromAddress(to: string, domain: string): string | null {

@@ -139,7 +139,8 @@ describe("notes, tasks, search, today", () => {
     const byEmail = await api(w("/search?q=lamancha"), { session: s });
     expect(byEmail.json.items.length).toBeGreaterThan(0);
     const notes = await api(w("/search?q=quarterly renew"), { session: s });
-    expect(notes.json.items.some((i: any) => i.object_type === "activities")).toBe(true);
+    const noteHit = notes.json.items.find((i: any) => i.object_type === "activities");
+    expect(noteHit.target).toMatch(/^people:/);
     // Hostile FTS syntax is neutralised.
     expect((await api(w(`/search?q=${encodeURIComponent('"a" OR NEAR(b')}`), { session: s })).status).toBe(200);
   });

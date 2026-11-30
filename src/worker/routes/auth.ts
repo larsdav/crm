@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { magicLinkInput, profileInput, tokenInput } from "../../shared/schema";
-import { type AppEnv, clientIp, jsonBody, parse } from "../lib/context";
+import { type AppEnv, exposeDevLinks, clientIp, jsonBody, parse } from "../lib/context";
 import { AppError } from "../lib/errors";
 import { sendActionEmail } from "../lib/mail";
 import { createSession, destroySession } from "../lib/session";
@@ -36,7 +36,7 @@ auth.post("/auth/magic-link", async (c) => {
   // The link opens a page with a button; the token is only consumed by POST,
   // so email link scanners that prefetch URLs can't burn it.
   const url = `${c.env.APP_URL}/auth/verify#token=${token}`;
-  if (c.env.ENVIRONMENT === "development") {
+  if (exposeDevLinks(c)) {
     console.log(`[dev] sign-in link for ${email}: ${url}`);
     return c.json({ ok: true, dev_link: url }, 202);
   }

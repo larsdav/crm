@@ -1,7 +1,7 @@
 import { env } from "cloudflare:workers";
 import { beforeAll, describe, expect, it } from "vitest";
 import worker from "../src/worker/index";
-import { aliasFromAddress, parseForwardedParticipants } from "../src/worker/email/inbound";
+import { aliasFromAddress, parseForwardedParticipants, senderAuthenticated } from "../src/worker/email/inbound";
 import { api, createWorkspace, type Session, signIn, uniqueEmail } from "./helpers";
 
 let s: Session;
@@ -15,7 +15,9 @@ beforeAll(async () => {
   inbound = me.json.workspaces.find((x: any) => x.id === wid).inbound_address;
 });
 
-function message(from: string, to: string, raw: string) {
+const authOk = (from: string) => `mx.cloudflare.net; dkim=pass header.d=${from.split("@")[1]} header.s=s1; spf=pass smtp.mailfrom=${from}; dmarc=none`;
+
+function message(from: string, to: string, raw: string, auth: string | null = authOk(from)) {
   let rejected: string | null = null;
   const bytes = new TextEncoder().encode(raw);
   return {
@@ -24,7 +26,7 @@ function message(from: string, to: string, raw: string) {
       to,
       raw: new Response(bytes).body!,
       rawSize: bytes.length,
-      headers: new Headers(),
+      headers: new Headers(auth ? { "authentication-results": auth } : {}),
       setReject: (r: string) => {
         rejected = r;
       },
@@ -125,6 +127,28 @@ describe("inbound email capture", () => {
     );
     await worker.email(msg, env);
     expect(rejected()).toMatch(/not allowed/);
+  });
+
+  it("only trusts SPF/DKIM results for the sender's own domain", () => {
+    const h = (v: string) => new Headers({ "authentication-results": v });
+    expect(senderAuthenticated(h("mx; spf=pass smtp.mailfrom=rep@acme.com"), "rep@acme.com")).toBe(true);
+    expect(senderAuthenticated(h("mx; dkim=pass header.d=acme.com"), "rep@sales.acme.com")).toBe(true);
+    expect(senderAuthenticated(h("mx; dmarc=pass header.from=acme.com"), "rep@acme.com")).toBe(true);
+    // A forger passing DKIM for their own domain is not enough.
+    expect(senderAuthenticated(h("mx; dkim=pass header.d=evil.example; spf=fail smtp.mailfrom=rep@acme.com"), "rep@acme.com")).toBe(false);
+    expect(senderAuthenticated(h("mx; dkim=pass header.d=notacme.com"), "rep@acme.com")).toBe(false);
+    expect(senderAuthenticated(new Headers(), "rep@acme.com")).toBe(false);
+  });
+
+  it("rejects a forged member address that isn't authenticated for its domain", async () => {
+    const { msg, rejected } = message(
+      s.email,
+      inbound,
+      eml({ from: s.email, to: inbound, subject: "Forged", body: "x", id: "forged@evil" }),
+      "mx; dkim=pass header.d=evil.example; spf=fail smtp.mailfrom=" + s.email,
+    );
+    await worker.email(msg, env);
+    expect(rejected()).toBe("Sender could not be authenticated");
   });
 
   it("rejects mail to unknown aliases", async () => {
