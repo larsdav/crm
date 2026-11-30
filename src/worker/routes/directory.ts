@@ -75,38 +75,46 @@ directory.get("/directory/search", async (c) => {
   const q = parse(searchQuery, c.req.query());
   const rl = await c.env.RL_SEARCH.limit({ key: `user:${c.get("user").id}` });
   if (!rl.success) throw new AppError("rate_limited", "Slow down a little");
+  return c.json(await searchDirectory(c.env, c.get("membership").workspace_id, q));
+});
+
+/** Search the directory and mark listings already in this workspace's CRM. */
+export async function searchDirectory(env: Env, workspaceId: string, q: SearchQuery) {
   const built = buildSearch(q);
-  if (!built) return c.json({ items: [], page: q.page, has_more: false });
-  const { sql, args } = built;
-  const rows = (await c.env.DIRECTORY.prepare(sql).bind(...args).all<Record<string, unknown> & { id: string; domain: string | null; domain_shared: number; category: string | null }>()).results;
+  if (!built) return { items: [], page: q.page, has_more: false };
+  const rows = (await env.DIRECTORY.prepare(built.sql).bind(...built.args).all<Record<string, unknown> & { id: string; domain: string | null; domain_shared: number; category: string | null }>()).results;
   const items = rows.slice(0, PAGE_SIZE);
   const matches = items.length
-    ? ((await workspaceStub(c.env, c.get("membership").workspace_id).directoryMatches(items.map((p) => ({ id: p.id, domain: p.domain_shared ? null : p.domain })))) as Record<string, string>)
+    ? ((await workspaceStub(env, workspaceId).directoryMatches(items.map((p) => ({ id: p.id, domain: p.domain_shared ? null : p.domain })))) as Record<string, string>)
     : {};
-  return c.json({
+  return {
     items: items.map((p) => ({ ...p, category_label: categoryLabel(p.category), company_id: matches[p.id] ?? null })),
     page: q.page,
     has_more: rows.length > PAGE_SIZE && q.page < MAX_PAGE,
-  });
-});
+  };
+}
 
 /** Copy listings into the workspace as companies (deduped). */
+export const addInput = z.object({ ids: z.array(z.string().uuid().or(z.string().regex(/^[0-9a-f]{32}$/))).min(1).max(100) });
 directory.post("/directory/add", async (c) => {
   requireRole(c, "member");
-  const { ids } = parse(z.object({ ids: z.array(z.string().uuid().or(z.string().regex(/^[0-9a-f]{32}$/))).min(1).max(100) }), await jsonBody(c, 20_000));
-  const placeholders = ids.map(() => "?").join(",");
+  const { ids } = parse(addInput, await jsonBody(c, 20_000));
+  return c.json(await addToCrm(c.env, c.get("membership").workspace_id, ids, c.get("user").id));
+});
+
+export async function addToCrm(env: Env, workspaceId: string, ids: string[], actorId: string) {
   const rows = (
-    await c.env.DIRECTORY.prepare(
-      `SELECT id, name, category, CASE WHEN domain_shared = 1 THEN NULL ELSE domain END AS domain, phone, street, city, state, postal_code FROM places WHERE id IN (${placeholders})`,
+    await env.DIRECTORY.prepare(
+      `SELECT id, name, category, CASE WHEN domain_shared = 1 THEN NULL ELSE domain END AS domain, phone, street, city, state, postal_code
+       FROM places WHERE id IN (${ids.map(() => "?").join(",")})`,
     )
       .bind(...ids)
       .all<{ id: string; name: string; category: string | null; domain: string | null; phone: string | null; street: string | null; city: string | null; state: string | null; postal_code: string | null }>()
   ).results;
   if (!rows.length) throw new AppError("not_found", "Those listings weren't found");
-  const added = (await workspaceStub(c.env, c.get("membership").workspace_id).addFromDirectory(
+  const added = (await workspaceStub(env, workspaceId).addFromDirectory(
     rows.map((r) => ({ ...r, industry: categoryLabel(r.category) })),
-    { id: c.get("user").id },
+    { id: actorId },
   )) as { place_id: string; company_id: string; created: boolean }[];
-  return c.json({ added: added.filter((a) => a.created).length, linked: added.filter((a) => !a.created).length, items: added });
-});
-
+  return { added: added.filter((a) => a.created).length, linked: added.filter((a) => !a.created).length, items: added };
+}
