@@ -20,6 +20,7 @@ import { Badge, Button, cx, EmptyState, Select, Skeleton, useToast } from "../co
 import { api, type Page, type Rec, type Stage } from "../lib/api";
 import { date, money, relative } from "../lib/format";
 import { usePipelines } from "../lib/hooks";
+import { dealSignals } from "../../shared/health";
 import { ListHeader, useDebouncedState } from "./ListPage";
 
 const DAY = 86_400_000;
@@ -245,8 +246,7 @@ function StageColumn({ stage, deals, wid, canEdit }: { stage: Stage; deals: Rec[
 
 function DealCard({ deal, wid, canEdit }: { deal: Rec; wid: string; canEdit: boolean }) {
   const { attributes, listeners, setNodeRef, transform, isDragging } = useDraggable({ id: deal.id, data: { deal }, disabled: !canEdit });
-  const lastTouch = (deal.last_activity_at as number) ?? deal.created_at;
-  const quiet = deal.stage_kind === "open" && Date.now() - lastTouch > 14 * DAY;
+  const signals = dealSignals(deal);
   const daysInStage = Math.floor((Date.now() - ((deal.stage_changed_at as number) ?? deal.created_at)) / DAY);
   return (
     <li
@@ -273,9 +273,10 @@ function DealCard({ deal, wid, canEdit }: { deal: Rec; wid: string; canEdit: boo
         <span className="tabular-nums font-medium">{money(deal.amount_minor as number, deal.currency as string, true)}</span>
         <span className="text-muted">{deal.close_date ? date(deal.close_date as string) : `${daysInStage}d in stage`}</span>
       </div>
-      {quiet && (
-        <p className="mt-1.5 text-xs text-warning" title="No activity in 14+ days">
-          ⚠ Gone quiet {relative(lastTouch)}
+      {signals.length > 0 && (
+        <p className="mt-1.5 text-xs text-warning" title={signals.map((s) => s.label).join("\n")}>
+          ⚠ {signals[0].label}
+          {signals.length > 1 && ` +${signals.length - 1}`}
         </p>
       )}
     </li>

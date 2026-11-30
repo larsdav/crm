@@ -5,6 +5,15 @@
   "compatibility_date": "2026-08-01",
   "compatibility_flags": ["nodejs_compat"],
   "observability": { "enabled": true, "head_sampling_rate": 1 },
+
+  // Cap CPU per invocation (requests, Durable Objects, queue consumers, Workflows)
+  // to guard against runaway cost. Normal requests use well under 50 ms; the
+  // default would be 30 s. Raise it if very large workspace exports hit the cap.
+  "limits": { "cpu_ms": 10000 },
+
+  // Run the fetch handler close to its back ends (D1 primary, workspace Durable
+  // Objects) instead of always nearest the user. Static assets stay at the edge.
+  "placement": { "mode": "smart" },
   "upload_source_maps": true,
 
   // React SPA served from static assets; the Worker only runs for /api/*.

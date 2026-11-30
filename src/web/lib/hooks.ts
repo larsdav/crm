@@ -18,6 +18,13 @@ export const useFields = (wid: string) =>
     staleTime: 5 * 60_000,
   });
 
+export const useFeatures = (wid: string) =>
+  useQuery({
+    queryKey: ["w", wid, "features"],
+    queryFn: () => api<{ ai: boolean; semantic_search: boolean }>(`/w/${wid}/features`),
+    staleTime: Infinity,
+  });
+
 export const useMembers = (wid: string) =>
   useQuery({
     queryKey: ["w", wid, "members"],

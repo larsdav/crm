@@ -40,6 +40,14 @@ export function ApiKeys() {
         </a>
         . Workspace ID: <code className="rounded bg-surface-2 px-1">{wid}</code>
       </p>
+      <details className="mb-3 text-sm">
+        <summary className="cursor-pointer font-medium">Connect Claude or another AI agent (MCP)</summary>
+        <div className="mt-2 space-y-2 text-muted">
+          <p>Add a remote MCP server in your AI client with this URL and an API key as a Bearer token. Read-only keys only get read-only tools.</p>
+          <Input readOnly aria-label="MCP server URL" value={`${location.origin}/api/w/${wid}/mcp`} onFocus={(e) => e.target.select()} />
+          <p>Tools: search, get records with health and timeline, pipeline overview, and (read & write keys) log notes, create tasks, people and companies, and update deals.</p>
+        </div>
+      </details>
       {shown && (
         <div role="status" className="mb-3 rounded-md border border-warning/40 bg-warning/10 p-3 text-sm">
           <p className="mb-2 font-medium">Copy this key now. You won't see it again.</p>

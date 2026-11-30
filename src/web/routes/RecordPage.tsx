@@ -5,6 +5,7 @@ import { EditableField } from "../components/EditableField";
 import { RecordPicker } from "../components/RecordForms";
 import { useWorkspace } from "../components/Shell";
 import { Timeline } from "../components/Timeline";
+import { CatchMeUp, DealHealth, Suggestions } from "../components/Intel";
 import { Button, Card, Dialog, EmptyState, Field, Input, Skeleton, Textarea, useToast } from "../components/ui";
 import { api, ApiError, type FieldDef, type Rec } from "../lib/api";
 import { date, initials, money, personName, recordTitle, relative, TYPE_LABEL } from "../lib/format";
@@ -85,6 +86,7 @@ export function RecordPage() {
         </header>
         {type === "people" && canEdit && Boolean(r.email) && <SendEmail wid={wid} personId={id} to={String(r.email)} firstName={String(r.first_name)} />}
 
+        {type === "deals" && <DealHealth deal={r} />}
         <Card title="Details">
           {type === "people" && (
             <>
@@ -153,7 +155,11 @@ export function RecordPage() {
         )}
       </div>
 
-      <Timeline type={type} id={id} />
+      <div className="min-w-0 space-y-4">
+        <CatchMeUp type={type} id={id} />
+        <Suggestions type={type} id={id} />
+        <Timeline type={type} id={id} />
+      </div>
     </div>
   );
 }

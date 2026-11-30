@@ -13,6 +13,7 @@ interface Hit {
   title: string;
   snippet: string;
   target: string | null;
+  match?: "keyword" | "semantic" | "both";
 }
 
 function useDebounced<T>(value: T, ms: number) {
@@ -81,7 +82,10 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
                     <span className="block truncate">{h.title || h.snippet}</span>
                     {h.title && h.snippet && <span className="block truncate text-xs text-muted">{h.snippet}</span>}
                   </span>
-                  <span className="shrink-0 text-xs text-muted">{TYPE_LABEL[h.object_type]?.one}</span>
+                  <span className="shrink-0 text-xs text-muted">
+                    {h.match === "semantic" && <span className="mr-1.5 rounded bg-accent-soft px-1 text-accent" title="Matched by meaning, not exact words">≈ meaning</span>}
+                    {TYPE_LABEL[h.object_type]?.one}
+                  </span>
                 </Command.Item>
               ))}
             </Command.Group>

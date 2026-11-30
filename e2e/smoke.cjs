@@ -169,6 +169,22 @@ const BASE = process.env.E2E_BASE || "http://localhost:4173";
     await page.getByText("Merged duplicate").waitFor();
     await page.screenshot({ path: `${OUT}/07-person-phase2.png` });
   });
+  await step("phase 3: dashboard and deal health", async () => {
+    await page.getByRole("link", { name: "Dashboard" }).click();
+    await page.getByText("Open pipeline", { exact: true }).waitFor();
+    const forecast = page.getByRole("figure", { name: "Forecast by expected close month" });
+    await forecast.waitFor();
+    // Hover a bar: tooltip appears. Then switch to the table view.
+    await page.getByRole("figure", { name: "Open pipeline by stage" }).getByRole("listitem").first().hover();
+    await page.getByRole("tooltip").waitFor();
+    await forecast.getByRole("button", { name: "Table" }).click();
+    await forecast.getByRole("columnheader", { name: "Weighted" }).waitFor();
+    await page.getByText("Deals needing attention").waitFor();
+    await page.screenshot({ path: `${OUT}/08-dashboard.png`, fullPage: true });
+    await page.getByRole("link", { name: "Globex enterprise" }).first().click();
+    await page.getByRole("heading", { name: "Deal health" }).waitFor();
+    await page.getByText("No next step scheduled").waitFor();
+  });
   await step("live update across tabs", async () => {
     const ctx2 = await browser.newContext({ viewport: { width: 1200, height: 800 } });
     await ctx2.addCookies(await page.context().cookies());
@@ -190,7 +206,8 @@ const BASE = process.env.E2E_BASE || "http://localhost:4173";
     await page.screenshot({ path: `${OUT}/06-mobile.png` });
   });
   // The only expected error is the 401 from /api/me before signing in.
-  const unexpected = problems.filter((p) => !/status of 401/.test(p));
+  // Also ignore sandbox proxies refusing third-party hosts (the Turnstile script).
+  const unexpected = problems.filter((p) => !/status of 401|ERR_TUNNEL_CONNECTION_FAILED/.test(p));
   console.log(unexpected.length ? "PROBLEMS:\n" + unexpected.join("\n") : "no unexpected console errors");
   if (unexpected.length) process.exitCode = 1;
   await browser.close();

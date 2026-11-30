@@ -52,11 +52,13 @@ export function Button({
 const inputCls =
   "w-full rounded-md border border-border bg-bg px-2.5 h-9 text-sm placeholder:text-muted focus:border-accent focus:outline-none aria-[invalid=true]:border-danger";
 
+/** Full width by default; a width utility in className (w-40, w-auto…) replaces it. */
+const sized = (className?: string) => (className && /(^|\s)w-/.test(className) ? inputCls.replace("w-full ", "") : inputCls);
 export function Input(props: ComponentProps<"input">) {
-  return <input {...props} className={cx(inputCls, props.className)} />;
+  return <input {...props} className={cx(sized(props.className), props.className)} />;
 }
 export function Select(props: ComponentProps<"select">) {
-  return <select {...props} className={cx(inputCls, "pr-7", props.className)} />;
+  return <select {...props} className={cx(sized(props.className), "pr-7", props.className)} />;
 }
 export function Textarea(props: ComponentProps<"textarea">) {
   return <textarea {...props} className={cx(inputCls, "h-auto py-2 min-h-20", props.className)} />;
