@@ -32,7 +32,7 @@ describe("authentication", () => {
     expect(me.json.user.email).toBe(email);
   });
 
-  it("never returns sign-in links outside local development", async () => {
+  it("never returns sign-in links or codes outside local development", async () => {
     const { app } = await import("../src/worker/app");
     const { env } = await import("cloudflare:workers");
     const res = await app.request(
@@ -42,16 +42,88 @@ describe("authentication", () => {
       { waitUntil: () => {}, passThroughOnException: () => {}, props: {} } as unknown as ExecutionContext,
     );
     expect(res.status).toBe(202);
-    expect((await res.json()) as object).not.toHaveProperty("dev_link");
+    const body = (await res.json()) as object;
+    expect(body).not.toHaveProperty("dev_link");
+    expect(body).not.toHaveProperty("dev_code");
   });
 
   it("only lets a sign-in link be used once", async () => {
-    const link = await api("/auth/magic-link", { body: { email: uniqueEmail() } });
+    const link = await api("/auth/magic-link", { body: { email: uniqueEmail() }, headers: { "cf-connecting-ip": "198.51.100.11" } });
     const token = new URL(link.json.dev_link).hash.replace("#token=", "");
-    const first = await api("/auth/verify", { body: { token } });
-    const second = await api("/auth/verify", { body: { token } });
+    const first = await api("/auth/verify", { body: { token }, headers: { "cf-connecting-ip": "198.51.100.11" } });
+    const second = await api("/auth/verify", { body: { token }, headers: { "cf-connecting-ip": "198.51.100.11" } });
     expect(first.status).toBe(200);
     expect(second.status).toBe(401);
+  });
+
+  it("signs in on another device with the 6-digit code (accepting spaces/dashes) and invalidates the magic link", async () => {
+    const email = uniqueEmail("otp");
+    const ip = "198.51.100.21";
+    const link = await api("/auth/magic-link", { body: { email }, headers: { "cf-connecting-ip": ip } });
+    expect(link.status).toBe(202);
+    expect(link.json.dev_code).toMatch(/^\d{6}$/);
+    const token = new URL(link.json.dev_link).hash.replace("#token=", "");
+    const formattedCode = `${link.json.dev_code.slice(0, 3)}-${link.json.dev_code.slice(3)}`;
+
+    // Verify from a different IP (simulating another device) with uppercase email and dashed code.
+    const res = await exports.default.fetch(`${ORIGIN}/api/auth/verify-code`, {
+      method: "POST",
+      headers: { origin: ORIGIN, "content-type": "application/json", "cf-connecting-ip": "198.51.100.22" },
+      body: JSON.stringify({ email: email.toUpperCase(), code: formattedCode }),
+    });
+    expect(res.status).toBe(200);
+    const cookie = res.headers.get("set-cookie")!;
+    expect(cookie).toMatch(/^__Host-sid=/);
+    expect(cookie).toMatch(/HttpOnly/i);
+    expect(cookie).toMatch(/Secure/i);
+
+    const me = await api("/me", { session: { cookie: cookie.split(";")[0], email } });
+    expect(me.status).toBe(200);
+    expect(me.json.user.email).toBe(email);
+
+    // Code cannot be reused, and the paired magic link is now invalid too.
+    expect((await api("/auth/verify-code", { body: { email, code: link.json.dev_code }, headers: { "cf-connecting-ip": "198.51.100.22" } })).status).toBe(401);
+    expect((await api("/auth/verify", { body: { token }, headers: { "cf-connecting-ip": "198.51.100.22" } })).status).toBe(401);
+  });
+
+  it("invalidates the 6-digit code when the paired magic link is used first", async () => {
+    const email = uniqueEmail("linkfirst");
+    const ip = "198.51.100.23";
+    const link = await api("/auth/magic-link", { body: { email }, headers: { "cf-connecting-ip": ip } });
+    const token = new URL(link.json.dev_link).hash.replace("#token=", "");
+
+    expect((await api("/auth/verify", { body: { token }, headers: { "cf-connecting-ip": ip } })).status).toBe(200);
+    expect((await api("/auth/verify-code", { body: { email, code: link.json.dev_code }, headers: { "cf-connecting-ip": ip } })).status).toBe(401);
+  });
+
+  it("binds the 6-digit code to its email and locks it out after 5 wrong guesses", async () => {
+    const email = uniqueEmail("lockout");
+    const otherEmail = uniqueEmail("other");
+    const link = await api("/auth/magic-link", { body: { email }, headers: { "cf-connecting-ip": "198.51.100.24" } });
+    const realCode: string = link.json.dev_code;
+    const wrongCode = realCode === "000000" ? "111111" : "000000";
+
+    // Another email cannot use this user's code.
+    expect((await api("/auth/verify-code", { body: { email: otherEmail, code: realCode }, headers: { "cf-connecting-ip": "198.51.100.25" } })).status).toBe(401);
+
+    // 5 failed guesses lock out the 6-digit code.
+    for (let i = 0; i < 5; i++) {
+      const attempt = await api("/auth/verify-code", { body: { email, code: wrongCode }, headers: { "cf-connecting-ip": "198.51.100.26" } });
+      expect(attempt.status).toBe(401);
+    }
+
+    // Even the correct code is rejected once locked out.
+    expect((await api("/auth/verify-code", { body: { email, code: realCode }, headers: { "cf-connecting-ip": "198.51.100.27" } })).status).toBe(401);
+  });
+
+  it("rejects an expired 6-digit code", async () => {
+    const { env } = await import("cloudflare:workers");
+    const email = uniqueEmail("expired-code");
+    const ip = "198.51.100.28";
+    const link = await api("/auth/magic-link", { body: { email }, headers: { "cf-connecting-ip": ip } });
+    await env.DB.prepare(`UPDATE login_tokens SET expires_at = ? WHERE email = ?`).bind(Date.now() - 1000, email).run();
+
+    expect((await api("/auth/verify-code", { body: { email, code: link.json.dev_code }, headers: { "cf-connecting-ip": ip } })).status).toBe(401);
   });
 
   it("normalises email case so one person gets one account", async () => {

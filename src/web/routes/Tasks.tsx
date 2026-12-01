@@ -1,7 +1,7 @@
 import { keepPreviousData, useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { Link } from "@tanstack/react-router";
+import { Link, useSearch } from "@tanstack/react-router";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { type CSSProperties, type Ref, useLayoutEffect, useRef, useState } from "react";
+import { type CSSProperties, type Ref, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useWorkspace } from "../components/Shell";
 import { Badge, Button, cx, EmptyState, QueryError, Select, Skeleton, useToast } from "../components/ui";
 import { RECURRENCE_LABELS } from "../../shared/extras";
@@ -10,10 +10,25 @@ import { relative } from "../lib/format";
 import { invalidateRecords, useMembers } from "../lib/hooks";
 import { tasksQuery } from "../lib/queries";
 
+const RELATED_LINK_LABEL: Record<string, string> = {
+  deals: "View deal",
+  people: "View person",
+  companies: "View company",
+  records: "View related record",
+};
+
 export function TasksPage() {
   const { wid, openCreate, canEdit, userId } = useWorkspace();
-  const [status, setStatus] = useState<"open" | "done">("open");
-  const [owner, setOwner] = useState<string>(userId);
+  const search = useSearch({ from: "/w/$wid/tasks" });
+  const [status, setStatus] = useState<"open" | "done">(search.status ?? "open");
+  const [owner, setOwner] = useState<string>(search.owner !== undefined ? search.owner : search.task ? "" : userId);
+  const [highlightedId, setHighlightedId] = useState<string | null>(search.task ?? null);
+  useEffect(() => {
+    if (search.status) setStatus(search.status);
+    if (search.owner !== undefined) setOwner(search.owner);
+    else if (search.task) setOwner("");
+    if (search.task) setHighlightedId(search.task);
+  }, [search.status, search.owner, search.task]);
   const members = useMembers(wid);
   const tasks = useInfiniteQuery({
     ...tasksQuery(wid, status, owner),
@@ -68,7 +83,7 @@ export function TasksPage() {
           {owner && "Showing one person's tasks. Choose Everyone to see the whole team's."}
         </EmptyState>
       ) : (
-        <VirtualTaskList rows={rows} wid={wid} stale={tasks.isPlaceholderData} />
+        <VirtualTaskList rows={rows} wid={wid} stale={tasks.isPlaceholderData} highlightedId={highlightedId} />
       )}
       {tasks.error && rows.length > 0 && <QueryError className="mt-3" error={tasks.error} retry={() => (tasks.isFetchNextPageError ? tasks.fetchNextPage() : tasks.refetch())} title="Couldn't load more tasks" />}
       {tasks.hasNextPage && !tasks.isPlaceholderData && (
@@ -84,8 +99,9 @@ export function TasksPage() {
  * The task list, virtualised: only rows in (or near) view are rendered. The page itself
  * scrolls (inside <main>), so rows are positioned relative to where the list starts.
  */
-function VirtualTaskList({ rows, wid, stale }: { rows: Rec[]; wid: string; stale: boolean }) {
+function VirtualTaskList({ rows, wid, stale, highlightedId }: { rows: Rec[]; wid: string; stale: boolean; highlightedId: string | null }) {
   const listRef = useRef<HTMLUListElement>(null);
+  const scrolledRef = useRef<string | null>(null);
   const [offset, setOffset] = useState(0);
   const scroller = () => listRef.current?.closest("main") ?? null;
   // Where the list starts inside the scrolling <main>; the header above it can wrap on small screens.
@@ -107,6 +123,13 @@ function VirtualTaskList({ rows, wid, stale }: { rows: Rec[]; wid: string; stale
     overscan: 8,
     scrollMargin: offset,
   });
+  useEffect(() => {
+    if (!highlightedId || scrolledRef.current === highlightedId) return;
+    const idx = rows.findIndex((r) => r.id === highlightedId);
+    if (idx < 0) return;
+    scrolledRef.current = highlightedId;
+    virtual.scrollToIndex(idx, { align: "center" });
+  }, [highlightedId, rows, virtual]);
   return (
     <ul
       ref={listRef}
@@ -119,6 +142,7 @@ function VirtualTaskList({ rows, wid, stale }: { rows: Rec[]; wid: string; stale
           key={vi.key}
           task={rows[vi.index]}
           wid={wid}
+          highlighted={rows[vi.index].id === highlightedId}
           rowRef={virtual.measureElement}
           index={vi.index}
           setSize={rows.length}
@@ -132,6 +156,8 @@ function VirtualTaskList({ rows, wid, stale }: { rows: Rec[]; wid: string; stale
 export function TaskRow({
   task,
   wid,
+  currentRecord,
+  highlighted,
   rowRef,
   index,
   setSize,
@@ -139,6 +165,9 @@ export function TaskRow({
 }: {
   task: Rec;
   wid: string;
+  /** Set when rendered on a record page so tasks link to Tasks instead of back to the same record. */
+  currentRecord?: { type: string; id: string };
+  highlighted?: boolean;
   /** Set when the row is part of a virtualised list. */
   rowRef?: Ref<HTMLLIElement>;
   index?: number;
@@ -165,6 +194,11 @@ export function TaskRow({
   const done = Boolean(task.done_at);
   const overdue = !done && task.due_at && (task.due_at as number) < Date.now();
   const recLabel = typeof task.recurrence === "string" ? RECURRENCE_LABELS[task.recurrence] : null;
+  const isSameRecord =
+    Boolean(currentRecord) &&
+    currentRecord?.type === task.related_type &&
+    currentRecord?.id === task.related_id;
+  const relatedLabel = RELATED_LINK_LABEL[String(task.related_type ?? "")] ?? "View related record";
   return (
     <li
       ref={rowRef}
@@ -172,7 +206,11 @@ export function TaskRow({
       aria-setsize={setSize}
       aria-posinset={index === undefined ? undefined : index + 1}
       style={style}
-      className={cx("flex min-w-0 items-start gap-3 px-4 py-3 text-sm", index !== undefined && index > 0 && "border-t border-border")}
+      className={cx(
+        "flex min-w-0 items-start gap-3 px-4 py-3 text-sm transition-colors",
+        index !== undefined && index > 0 && "border-t border-border",
+        highlighted && "bg-accent-soft/60 ring-1 ring-inset ring-accent/40",
+      )}
     >
       <input
         type="checkbox"
@@ -188,15 +226,24 @@ export function TaskRow({
           {recLabel && <Badge tone="accent">↻ {recLabel}</Badge>}
         </div>
         {Boolean(task.notes) && <p className="truncate text-xs text-muted">{String(task.notes)}</p>}
-        {Boolean(task.related_type && task.related_id) && (
+        {isSameRecord ? (
+          <Link
+            to="/w/$wid/tasks"
+            params={{ wid }}
+            search={{ status: done ? "done" : "open", owner: "", task: task.id }}
+            className="text-xs text-accent hover:underline"
+          >
+            View task
+          </Link>
+        ) : Boolean(task.related_type && task.related_id) ? (
           <Link
             to="/w/$wid/$type/$id"
             params={{ wid, type: task.related_type as string, id: task.related_id as string }}
             className="text-xs text-accent hover:underline"
           >
-            View related record
+            {relatedLabel}
           </Link>
-        )}
+        ) : null}
       </div>
       {Boolean(task.due_at) && <span className={cx("shrink-0 text-xs", overdue ? "text-danger" : "text-muted")}>{relative(task.due_at as number)}</span>}
     </li>

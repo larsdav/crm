@@ -10,6 +10,18 @@ export function randomToken(bytes = 32): string {
   return base64url(buf);
 }
 
+/** Cryptographically uniform 6-digit numeric code (000000-999999) with rejection sampling. */
+export function randomSixDigitCode(): string {
+  const limit = 4_294_000_000; // largest multiple of 1,000,000 below 2^32
+  const buf = new Uint32Array(1);
+  let n: number;
+  do {
+    crypto.getRandomValues(buf);
+    n = buf[0];
+  } while (n >= limit);
+  return String(n % 1_000_000).padStart(6, "0");
+}
+
 /** Short lowercase alphanumeric id for email aliases (no ambiguous chars). */
 export function randomAlias(length = 10): string {
   const alphabet = "abcdefghjkmnpqrstuvwxyz23456789";

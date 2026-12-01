@@ -1,7 +1,7 @@
 import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { type Activity, api, type Page } from "../lib/api";
-import { dateTime, relative } from "../lib/format";
+import { dateTime, initials, relative } from "../lib/format";
 import { invalidateRecords, useMembers } from "../lib/hooks";
 import { useWorkspace } from "./Shell";
 import { Badge, Button, cx, QueryError, Skeleton, Textarea, useToast } from "./ui";
@@ -131,17 +131,29 @@ function ActivityItem({ a, who }: { a: Activity; who: string }) {
   );
 }
 
+function findMentionAtCaret(text: string, caret: number): { start: number; end: number; query: string } | null {
+  const before = text.slice(0, caret);
+  const match = /(?:^|[\s(])@([A-Za-z0-9._%+-]*)$/.exec(before);
+  if (!match) return null;
+  const query = match[1];
+  return { start: caret - query.length - 1, end: caret, query };
+}
+
 function Composer({ type, id }: { type: "people" | "companies" | "deals" | "records"; id: string }) {
   const { wid, userId } = useWorkspace();
   const members = useMembers(wid);
   const qc = useQueryClient();
   const toast = useToast();
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
   const [kind, setKind] = useState<"note" | "call" | "meeting">("note");
   const [body, setBody] = useState("");
+  const [mention, setMention] = useState<{ start: number; end: number; query: string } | null>(null);
+  const [activeIndex, setActiveIndex] = useState(0);
   const add = useMutation({
     mutationFn: () => api(`/w/${wid}/notes`, { body: { target_type: type, target_id: id, body, type: kind } }),
     onSuccess: () => {
       setBody("");
+      setMention(null);
       invalidateRecords(qc, wid);
     },
     onError: (e) => toast({ message: e.message, tone: "error" }),
@@ -150,10 +162,58 @@ function Composer({ type, id }: { type: "people" | "companies" | "deals" | "reco
   const submit = () => {
     if (body.trim() && !add.isPending) add.mutate();
   };
-  const teammates = (members.data?.members ?? []).filter((m) => m.id !== userId).slice(0, 5);
-  const insertMention = (handle: string) => {
-    setBody((prev) => `${prev}${prev && !/\s$/.test(prev) ? " " : ""}@${handle} `);
+  const allTeammates = useMemo(
+    () => (members.data?.members ?? []).filter((m) => m.id !== userId),
+    [members.data?.members, userId],
+  );
+  const quickTeammates = allTeammates.slice(0, 5);
+  const mentionMatches = useMemo(() => {
+    if (!mention) return [];
+    const q = mention.query.toLowerCase();
+    return allTeammates
+      .filter((m) => {
+        if (!q) return true;
+        const emailLower = m.email.toLowerCase();
+        const localPart = emailLower.split("@")[0];
+        const nameLower = (m.name ?? "").toLowerCase();
+        const compactName = nameLower.replace(/\s+/g, "");
+        return nameLower.includes(q) || compactName.includes(q) || localPart.includes(q) || emailLower.includes(q);
+      })
+      .slice(0, 8);
+  }, [allTeammates, mention]);
+
+  useEffect(() => {
+    setActiveIndex(0);
+  }, [mention?.query, mentionMatches.length]);
+
+  const syncMention = (nextBody: string, caret: number | null) => {
+    if (caret === null) return setMention(null);
+    setMention(findMentionAtCaret(nextBody, caret));
   };
+
+  const applyMention = (handle: string) => {
+    if (mention) {
+      const prefix = body.slice(0, mention.start);
+      const suffix = body.slice(mention.end);
+      const insertion = `@${handle} `;
+      const nextBody = `${prefix}${insertion}${suffix.startsWith(" ") ? suffix.slice(1) : suffix}`;
+      const nextCaret = prefix.length + insertion.length;
+      setBody(nextBody);
+      setMention(null);
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        el.focus();
+        el.setSelectionRange(nextCaret, nextCaret);
+      });
+      return;
+    }
+    setBody((prev) => `${prev}${prev && !/\s$/.test(prev) ? " " : ""}@${handle} `);
+    requestAnimationFrame(() => textareaRef.current?.focus());
+  };
+
+  const showMentionPopover = Boolean(mention && (mentionMatches.length > 0 || (allTeammates.length === 0 && !members.isLoading)));
+
   return (
     <form
       onSubmit={(e) => {
@@ -186,25 +246,114 @@ function Composer({ type, id }: { type: "people" | "companies" | "deals" | "reco
           </button>
         ))}
       </div>
-      <Textarea
-        aria-label={`Log a ${kind}`}
-        placeholder={kind === "note" ? "Write a note… Use @name to notify a teammate" : `What happened on the ${kind}? Use @name to notify a teammate`}
-        value={body}
-        onChange={(e) => setBody(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) submit();
-        }}
-      />
-      {teammates.length > 0 && (
+      <div className="relative">
+        <Textarea
+          ref={textareaRef}
+          aria-label={`Log a ${kind}`}
+          aria-expanded={showMentionPopover}
+          aria-autocomplete="list"
+          placeholder={kind === "note" ? "Write a note… Type @ to tag a teammate" : `What happened on the ${kind}? Type @ to tag a teammate`}
+          value={body}
+          onChange={(e) => {
+            const nextVal = e.target.value;
+            setBody(nextVal);
+            syncMention(nextVal, e.target.selectionStart);
+          }}
+          onClick={(e) => syncMention(e.currentTarget.value, e.currentTarget.selectionStart)}
+          onKeyUp={(e) => {
+            if (["ArrowDown", "ArrowUp", "Enter", "Tab", "Escape"].includes(e.key)) return;
+            syncMention(e.currentTarget.value, e.currentTarget.selectionStart);
+          }}
+          onBlur={() => setMention(null)}
+          onKeyDown={(e) => {
+            if (showMentionPopover && mentionMatches.length > 0) {
+              if (e.key === "ArrowDown") {
+                e.preventDefault();
+                setActiveIndex((i) => (i + 1) % mentionMatches.length);
+                return;
+              }
+              if (e.key === "ArrowUp") {
+                e.preventDefault();
+                setActiveIndex((i) => (i - 1 + mentionMatches.length) % mentionMatches.length);
+                return;
+              }
+              if ((e.key === "Enter" && !e.metaKey && !e.ctrlKey) || e.key === "Tab") {
+                e.preventDefault();
+                const picked = mentionMatches[activeIndex] ?? mentionMatches[0];
+                if (picked) applyMention(picked.email.split("@")[0]);
+                return;
+              }
+              if (e.key === "Escape") {
+                e.preventDefault();
+                setMention(null);
+                return;
+              }
+            }
+            if (e.key === "Escape" && mention) {
+              e.preventDefault();
+              setMention(null);
+              return;
+            }
+            if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) submit();
+          }}
+        />
+        {showMentionPopover && (
+          <div
+            role="listbox"
+            aria-label="Teammates to mention"
+            className="absolute left-0 right-0 z-30 mt-1 max-h-56 overflow-y-auto rounded-md border border-border bg-bg py-1 shadow-lg"
+          >
+            {mentionMatches.length > 0 ? (
+              mentionMatches.map((m, idx) => {
+                const handle = m.email.split("@")[0];
+                const label = m.name ?? handle;
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    role="option"
+                    aria-selected={idx === activeIndex}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      applyMention(handle);
+                    }}
+                    onMouseEnter={() => setActiveIndex(idx)}
+                    className={cx(
+                      "flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm transition-colors",
+                      idx === activeIndex ? "bg-accent-soft text-fg" : "hover:bg-surface",
+                    )}
+                  >
+                    <span
+                      aria-hidden
+                      className="flex size-6 shrink-0 items-center justify-center rounded-full bg-surface-2 text-[11px] font-semibold text-muted"
+                    >
+                      {initials(label)}
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate font-medium">{label}</span>
+                      <span className="block truncate text-xs text-muted">
+                        @{handle} · {m.email}
+                      </span>
+                    </span>
+                  </button>
+                );
+              })
+            ) : (
+              <p className="px-3 py-2 text-xs text-muted">No other teammates in this workspace yet. Invite teammates in Settings to @mention them.</p>
+            )}
+          </div>
+        )}
+      </div>
+      {quickTeammates.length > 0 && (
         <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs">
           <span className="text-muted">Mention:</span>
-          {teammates.map((m) => {
+          {quickTeammates.map((m) => {
             const handle = m.email.split("@")[0];
             return (
               <button
                 key={m.id}
                 type="button"
-                onClick={() => insertMention(handle)}
+                onClick={() => applyMention(handle)}
                 className="rounded-full border border-border bg-bg px-2 py-0.5 text-xs text-muted hover:border-accent hover:text-accent"
               >
                 @{m.name ? m.name.split(/\s+/)[0] : handle}

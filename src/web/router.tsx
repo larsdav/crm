@@ -137,6 +137,11 @@ const deals = createRoute({
 const tasks = createRoute({
   getParentRoute: () => wsRoute,
   path: "/tasks",
+  validateSearch: (s: Record<string, unknown>): { status?: "open" | "done"; owner?: string; task?: string } => ({
+    ...(s.status === "done" || s.status === "open" ? { status: s.status } : {}),
+    ...(typeof s.owner === "string" ? { owner: s.owner } : {}),
+    ...(typeof s.task === "string" ? { task: s.task } : {}),
+  }),
   loader: ({ context: { queryClient }, params: { wid } }) => {
     // Opens on the signed-in user's open tasks.
     const userId = cachedUserId(queryClient);
@@ -222,6 +227,8 @@ export const router = createRouter({
   context: { queryClient: undefined! },
   defaultPreload: "intent",
   defaultPendingComponent: FullPageSpinner,
+  defaultPendingMs: 250,
+  defaultPendingMinMs: 300,
 });
 
 declare module "@tanstack/react-router" {

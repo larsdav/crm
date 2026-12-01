@@ -1,15 +1,26 @@
 import { Hono } from "hono";
 import { z } from "zod";
 import { validTimeZone } from "../digest";
-import { magicLinkInput, profileInput, tokenInput } from "../../shared/schema";
+import { magicLinkInput, profileInput, tokenInput, verifyCodeInput } from "../../shared/schema";
 import { type AppEnv, type Ctx, exposeDevLinks, clientIp, jsonBody, parse } from "../lib/context";
 import { AppError } from "../lib/errors";
 import { sendActionEmail } from "../lib/mail";
 import { enabledProviders } from "./auth-methods";
 import { createSession, destroySession } from "../lib/session";
-import { escapeHtml, randomToken, sha256, ulid } from "../lib/util";
+import { escapeHtml, randomSixDigitCode, randomToken, sha256, ulid } from "../lib/util";
 
 const LINK_TTL = 15 * 60 * 1000;
+const MAX_CODE_ATTEMPTS = 5;
+
+const codeHashFor = (email: string, code: string) => sha256(`login-code:${email}:${code}`);
+
+async function signInEmail(c: Ctx, email: string, now: number): Promise<void> {
+  await c.env.DB.prepare(`INSERT OR IGNORE INTO users (id, email, created_at) VALUES (?, ?, ?)`).bind(ulid(), email, now).run();
+  const user = await c.env.DB.prepare(`SELECT id FROM users WHERE email = ?`).bind(email).first<{ id: string }>();
+  if (!user) throw new AppError("unavailable", "Could not sign in. Please try again.");
+  await c.env.DB.prepare(`UPDATE users SET last_login_at = ? WHERE id = ?`).bind(now, user.id).run();
+  await createSession(c, user.id);
+}
 
 export const auth = new Hono<AppEnv>();
 
@@ -21,8 +32,8 @@ auth.get("/config", (c) => {
 });
 
 /**
- * Request a sign-in link. Always answers 202 so the response never reveals
- * whether an account exists.
+ * Request a sign-in link and paired 6-digit code. Always answers 202 so the
+ * response never reveals whether an account exists.
  */
 auth.post("/auth/magic-link", async (c) => {
   const { email, turnstile_token } = parse(magicLinkInput, await jsonBody(c, 10_000));
@@ -35,25 +46,33 @@ auth.post("/auth/magic-link", async (c) => {
   await verifyTurnstile(c.env, turnstile_token, ip);
 
   const token = randomToken();
+  const code = randomSixDigitCode();
   const now = Date.now();
-  await c.env.DB.prepare(`INSERT INTO login_tokens (token_hash, email, created_at, expires_at) VALUES (?, ?, ?, ?)`)
-    .bind(await sha256(token), email, now, now + LINK_TTL)
+  const [tokenHash, codeHash] = await Promise.all([sha256(token), codeHashFor(email, code)]);
+  await c.env.DB.prepare(
+    `INSERT INTO login_tokens (token_hash, email, created_at, expires_at, code_hash, code_attempts) VALUES (?, ?, ?, ?, ?, 0)`,
+  )
+    .bind(tokenHash, email, now, now + LINK_TTL, codeHash)
     .run();
 
   // The link opens a page with a button; the token is only consumed by POST,
   // so email link scanners that prefetch URLs can't burn it.
   const url = `${c.env.APP_URL}/auth/verify#token=${token}`;
   if (exposeDevLinks(c)) {
-    console.log(`[dev] sign-in link for ${email}: ${url}`);
-    return c.json({ ok: true, dev_link: url }, 202);
+    console.log(`[dev] sign-in link for ${email}: ${url} (code: ${code})`);
+    return c.json({ ok: true, dev_link: url, dev_code: code }, 202);
   }
   c.executionCtx.waitUntil(
     sendActionEmail(c.env, {
       to: email,
-      subject: "Your sign-in link",
-      intro: "Use the button below to sign in. The link expires in 15 minutes and works once.",
+      subject: "Your Clearline sign-in link & code",
+      intro: "Use the button below to sign in, or enter the 6-digit code on the device where you requested it. Both expire in 15 minutes and work once.",
       cta: "Sign in",
       url,
+      code: {
+        label: "Opening this on a different device? Enter this 6-digit code on the sign-in screen:",
+        value: code,
+      },
     }).catch((err) => console.error("magic link email failed", err)),
   );
   return c.json({ ok: true }, 202);
@@ -65,7 +84,7 @@ auth.post("/auth/verify", async (c) => {
   if (!rl.success) throw new AppError("rate_limited", "Too many attempts. Try again in a minute.");
 
   const now = Date.now();
-  // Atomically consume the token: only one request can flip used_at.
+  // Atomically consume the token: only one request can flip used_at, invalidating both link and code.
   const row = await c.env.DB.prepare(
     `UPDATE login_tokens SET used_at = ? WHERE token_hash = ? AND used_at IS NULL AND expires_at > ? RETURNING email`,
   )
@@ -73,11 +92,41 @@ auth.post("/auth/verify", async (c) => {
     .first<{ email: string }>();
   if (!row) throw new AppError("unauthorized", "This sign-in link is invalid or has expired. Request a new one.");
 
-  await c.env.DB.prepare(`INSERT OR IGNORE INTO users (id, email, created_at) VALUES (?, ?, ?)`).bind(ulid(), row.email, now).run();
-  const user = await c.env.DB.prepare(`SELECT id FROM users WHERE email = ?`).bind(row.email).first<{ id: string }>();
-  if (!user) throw new AppError("unavailable", "Could not sign in. Please try again.");
-  await c.env.DB.prepare(`UPDATE users SET last_login_at = ? WHERE id = ?`).bind(now, user.id).run();
-  await createSession(c, user.id);
+  await signInEmail(c, row.email, now);
+  return c.json({ ok: true });
+});
+
+auth.post("/auth/verify-code", async (c) => {
+  const { email, code } = parse(verifyCodeInput, await jsonBody(c, 10_000));
+  const ip = clientIp(c);
+  const [byIp, byEmail] = await Promise.all([
+    c.env.RL_AUTH.limit({ key: `ip:${ip}` }),
+    c.env.RL_AUTH.limit({ key: `email:${email}` }),
+  ]);
+  if (!byIp.success || !byEmail.success) throw new AppError("rate_limited", "Too many attempts. Try again in a minute.");
+
+  const now = Date.now();
+  const hash = await codeHashFor(email, code);
+  // Atomically consume the matching active token (which also invalidates its magic link).
+  const row = await c.env.DB.prepare(
+    `UPDATE login_tokens SET used_at = ?
+     WHERE email = ? AND code_hash = ? AND used_at IS NULL AND expires_at > ? AND code_attempts < ?
+     RETURNING email`,
+  )
+    .bind(now, email, hash, now, MAX_CODE_ATTEMPTS)
+    .first<{ email: string }>();
+  if (!row) {
+    // Count failed guesses against all active codes for this email so re-sending cannot multiply guesses.
+    await c.env.DB.prepare(
+      `UPDATE login_tokens SET code_attempts = code_attempts + 1
+       WHERE email = ? AND used_at IS NULL AND expires_at > ? AND code_attempts < ?`,
+    )
+      .bind(email, now, MAX_CODE_ATTEMPTS)
+      .run();
+    throw new AppError("unauthorized", "That code is invalid or has expired. Request a new sign-in email.");
+  }
+
+  await signInEmail(c, row.email, now);
   return c.json({ ok: true });
 });
 

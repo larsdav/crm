@@ -2480,19 +2480,53 @@ export class WorkspaceDO extends DurableObject<Env> {
       type,
       id,
     );
-    const key = `summary:${type}:${id}:v${r.version}:${acts[0]?.id ?? "none"}`;
+    const key = `summary:${type}:${id}:v${r.version}:${acts[0]?.id ?? "none"}:f2`;
     const hit = this.sql.exec(`SELECT value FROM ai_cache WHERE key = ?`, key).toArray()[0];
     const day = (t: unknown) => new Date(Number(t)).toISOString().slice(0, 10);
+    const formatAmount = (minor: unknown, currency: unknown) => {
+      if (minor == null) return "unknown";
+      const code = typeof currency === "string" && /^[A-Z]{3}$/.test(currency) ? currency : "USD";
+      const major = Number(minor) / 100;
+      try {
+        return `${new Intl.NumberFormat("en-US", { style: "currency", currency: code }).format(major)} (${code})`;
+      } catch {
+        return `${major.toFixed(2)} ${code}`;
+      }
+    };
     const lines: string[] = [`Today is ${day(Date.now())}.`, `Record type: ${type}`];
     const fields = Object.entries(r).filter(
-      ([k, v]) => v !== null && v !== "" && !["related", "custom", "id", "version", "created_by", "deleted_at", "pipeline_id", "stage_id", "company_id", "person_id", "owner_id"].includes(k),
+      ([k, v]) =>
+        v !== null &&
+        v !== "" &&
+        ![
+          "related",
+          "custom",
+          "id",
+          "version",
+          "created_by",
+          "deleted_at",
+          "pipeline_id",
+          "stage_id",
+          "company_id",
+          "person_id",
+          "owner_id",
+          "amount_minor",
+          "currency",
+          "position",
+        ].includes(k),
     );
     for (const [k, v] of fields) lines.push(`${k}: ${k.endsWith("_at") && typeof v === "number" ? day(v) : String(v).slice(0, 300)}`);
-    if (type === "deals") lines.push(`amount: ${r.amount_minor == null ? "unknown" : (Number(r.amount_minor) / 100).toFixed(2)} ${r.currency}`);
+    if (type === "deals") lines.push(`amount: ${formatAmount(r.amount_minor, r.currency)}`);
     for (const [k, v] of Object.entries((r.custom as Values) ?? {})) lines.push(`custom ${k}: ${String(v).slice(0, 200)}`);
     const rel = r.related as { people?: Values[]; deals?: Values[]; tasks?: Values[] };
     if (rel.people?.length) lines.push(`People: ${rel.people.slice(0, 15).map((p) => `${p.first_name} ${p.last_name ?? ""} (${p.title ?? "no title"})`).join("; ")}`);
-    if (rel.deals?.length) lines.push(`Deals: ${rel.deals.slice(0, 10).map((d) => `${d.name} [${d.stage_name}]`).join("; ")}`);
+    if (rel.deals?.length)
+      lines.push(
+        `Deals: ${rel.deals
+          .slice(0, 10)
+          .map((d) => `${d.name} [${d.stage_name}${d.amount_minor != null ? `, ${formatAmount(d.amount_minor, d.currency)}` : ""}]`)
+          .join("; ")}`,
+      );
     if (rel.tasks?.length) lines.push(`Tasks: ${rel.tasks.slice(0, 10).map((t) => `${t.title} (${t.done_at ? "done" : t.due_at ? `due ${day(t.due_at)}` : "open"})`).join("; ")}`);
     lines.push("", "Timeline (newest first):");
     let budget = 9000;

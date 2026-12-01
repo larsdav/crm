@@ -35,7 +35,7 @@ export function Today() {
       <OnboardingChecklist wid={wid} canEdit={canEdit} openCreate={openCreate} />
 
       {today.isLoading && (
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+        <div aria-hidden data-skeleton className="grid grid-cols-1 gap-4 md:grid-cols-2">
           {[2, 1, 4, 1].map((lines, i) => (
             <SkeletonCard key={i} lines={lines} />
           ))}

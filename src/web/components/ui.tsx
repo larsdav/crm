@@ -149,14 +149,14 @@ export function Spinner({ small }: { small?: boolean }) {
 
 export function FullPageSpinner() {
   return (
-    <div className="flex h-full items-center justify-center text-muted">
+    <div data-loading-delayed className="flex h-full items-center justify-center text-muted">
       <Spinner />
     </div>
   );
 }
 
 export function Skeleton({ className }: { className?: string }) {
-  return <div aria-hidden data-skeleton className={cx("animate-pulse rounded bg-surface-2", className)} />;
+  return <div aria-hidden data-skeleton-bar className={cx("rounded bg-surface-2", className)} />;
 }
 
 /** Placeholder for a divided list (members, keys, tasks…): same row rhythm as the real rows. */

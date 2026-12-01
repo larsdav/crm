@@ -1,16 +1,31 @@
 import { escapeHtml } from "./util";
 
-/** Send a simple transactional email with a single call-to-action link. */
+/** Send a simple transactional email with a call-to-action link and optional one-time code. */
 export async function sendActionEmail(
   env: Env,
-  opts: { to: string; subject: string; intro: string; cta: string; url: string; outro?: string },
+  opts: {
+    to: string;
+    subject: string;
+    intro: string;
+    cta: string;
+    url: string;
+    code?: { label: string; value: string };
+    outro?: string;
+  },
 ): Promise<void> {
+  const formattedCode = opts.code ? opts.code.value.replace(/^(\d{3})(\d{3})$/, "$1 $2") : null;
+  const codeHtml =
+    opts.code && formattedCode
+      ? `\n<p style="margin-top:20px;margin-bottom:8px;color:#555;font-size:13px">${escapeHtml(opts.code.label)}</p>\n<div style="display:inline-block;padding:12px 20px;border:1px solid #e5e7eb;border-radius:8px;background:#f9fafb;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:24px;font-weight:700;letter-spacing:0.18em;color:#111">${escapeHtml(formattedCode)}</div>`
+      : "";
+  const codeText = opts.code && formattedCode ? `\n\n${opts.code.label}\n${formattedCode}` : "";
+  const outro = opts.outro ?? "If you didn't request this, you can ignore this email.";
   const html = `<!doctype html><html><body style="font-family:system-ui,sans-serif;color:#111;max-width:520px;margin:auto;padding:24px">
 <p>${escapeHtml(opts.intro)}</p>
-<p><a href="${escapeHtml(opts.url)}" style="display:inline-block;background:#4f46e5;color:#fff;padding:10px 18px;border-radius:6px;text-decoration:none">${escapeHtml(opts.cta)}</a></p>
-<p style="color:#555;font-size:13px">${escapeHtml(opts.outro ?? "If you didn't request this, you can ignore this email.")}</p>
+<p><a href="${escapeHtml(opts.url)}" style="display:inline-block;background:#4f46e5;color:#fff;padding:10px 18px;border-radius:6px;text-decoration:none">${escapeHtml(opts.cta)}</a></p>${codeHtml}
+<p style="color:#555;font-size:13px;margin-top:20px">${escapeHtml(outro)}</p>
 </body></html>`;
-  const text = `${opts.intro}\n\n${opts.cta}: ${opts.url}\n\n${opts.outro ?? "If you didn't request this, you can ignore this email."}`;
+  const text = `${opts.intro}\n\n${opts.cta}: ${opts.url}${codeText}\n\n${outro}`;
   await env.EMAIL.send({ from: { email: env.MAIL_FROM, name: "Clearline" }, to: opts.to, subject: opts.subject, html, text });
 }
 

@@ -219,6 +219,14 @@ export const magicLinkInput = z.object({
   turnstile_token: z.string().max(4096).optional(),
 });
 export const tokenInput = z.object({ token: z.string().min(20).max(200) });
+export const verifyCodeInput = z.object({
+  email,
+  code: z
+    .string()
+    .max(32)
+    .transform((s) => s.replace(/[\s-]+/g, ""))
+    .pipe(z.string().regex(/^\d{6}$/, "Enter the 6-digit code from your email")),
+});
 export const workspaceInput = z.object({ name: trimmed(80).min(1) });
 export const inviteInput = z.object({ email, role: z.enum(["admin", "member", "viewer"]) });
 export const roleInput = z.object({ role: z.enum(["admin", "member", "viewer"]) });

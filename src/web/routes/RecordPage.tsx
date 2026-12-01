@@ -260,7 +260,9 @@ export function RecordPage() {
         >
           {r.related.tasks?.length ? (
             <ul className="-mx-4 -my-4 divide-y divide-border">
-              {r.related.tasks.map((t) => <TaskRow key={t.id} task={t} wid={wid} />)}
+              {r.related.tasks.map((t) => (
+                <TaskRow key={t.id} task={t} wid={wid} currentRecord={{ type, id }} />
+              ))}
             </ul>
           ) : (
             <p className="text-sm text-muted">No tasks.</p>
@@ -382,7 +384,7 @@ function LinkField({
 /** Same two columns, header, cards and composer as the loaded page. */
 function RecordSkeleton() {
   return (
-    <div aria-busy className="mx-auto grid max-w-6xl grid-cols-1 gap-6 p-4 md:p-8 lg:grid-cols-[360px_minmax(0,1fr)]">
+    <div aria-busy data-skeleton className="mx-auto grid max-w-6xl grid-cols-1 gap-6 p-4 md:p-8 lg:grid-cols-[360px_minmax(0,1fr)]">
       <div className="min-w-0 space-y-4">
         <div className="flex items-start gap-3">
           <Skeleton className="size-11 shrink-0 rounded-full" />

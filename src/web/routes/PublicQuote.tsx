@@ -94,7 +94,9 @@ export function PublicQuotePage() {
   if (q.isPending) {
     return (
       <main className="flex min-h-full items-center justify-center bg-surface p-6">
-        <Spinner />
+        <span data-loading-delayed>
+          <Spinner />
+        </span>
       </main>
     );
   }

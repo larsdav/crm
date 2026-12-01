@@ -78,6 +78,15 @@ describe("AI features degrade gracefully when AI is not configured", () => {
     // Search still works (keyword only).
     expect((await api(w("/search?q=no%20ai"), { session: s })).status).toBe(200);
   });
+
+  it("formats deal amounts in dollars rather than raw cents in AI summary context", async () => {
+    const d = await api(w("/deals"), { body: { name: "Pizza", amount_minor: 400_000, currency: "USD" }, session: s });
+    expect(d.status).toBe(201);
+    const ctx = (await env.WORKSPACE.getByName(wid).summaryContext("deals", d.json.id)) as unknown as { key: string; context: string; cached: unknown };
+    expect(ctx.context).toContain("amount: $4,000.00 (USD)");
+    expect(ctx.context).not.toContain("amount_minor");
+    expect(ctx.context).not.toContain("400000");
+  });
 });
 
 describe("AI jobs (with fake Workers AI and Vectorize)", () => {

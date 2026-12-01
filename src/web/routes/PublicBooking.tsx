@@ -152,7 +152,9 @@ export function PublicBookingPage() {
   if (q.isLoading) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-surface p-6">
-        <Spinner />
+        <span data-loading-delayed>
+          <Spinner />
+        </span>
       </div>
     );
   }

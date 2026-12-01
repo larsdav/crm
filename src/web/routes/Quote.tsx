@@ -571,7 +571,7 @@ export function QuotePage() {
 /** Header, items and totals columns, and the details card: the loaded page's layout. */
 function QuoteSkeleton() {
   return (
-    <div aria-busy className="mx-auto max-w-5xl space-y-4 p-4 md:p-8">
+    <div aria-busy data-skeleton className="mx-auto max-w-5xl space-y-4 p-4 md:p-8">
       <div className="flex flex-wrap items-start gap-3">
         <div className="flex-1 space-y-2">
           <Skeleton className="h-3 w-32" />

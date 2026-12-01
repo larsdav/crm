@@ -99,6 +99,8 @@ export function LoginPage() {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const [email, setEmail] = useState("");
+  const [code, setCode] = useState("");
+  const [codeInvalid, setCodeInvalid] = useState<string | null>(null);
   const [token, setToken] = useState<string | null>(null);
   const [invalid, setInvalid] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
@@ -108,8 +110,17 @@ export function LoginPage() {
     staleTime: Infinity,
   });
   const send = useMutation({
-    mutationFn: () => api<{ dev_link?: string }>("/auth/magic-link", { body: { email: email.trim(), turnstile_token: token ?? undefined } }),
+    mutationFn: () => api<{ dev_link?: string; dev_code?: string }>("/auth/magic-link", { body: { email: email.trim(), turnstile_token: token ?? undefined } }),
     onError: () => setAttempt((n) => n + 1),
+  });
+  const verifyCode = useMutation({
+    mutationFn: (digits: string) => api("/auth/verify-code", { body: { email: email.trim(), code: digits } }),
+    onSuccess: async () => {
+      qc.clear();
+      await clearOfflineData();
+      await qc.invalidateQueries({ queryKey: ["me"] });
+      navigate({ to: takeNext() });
+    },
   });
   useEffect(() => rememberNext(next), [next]);
 
@@ -138,21 +149,96 @@ export function LoginPage() {
     if (send.isPending) return;
     if (!EMAIL_RE.test(email.trim())) return setInvalid("Enter your email address, like you@company.com.");
     setInvalid(null);
+    setCode("");
+    setCodeInvalid(null);
+    verifyCode.reset();
     send.mutate();
   };
 
+  const codeDigits = code.replace(/\D+/g, "");
+  const submitCode = (e: FormEvent) => {
+    e.preventDefault();
+    if (verifyCode.isPending) return;
+    if (codeDigits.length !== 6) return setCodeInvalid("Enter the 6-digit code from your email.");
+    setCodeInvalid(null);
+    verifyCode.mutate(codeDigits);
+  };
+
+  const formatCodeInput = (raw: string) => {
+    const digits = raw.replace(/\D+/g, "").slice(0, 6);
+    return digits.length > 3 ? `${digits.slice(0, 3)} ${digits.slice(3)}` : digits;
+  };
+
   if (send.isSuccess) {
+    const devCode = send.data?.dev_code;
     return (
       <AuthLayout title="Check your email">
         <p className="text-sm text-muted">
-          We sent a sign-in link to <strong className="text-fg">{email}</strong>. It expires in 15 minutes.
+          We sent a sign-in link and 6-digit code to <strong className="break-all text-fg">{email.trim()}</strong>. Open the link on any device, or enter the code below to sign in here. Both expire in 15 minutes.
         </p>
-        {send.data?.dev_link && (
-          <a className="mt-4 block text-sm text-accent underline" href={send.data.dev_link}>
-            Development: open sign-in link
-          </a>
+        <form onSubmit={submitCode} className="mt-4 space-y-3" noValidate>
+          <Field label="6-digit sign-in code" error={codeInvalid ?? (verifyCode.error ? errorText(verifyCode.error) : undefined)}>
+            {(p) => (
+              <Input
+                {...p}
+                type="text"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                autoCapitalize="none"
+                spellCheck={false}
+                autoFocus
+                maxLength={12}
+                placeholder="123 456"
+                className="text-center font-mono text-lg tracking-[0.2em]"
+                value={code}
+                onChange={(e) => {
+                  setCode(formatCodeInput(e.target.value));
+                  if (codeInvalid) setCodeInvalid(null);
+                  if (verifyCode.error) verifyCode.reset();
+                }}
+              />
+            )}
+          </Field>
+          <Button type="submit" variant="primary" className="w-full" loading={verifyCode.isPending} disabled={codeDigits.length !== 6}>
+            Sign in with code
+          </Button>
+        </form>
+        {(send.data?.dev_link || devCode) && (
+          <div className="mt-4 space-y-1.5 rounded-md border border-border bg-surface p-3 text-xs">
+            {send.data?.dev_link && (
+              <a className="block text-accent underline" href={send.data.dev_link}>
+                Development: open sign-in link
+              </a>
+            )}
+            {devCode && (
+              <div className="flex items-center justify-between gap-2 text-muted">
+                <span>
+                  Development code: <strong className="font-mono text-fg">{formatCodeInput(devCode)}</strong>
+                </span>
+                <button
+                  type="button"
+                  className="text-accent underline"
+                  onClick={() => {
+                    setCode(formatCodeInput(devCode));
+                    setCodeInvalid(null);
+                  }}
+                >
+                  Fill
+                </button>
+              </div>
+            )}
+          </div>
         )}
-        <Button className="mt-4" variant="ghost" onClick={() => send.reset()}>
+        <Button
+          className="mt-4 w-full"
+          variant="ghost"
+          onClick={() => {
+            setCode("");
+            setCodeInvalid(null);
+            verifyCode.reset();
+            send.reset();
+          }}
+        >
           Use a different email
         </Button>
       </AuthLayout>
@@ -186,7 +272,7 @@ export function LoginPage() {
         <Button type="submit" variant="primary" className="w-full" loading={send.isPending} disabled={!email}>
           Email me a sign-in link
         </Button>
-        <p className="text-xs text-muted">No password needed. New here? The same link creates your account.</p>
+        <p className="text-xs text-muted">No password needed — we&apos;ll send a link and a 6-digit code so you can sign in on any device. New here? It creates your account too.</p>
       </form>
       <div className="my-4 flex items-center gap-3 text-xs text-muted">
         <span className="h-px flex-1 bg-border" />
@@ -262,6 +348,11 @@ export function VerifyPage() {
           <Button variant="primary" className="w-full" autoFocus loading={verify.isPending} disabled={!token} onClick={() => verify.mutate()}>
             Continue
           </Button>
+          {token && (
+            <p className="mt-3 text-xs text-muted">
+              Trying to sign in on a different device? Leave this page closed and enter the 6-digit code from the email on that device instead.
+            </p>
+          )}
           {!token && (
             <Button className="mt-2 w-full" variant="ghost" onClick={() => navigate({ to: "/login", search: { next: undefined, error: undefined } })}>
               Back to sign in

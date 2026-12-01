@@ -32,6 +32,42 @@
   }
 }
 
+@keyframes loading-reveal {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes skeleton-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+
+/* Keep fast (<220ms) loading states invisible so quick edge loads never flash,
+   then fade in smoothly only if loading genuinely takes longer. */
+[data-skeleton]:not([data-skeleton] [data-skeleton]),
+[data-loading-delayed] {
+  animation: loading-reveal 220ms ease-out 220ms backwards;
+}
+
+[data-skeleton-bar] {
+  animation: skeleton-pulse 1.8s cubic-bezier(0.4, 0, 0.6, 1) 440ms infinite;
+}
+
+[data-skeleton-bar]:not([data-skeleton] [data-skeleton-bar]) {
+  animation:
+    loading-reveal 220ms ease-out 220ms backwards,
+    skeleton-pulse 1.8s cubic-bezier(0.4, 0, 0.6, 1) 440ms infinite;
+}
+
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     --color-bg: #0f1115;
@@ -88,6 +124,14 @@ body {
   *::after {
     animation-duration: 0.01ms !important;
     transition-duration: 0.01ms !important;
+  }
+  [data-skeleton]:not([data-skeleton] [data-skeleton]),
+  [data-loading-delayed],
+  [data-skeleton-bar]:not([data-skeleton] [data-skeleton-bar]) {
+    animation: loading-reveal 0.01ms linear 220ms backwards !important;
+  }
+  [data-skeleton-bar] {
+    animation: none !important;
   }
 }
 
