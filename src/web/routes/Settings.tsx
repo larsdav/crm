@@ -13,6 +13,7 @@ import type { ObjectDef } from "../lib/api";
 import { ApiKeys, Automations, Duplicates, Webhooks } from "./Automation";
 import { SwitchCrm } from "./Importer";
 import { ProductsCard, QuoteSettingsCard } from "./QuoteSettings";
+import { CalendarFeedCard, EmailTemplatesCard, LeadFormsCard, SampleDataCard } from "./ExtrasSettings";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -42,6 +43,7 @@ export function SettingsPage() {
         { key: "import", show: canEdit, el: () => <Import /> },
         { key: "switch", show: canEdit, el: () => <SwitchCrm /> },
         { key: "duplicates", show: canEdit, el: () => <Duplicates /> },
+        { key: "sample-data", show: isAdmin, el: () => <SampleDataCard /> },
         { key: "export", show: isAdmin, el: () => <Export /> },
         { key: "backups", show: owner, el: () => <Backups /> },
         { key: "rewind", show: owner, el: () => <Rewind /> },
@@ -53,6 +55,7 @@ export function SettingsPage() {
       cards: [
         { key: "objects", show: isAdmin, el: () => <CustomObjects /> },
         { key: "fields", show: isAdmin, el: () => <CustomFields /> },
+        { key: "email-templates", show: true, el: () => <EmailTemplatesCard /> },
         { key: "automations", show: canEdit, el: () => <Automations /> },
         { key: "quotes", show: isAdmin, el: () => <QuoteSettingsCard /> },
         { key: "products", show: isAdmin, el: () => <ProductsCard /> },
@@ -63,6 +66,7 @@ export function SettingsPage() {
       label: "Integrations",
       cards: [
         { key: "email", show: true, el: () => <EmailCapture /> },
+        { key: "lead-forms", show: isAdmin, el: () => <LeadFormsCard /> },
         { key: "api-keys", show: isAdmin, el: () => <ApiKeys /> },
         { key: "webhooks", show: isAdmin, el: () => <Webhooks /> },
       ],
@@ -72,6 +76,7 @@ export function SettingsPage() {
       label: "Your account",
       cards: [
         { key: "account", show: true, el: () => <Account /> },
+        { key: "calendar-feed", show: true, el: () => <CalendarFeedCard /> },
         { key: "passkeys", show: true, el: () => <Passkeys /> },
       ],
     },

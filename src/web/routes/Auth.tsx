@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Navigate, useNavigate, useSearch } from "@tanstack/react-router";
+import { Link, Navigate, useNavigate, useSearch } from "@tanstack/react-router";
 import { type FormEvent, useEffect, useRef, useState } from "react";
 import { Button, Field, Input } from "../components/ui";
 import { api, ApiError } from "../lib/api";
@@ -27,7 +27,10 @@ function AuthLayout({ title, children }: { title: string; children: React.ReactN
   return (
     <main className="flex min-h-full items-center justify-center bg-surface px-4">
       <div className="w-full max-w-sm rounded-[var(--radius-card)] border border-border bg-bg p-6 shadow-sm">
-        <img src="/favicon.svg" alt="" className="mb-4 size-9" />
+        <Link to="/" search={{ landing: "1" }} className="mb-4 inline-flex items-center gap-2 text-sm font-semibold tracking-tight hover:opacity-85">
+          <img src="/favicon.svg" alt="" className="size-8 rounded-md" />
+          <span>Clearline</span>
+        </Link>
         <h1 className="mb-4 text-lg font-semibold">{title}</h1>
         {children}
       </div>
@@ -235,7 +238,7 @@ export function VerifyPage() {
     },
   });
   return (
-    <AuthLayout title="Sign in to CRM">
+    <AuthLayout title="Sign in to Clearline">
       {verify.error ? (
         <>
           <p className="text-sm text-danger" role="alert">
@@ -320,8 +323,15 @@ export function OnboardingPage() {
   const qc = useQueryClient();
   const me = useMe();
   const [name, setName] = useState("");
+  const [withSample, setWithSample] = useState(true);
   const create = useMutation({
-    mutationFn: () => api<{ id: string }>("/workspaces", { body: { name: name.trim() } }),
+    mutationFn: async () => {
+      const ws = await api<{ id: string }>("/workspaces", { body: { name: name.trim() } });
+      if (withSample) {
+        await api(`/w/${ws.id}/sample-data`, { method: "POST" }).catch(() => {});
+      }
+      return ws;
+    },
     onSuccess: async (r) => {
       await qc.invalidateQueries({ queryKey: ["me"] });
       navigate({ to: "/w/$wid", params: { wid: r.id } });
@@ -340,6 +350,13 @@ export function OnboardingPage() {
         <Field label="Company or team name" error={create.error ? errorText(create.error) : undefined}>
           {(p) => <Input {...p} autoFocus required maxLength={80} autoComplete="organization" value={name} onChange={(e) => setName(e.target.value)} placeholder="Acme Inc." />}
         </Field>
+        <label className="flex cursor-pointer items-start gap-2.5 rounded-md border border-border bg-surface p-3 text-xs">
+          <input type="checkbox" className="mt-0.5 accent-accent" checked={withSample} onChange={(e) => setWithSample(e.target.checked)} />
+          <span>
+            <strong className="block text-fg">Start with sample companies, deals, quotes &amp; tasks</strong>
+            <span className="text-muted">Explore Clearline right away — clear all sample records in 1 click whenever you&apos;re ready.</span>
+          </span>
+        </label>
         <Button type="submit" variant="primary" className="w-full" loading={create.isPending} disabled={!name.trim()}>
           Create workspace
         </Button>

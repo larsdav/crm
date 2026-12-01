@@ -1,7 +1,8 @@
 {
-  "name": "CRM",
-  "short_name": "CRM",
-  "start_url": "/",
+  "name": "Clearline",
+  "short_name": "Clearline",
+  "description": "The fast CRM built for closing, not data entry.",
+  "start_url": "/app",
   "display": "standalone",
   "background_color": "#ffffff",
   "theme_color": "#4f46e5",

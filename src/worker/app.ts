@@ -19,6 +19,8 @@ import { warehouse } from "./routes/warehouse";
 import { mcp } from "./routes/mcp";
 import { sha256 } from "./lib/util";
 import { workspaceAdmin, workspaces } from "./routes/workspaces";
+import { publicRoutes } from "./routes/public";
+import { workspaceExtras } from "./routes/workspace-extras";
 
 export const app = new Hono<AppEnv>().basePath("/api");
 
@@ -26,9 +28,12 @@ const PUBLIC = new Set([
   "/api/config", "/api/auth/magic-link", "/api/auth/verify", "/api/health", "/api/openapi.json",
   "/api/auth/passkeys/login/options", "/api/auth/passkeys/login/verify", "/api/digest/unsubscribe",
 ]);
-/** Token-authenticated endpoints that mail providers POST to (RFC 8058): no cookies involved, so no CSRF risk. */
+/** Token-authenticated endpoints that mail providers or embedded web forms POST to: no cookies involved, so no CSRF risk. */
 const CSRF_EXEMPT = new Set(["/api/digest/unsubscribe"]);
-const isPublic = (path: string) => PUBLIC.has(path) || /^\/api\/auth\/oauth\/[a-z]+\/(start|callback)$/.test(path);
+const isCsrfExempt = (path: string) =>
+  CSRF_EXEMPT.has(path) || /^\/api\/public\/forms\/[0-9A-HJKMNP-TV-Z]{26}\/[A-Za-z0-9_-]{16,120}\/submit$/.test(path);
+const isPublic = (path: string) =>
+  PUBLIC.has(path) || path.startsWith("/api/public/") || /^\/api\/auth\/oauth\/[a-z]+\/(start|callback)$/.test(path);
 const WORKSPACE_PATH = /^\/api\/w\/([0-9A-HJKMNP-TV-Z]{26})(?:\/|$)/;
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
@@ -76,7 +81,7 @@ app.use("*", (c, next) => withDbSession(c, next, !c.req.header("authorization")?
 // CSRF: state-changing requests must come from our own origin.
 app.use("*", async (c, next) => {
   // Bearer-token requests carry no ambient credentials, so CSRF doesn't apply.
-  if (!SAFE_METHODS.has(c.req.method) && !c.req.header("authorization")?.startsWith("Bearer ") && !CSRF_EXEMPT.has(c.req.path)) {
+  if (!SAFE_METHODS.has(c.req.method) && !c.req.header("authorization")?.startsWith("Bearer ") && !isCsrfExempt(c.req.path)) {
     const allowed = new Set([new URL(c.env.APP_URL).origin, new URL(c.req.url).origin]);
     const origin = c.req.header("origin");
     const site = c.req.header("sec-fetch-site");
@@ -114,6 +119,7 @@ app.use("*", async (c, next) => {
   await next();
 });
 
+app.route("/public", publicRoutes);
 app.route("/", auth);
 app.route("/", authMethods);
 app.route("/", workspaces);
@@ -139,6 +145,7 @@ app.route("/w/:wid", reports);
 app.route("/w/:wid", quotes);
 app.route("/w/:wid", directory);
 app.route("/w/:wid", warehouse);
+app.route("/w/:wid", workspaceExtras);
 app.route("/w/:wid", crm);
 
 app.notFound(() => problem(new AppError("not_found", "Not found")));

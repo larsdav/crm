@@ -1,0 +1,280 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useParams } from "@tanstack/react-router";
+import { useState } from "react";
+import { Button, Dialog, Field, Input, Spinner, Textarea } from "../components/ui";
+import { api, ApiError } from "../lib/api";
+import { money } from "../lib/format";
+
+interface PublicQuoteData {
+  workspace_name: string;
+  quote: {
+    id: string;
+    number: number;
+    title: string;
+    status: "draft" | "sent" | "accepted" | "declined";
+    currency: string;
+    valid_until: string | null;
+    discount_bp: number;
+    tax_bp: number;
+    tax_label: string;
+    subtotal_minor: number;
+    discount_minor: number;
+    tax_minor: number;
+    total_minor: number;
+    notes: string | null;
+    terms: string | null;
+    decided_at: number | null;
+    accepted_by_name: string | null;
+    accepted_note: string | null;
+    deal_name: string;
+    bill_to: { company_name?: string | null; person_name?: string | null; person_title?: string | null };
+    seller: { name?: string; address?: string; email?: string; tax_id?: string };
+    lines: {
+      id: string;
+      name: string;
+      description: string | null;
+      quantity_milli: number;
+      unit_price_minor: number;
+      discount_bp: number;
+      total_minor: number;
+    }[];
+  };
+}
+
+export function PublicQuotePage() {
+  const { wid, token } = useParams({ from: "/q/$wid/$token" });
+  const qc = useQueryClient();
+  const [modal, setModal] = useState<"accept" | "decline" | null>(null);
+  const [name, setName] = useState("");
+  const [email, setEmail] = useState("");
+  const [note, setNote] = useState("");
+
+  const q = useQuery({
+    queryKey: ["public-quote", wid, token],
+    queryFn: () => api<PublicQuoteData>(`/public/quotes/${wid}/${token}`),
+    retry: false,
+  });
+
+  const decide = useMutation({
+    mutationFn: (action: "accept" | "decline") =>
+      api<PublicQuoteData>(`/public/quotes/${wid}/${token}/${action}`, {
+        body: { name: name.trim(), email: email.trim() || undefined, note: note.trim() || undefined },
+      }),
+    onSuccess: (data) => {
+      qc.setQueryData(["public-quote", wid, token], data);
+      setModal(null);
+    },
+  });
+
+  if (q.isPending) {
+    return (
+      <main className="flex min-h-full items-center justify-center bg-surface p-6">
+        <Spinner />
+      </main>
+    );
+  }
+
+  if (q.error || !q.data) {
+    return (
+      <main className="flex min-h-full items-center justify-center bg-surface p-6">
+        <div className="max-w-md rounded-xl border border-border bg-bg p-6 text-center shadow-sm">
+          <h1 className="text-lg font-semibold">Quote unavailable</h1>
+          <p className="mt-2 text-sm text-muted">
+            {q.error instanceof ApiError ? q.error.message : "This quote link may have expired or been disabled."}
+          </p>
+        </div>
+      </main>
+    );
+  }
+
+  const { workspace_name, quote } = q.data;
+  const sellerName = quote.seller?.name || workspace_name;
+  const canDecide = quote.status === "draft" || quote.status === "sent";
+
+  return (
+    <main className="min-h-full bg-surface px-4 py-8 sm:py-12">
+      <div className="mx-auto max-w-3xl">
+        {/* Top bar */}
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3 print:hidden">
+          <div className="flex items-center gap-2 text-sm font-semibold">
+            <span>{sellerName}</span>
+            <span className="text-muted">·</span>
+            <span className="font-mono text-muted">Q-{quote.number}</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button onClick={() => window.print()}>Print / PDF</Button>
+            {canDecide && (
+              <>
+                <Button onClick={() => setModal("decline")}>Decline</Button>
+                <Button variant="primary" onClick={() => setModal("accept")}>
+                  Accept quote
+                </Button>
+              </>
+            )}
+          </div>
+        </div>
+
+        {/* Decision confirmation banner */}
+        {(quote.status === "accepted" || quote.status === "declined") && (
+          <div
+            className={`mb-4 rounded-xl border p-4 text-sm ${
+              quote.status === "accepted"
+                ? "border-success/40 bg-success/10 text-fg"
+                : "border-danger/40 bg-danger/10 text-fg"
+            }`}
+          >
+            <div className="font-semibold">
+              Quote {quote.status === "accepted" ? "accepted" : "declined"}
+              {quote.accepted_by_name ? ` by ${quote.accepted_by_name}` : ""}
+              {quote.decided_at ? ` on ${new Date(quote.decided_at).toLocaleDateString()}` : ""}
+            </div>
+            {quote.accepted_note && <p className="mt-1 text-xs text-muted">Note: &ldquo;{quote.accepted_note}&rdquo;</p>}
+          </div>
+        )}
+
+        {/* Quote document */}
+        <article className="rounded-xl border border-border bg-bg p-6 shadow-sm sm:p-8">
+          <div className="flex flex-wrap items-start justify-between gap-6 border-b border-border pb-6">
+            <div>
+              <div className="text-xs font-semibold uppercase tracking-wider text-accent">Quote Q-{quote.number}</div>
+              <h1 className="mt-1 text-2xl font-semibold tracking-tight">{quote.title || quote.deal_name}</h1>
+              {quote.valid_until && <p className="mt-1 text-xs text-muted">Valid until {quote.valid_until}</p>}
+            </div>
+            <div className="text-right text-sm">
+              <div className="font-semibold">{sellerName}</div>
+              {quote.seller?.address && <div className="mt-0.5 whitespace-pre-line text-xs text-muted">{quote.seller.address}</div>}
+              {quote.seller?.email && <div className="mt-0.5 text-xs text-muted">{quote.seller.email}</div>}
+              {quote.seller?.tax_id && <div className="mt-0.5 text-xs text-muted">Tax ID: {quote.seller.tax_id}</div>}
+            </div>
+          </div>
+
+          {(quote.bill_to?.company_name || quote.bill_to?.person_name) && (
+            <div className="mt-5 text-sm">
+              <div className="text-xs font-semibold uppercase tracking-wider text-muted">Prepared for</div>
+              {quote.bill_to.company_name && <div className="mt-1 font-medium">{quote.bill_to.company_name}</div>}
+              {quote.bill_to.person_name && (
+                <div className="text-muted">
+                  {quote.bill_to.person_name}
+                  {quote.bill_to.person_title ? ` · ${quote.bill_to.person_title}` : ""}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Line items */}
+          <div className="mt-6 overflow-x-auto">
+            <table className="w-full border-collapse text-sm">
+              <thead>
+                <tr className="border-b border-border text-left text-xs uppercase tracking-wider text-muted">
+                  <th className="py-2 pr-3">Item</th>
+                  <th className="py-2 px-3 text-right">Qty</th>
+                  <th className="py-2 px-3 text-right">Unit price</th>
+                  <th className="py-2 pl-3 text-right">Total</th>
+                </tr>
+              </thead>
+              <tbody>
+                {quote.lines.map((line) => (
+                  <tr key={line.id} className="border-b border-border/60">
+                    <td className="py-3 pr-3">
+                      <div className="font-medium">{line.name}</div>
+                      {line.description && <div className="mt-0.5 text-xs text-muted">{line.description}</div>}
+                      {line.discount_bp > 0 && <div className="mt-0.5 text-xs text-accent">Discount: {(line.discount_bp / 100).toFixed(2)}%</div>}
+                    </td>
+                    <td className="py-3 px-3 text-right font-mono">{(line.quantity_milli / 1000).toLocaleString()}</td>
+                    <td className="py-3 px-3 text-right font-mono">{money(line.unit_price_minor, quote.currency)}</td>
+                    <td className="py-3 pl-3 text-right font-mono font-medium">{money(line.total_minor, quote.currency)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          {/* Totals */}
+          <div className="mt-6 flex justify-end">
+            <dl className="w-full max-w-xs space-y-1.5 text-sm">
+              <div className="flex justify-between text-muted">
+                <dt>Subtotal</dt>
+                <dd className="font-mono">{money(quote.subtotal_minor, quote.currency)}</dd>
+              </div>
+              {quote.discount_minor > 0 && (
+                <div className="flex justify-between text-muted">
+                  <dt>Discount ({(quote.discount_bp / 100).toFixed(2)}%)</dt>
+                  <dd className="font-mono">-{money(quote.discount_minor, quote.currency)}</dd>
+                </div>
+              )}
+              {quote.tax_minor > 0 && (
+                <div className="flex justify-between text-muted">
+                  <dt>
+                    {quote.tax_label || "Tax"} ({(quote.tax_bp / 100).toFixed(2)}%)
+                  </dt>
+                  <dd className="font-mono">{money(quote.tax_minor, quote.currency)}</dd>
+                </div>
+              )}
+              <div className="flex justify-between border-t border-border pt-2 text-base font-semibold">
+                <dt>Total</dt>
+                <dd className="font-mono">{money(quote.total_minor, quote.currency)}</dd>
+              </div>
+            </dl>
+          </div>
+
+          {(quote.notes || quote.terms) && (
+            <div className="mt-8 grid gap-4 border-t border-border pt-5 text-xs text-muted sm:grid-cols-2">
+              {quote.notes && (
+                <div>
+                  <div className="mb-1 font-semibold uppercase tracking-wider text-fg">Notes</div>
+                  <p className="whitespace-pre-line leading-relaxed">{quote.notes}</p>
+                </div>
+              )}
+              {quote.terms && (
+                <div>
+                  <div className="mb-1 font-semibold uppercase tracking-wider text-fg">Terms</div>
+                  <p className="whitespace-pre-line leading-relaxed">{quote.terms}</p>
+                </div>
+              )}
+            </div>
+          )}
+        </article>
+
+        <p className="mt-6 text-center text-xs text-muted print:hidden">Powered by Clearline</p>
+      </div>
+
+      <Dialog open={modal !== null} onClose={() => setModal(null)} title={modal === "accept" ? `Accept Quote Q-${quote.number}` : `Decline Quote Q-${quote.number}`}>
+        <form
+          className="space-y-4"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (modal && name.trim() && !decide.isPending) decide.mutate(modal);
+          }}
+        >
+          <p className="text-sm text-muted">
+            {modal === "accept"
+              ? `Confirm acceptance of ${money(quote.total_minor, quote.currency)} on behalf of ${quote.bill_to?.company_name || "your organization"}.`
+              : "Let the sender know why you're declining or what needs to change."}
+          </p>
+          <Field label="Your full name">
+            {(p) => <Input {...p} autoFocus required value={name} onChange={(e) => setName(e.target.value)} placeholder="Alex Rivera" />}
+          </Field>
+          <Field label="Email (optional)">
+            {(p) => <Input {...p} type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="alex@company.com" />}
+          </Field>
+          <Field label={modal === "accept" ? "PO number or note (optional)" : "Reason or note (optional)"}>
+            {(p) => <Textarea {...p} rows={3} value={note} onChange={(e) => setNote(e.target.value)} placeholder={modal === "accept" ? "PO-2026-041" : ""} />}
+          </Field>
+          {decide.error && (
+            <p role="alert" className="text-sm text-danger">
+              {decide.error instanceof ApiError ? decide.error.message : "Could not record your response. Please try again."}
+            </p>
+          )}
+          <div className="flex justify-end gap-2">
+            <Button type="button" onClick={() => setModal(null)}>
+              Cancel
+            </Button>
+            <Button type="submit" variant={modal === "accept" ? "primary" : "danger"} loading={decide.isPending} disabled={!name.trim()}>
+              {modal === "accept" ? "Confirm acceptance" : "Decline quote"}
+            </Button>
+          </div>
+        </form>
+      </Dialog>
+    </main>
+  );
+}

@@ -1,15 +1,17 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import "../lib/zod-jitless";
+import { renderEmailTemplate } from "../../shared/extras";
 import { EditableField } from "../components/EditableField";
 import { RecordPicker } from "../components/RecordForms";
 import { useWorkspace } from "../components/Shell";
 import { Timeline } from "../components/Timeline";
 import { CatchMeUp, CompanyWebsite, DealHealth, PublicRecords, Suggestions } from "../components/Intel";
-import { Button, Card, cx, Dialog, EmptyState, Field, Input, openRowLink, QueryError, ROW_LINK, Skeleton, SkeletonCard, Textarea, TypeToConfirm, useConfirm, useToast } from "../components/ui";
+import { Badge, Button, Card, cx, Dialog, EmptyState, Field, Input, openRowLink, QueryError, ROW_LINK, Select, Skeleton, SkeletonCard, Textarea, TypeToConfirm, useConfirm, useToast } from "../components/ui";
 import { api, ApiError, type FieldDef, type Rec } from "../lib/api";
 import { date, initials, money, personName, recordTitle, relative, TYPE_LABEL } from "../lib/format";
-import { invalidateConfig, invalidateRecords, useFields, useMembers, useObjects, usePipelines } from "../lib/hooks";
+import { invalidateConfig, invalidateRecords, useFeatures, useFields, useMe, useMembers, useObjects, usePipelines } from "../lib/hooks";
 import { type FullRecord, recordQuery } from "../lib/queries";
 import { StageBadge } from "./Deals";
 import { TaskRow } from "./Tasks";
@@ -131,7 +133,15 @@ export function RecordPage() {
           </div>
         </header>
         {type === "people" && canEdit && Boolean(r.email) && (
-          <SendEmail key={id} wid={wid} personId={id} to={String(r.email)} firstName={r.first_name ? String(r.first_name) : ""} />
+          <SendEmail
+            key={id}
+            wid={wid}
+            personId={id}
+            to={String(r.email)}
+            firstName={r.first_name ? String(r.first_name) : ""}
+            lastName={r.last_name ? String(r.last_name) : ""}
+            companyName={r.company_name ? String(r.company_name) : ""}
+          />
         )}
 
         {type === "deals" && <DealHealth deal={r} />}
@@ -211,7 +221,9 @@ export function RecordPage() {
 
         {type === "companies" && <CompanyWebsite company={r} />}
         {type === "companies" && <PublicRecords company={r} />}
+        {type === "deals" && <DealContactsCard wid={wid} dealId={id} items={r.related.contacts ?? []} canEdit={canEdit} />}
         {type === "deals" && <DealQuotes wid={wid} deal={r} items={r.related.quotes ?? []} />}
+        <AttachmentsCard wid={wid} type={type} id={id} items={r.related.attachments ?? []} canEdit={canEdit} />
 
         {r.related.people && (
           <RelatedList title="People" wid={wid} type="people" items={r.related.people} label={(p) => personName(p)} sub={(p) => (p.title as string) ?? ""}
@@ -421,14 +433,206 @@ function RelatedList({
   );
 }
 
-function SendEmail({ wid, personId, to, firstName }: { wid: string; personId: string; to: string; firstName: string }) {
+const CONTACT_ROLES = ["Champion", "Decision Maker", "Technical", "Finance", "Influencer", "Legal"] as const;
+
+function DealContactsCard({ wid, dealId, items, canEdit }: { wid: string; dealId: string; items: Rec[]; canEdit: boolean }) {
   const qc = useQueryClient();
   const toast = useToast();
+  const [adding, setAdding] = useState(false);
+  const [personId, setPersonId] = useState<string | null>(null);
+  const [role, setRole] = useState("Champion");
+
+  const add = useMutation({
+    mutationFn: () => api(`/w/${wid}/deals/${dealId}/contacts`, { body: { person_id: personId, role: role.trim() } }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["w", wid, "deals", dealId] });
+      setPersonId(null);
+      setAdding(false);
+      toast({ message: "Contact added to buying committee", tone: "info" });
+    },
+    onError: (e) => toast({ message: e.message, tone: "error" }),
+  });
+
+  const remove = useMutation({
+    mutationFn: (pid: string) => api(`/w/${wid}/deals/${dealId}/contacts/${pid}`, { method: "DELETE" }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["w", wid, "deals", dealId] }),
+    onError: (e) => toast({ message: e.message, tone: "error" }),
+  });
+
+  return (
+    <Card
+      title={`Buying committee (${items.length})`}
+      actions={canEdit && <Button size="sm" onClick={() => setAdding((v) => !v)}>{adding ? "Close" : "Add"}</Button>}
+    >
+      {adding && canEdit && (
+        <div className="mb-3 space-y-2 rounded-md border border-border bg-surface p-2.5">
+          <RecordPicker wid={wid} type="people" value={personId} onChange={setPersonId} />
+          <div className="flex items-center gap-2">
+            <Select aria-label="Buying role" className="h-8 flex-1 text-xs" value={role} onChange={(e) => setRole(e.target.value)}>
+              {CONTACT_ROLES.map((r) => (
+                <option key={r} value={r}>
+                  {r}
+                </option>
+              ))}
+            </Select>
+            <Button size="sm" variant="primary" disabled={!personId} loading={add.isPending} onClick={() => add.mutate()}>
+              Save
+            </Button>
+          </div>
+        </div>
+      )}
+      {items.length === 0 ? (
+        <p className="text-sm text-muted">Add champions, technical evaluators, or finance approvers involved in this deal.</p>
+      ) : (
+        <ul className="space-y-2">
+          {items.map((c) => (
+            <li key={c.id} className="flex items-start justify-between gap-2 text-sm">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Link to="/w/$wid/$type/$id" params={{ wid, type: "people", id: c.id }} className="font-medium hover:underline">
+                    {personName(c)}
+                  </Link>
+                  {Boolean(c.role) && <Badge>{String(c.role)}</Badge>}
+                </div>
+                {(Boolean(c.title) || Boolean(c.email)) && (
+                  <p className="truncate text-xs text-muted">{[c.title, c.email].filter(Boolean).join(" · ")}</p>
+                )}
+              </div>
+              {canEdit && (
+                <button
+                  type="button"
+                  aria-label={`Remove ${personName(c)}`}
+                  className="shrink-0 text-xs text-muted hover:text-danger"
+                  onClick={() => remove.mutate(c.id)}
+                >
+                  ✕
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </Card>
+  );
+}
+
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function AttachmentsCard({ wid, type, id, items, canEdit }: { wid: string; type: RecordType; id: string; items: Rec[]; canEdit: boolean }) {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  const upload = useMutation({
+    mutationFn: async (file: File) => {
+      if (file.size > 10 * 1024 * 1024) throw new Error("File exceeds the 10 MB limit");
+      const form = new FormData();
+      form.append("file", file);
+      const res = await fetch(`/api/w/${wid}/${type}/${id}/attachments`, { method: "POST", body: form, credentials: "same-origin" });
+      if (!res.ok) {
+        const d = await res.json().catch(() => null);
+        throw new Error(d?.detail ?? `Upload failed (${res.status})`);
+      }
+      return res.json();
+    },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["w", wid, type, id] });
+      toast({ message: "File attached", tone: "info" });
+    },
+    onError: (e) => toast({ message: e.message, tone: "error" }),
+  });
+
+  const remove = useMutation({
+    mutationFn: (aid: string) => api(`/w/${wid}/attachments/${aid}`, { method: "DELETE" }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["w", wid, type, id] });
+      toast({ message: "File removed", tone: "info" });
+    },
+    onError: (e) => toast({ message: e.message, tone: "error" }),
+  });
+
+  return (
+    <Card
+      title={`Files (${items.length})`}
+      actions={
+        canEdit && (
+          <>
+            <input
+              ref={inputRef}
+              type="file"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) upload.mutate(file);
+                e.target.value = "";
+              }}
+            />
+            <Button size="sm" loading={upload.isPending} onClick={() => inputRef.current?.click()}>
+              Upload
+            </Button>
+          </>
+        )
+      }
+    >
+      {items.length === 0 ? (
+        <p className="text-sm text-muted">Attach proposals, contracts, or notes (up to 10 MB).</p>
+      ) : (
+        <ul className="space-y-2 text-sm">
+          {items.map((a) => (
+            <li key={a.id} className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <a href={`/api/w/${wid}/attachments/${a.id}`} className="block truncate font-medium text-accent hover:underline">
+                  {String(a.filename)}
+                </a>
+                <p className="text-xs text-muted">{formatBytes(Number(a.size_bytes ?? 0))}</p>
+              </div>
+              {canEdit && (
+                <button
+                  type="button"
+                  aria-label={`Delete ${a.filename}`}
+                  className="shrink-0 text-xs text-muted hover:text-danger"
+                  onClick={() => remove.mutate(a.id)}
+                >
+                  ✕
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </Card>
+  );
+}
+
+function SendEmail({
+  wid,
+  personId,
+  to,
+  firstName,
+  lastName,
+  companyName,
+}: {
+  wid: string;
+  personId: string;
+  to: string;
+  firstName: string;
+  lastName: string;
+  companyName: string;
+}) {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const me = useMe();
+  const features = useFeatures(wid);
   const [open, setOpen] = useState(false);
   const [subject, setSubject] = useState("");
   const greeting = `Hi${firstName ? ` ${firstName}` : ""},\n\n`;
   const [body, setBody] = useState(greeting);
   const [edited, setEdited] = useState(false);
+  const [selectedTpl, setSelectedTpl] = useState("");
   useEffect(() => {
     if (!edited) setBody(greeting);
   }, [greeting, edited]);
@@ -438,6 +642,22 @@ function SendEmail({ wid, personId, to, firstName }: { wid: string; personId: st
     enabled: open,
     staleTime: 60_000,
   });
+  const templates = useQuery({
+    queryKey: ["w", wid, "email-templates"],
+    queryFn: () => api<{ items: { id: string; name: string; subject: string; body: string }[] }>(`/w/${wid}/email-templates`).then((r) => r.items),
+    enabled: open,
+    staleTime: 60_000,
+  });
+  const aiDraft = useMutation({
+    mutationFn: () => api<{ subject: string; body: string }>(`/w/${wid}/people/${personId}/draft-followup`, { body: {} }),
+    onSuccess: (d) => {
+      setSubject(d.subject);
+      setBody(d.body);
+      setEdited(true);
+      toast({ message: "Follow-up drafted", tone: "info" });
+    },
+    onError: (e) => toast({ message: e.message, tone: "error" }),
+  });
   const send = useMutation({
     mutationFn: () => api(`/w/${wid}/emails`, { body: { person_id: personId, subject, body } }),
     onSuccess: () => {
@@ -445,10 +665,25 @@ function SendEmail({ wid, personId, to, firstName }: { wid: string; personId: st
       setSubject("");
       setBody(greeting);
       setEdited(false);
+      setSelectedTpl("");
       invalidateRecords(qc, wid);
       toast({ message: "Email sent and logged", tone: "info" });
     },
   });
+  const applyTemplate = (tid: string) => {
+    setSelectedTpl(tid);
+    const tpl = templates.data?.find((t) => t.id === tid);
+    if (!tpl) return;
+    const vars = {
+      first_name: firstName,
+      last_name: lastName,
+      company: companyName,
+      sender_name: me.data?.user.name ?? me.data?.user.email ?? "",
+    };
+    setSubject(renderEmailTemplate(tpl.subject, vars));
+    setBody(renderEmailTemplate(tpl.body, vars));
+    setEdited(true);
+  };
   const replyHint = emailSettings.data?.capture_replies
     ? "Sent as plain text. Customer replies are logged to their timeline and forwarded to your inbox."
     : "Sent as plain text. Replies go to your own inbox. BCC your workspace address on replies to log them.";
@@ -465,6 +700,28 @@ function SendEmail({ wid, personId, to, firstName }: { wid: string; personId: st
             if (!send.isPending && subject.trim() && body.trim()) send.mutate();
           }}
         >
+          <div className="flex flex-wrap items-center gap-2">
+            {(templates.data?.length ?? 0) > 0 && (
+              <Select
+                aria-label="Apply email template"
+                className="h-8 flex-1 text-xs"
+                value={selectedTpl}
+                onChange={(e) => applyTemplate(e.target.value)}
+              >
+                <option value="">Insert template…</option>
+                {templates.data!.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name}
+                  </option>
+                ))}
+              </Select>
+            )}
+            {features.data?.ai && (
+              <Button size="sm" type="button" loading={aiDraft.isPending} onClick={() => aiDraft.mutate()}>
+                ✦ Draft with AI
+              </Button>
+            )}
+          </div>
           <Field label="Subject">{(p) => <Input {...p} autoFocus autoComplete="off" maxLength={200} value={subject} onChange={(e) => setSubject(e.target.value)} />}</Field>
           <Field label="Message" hint={replyHint}>
             {(p) => (

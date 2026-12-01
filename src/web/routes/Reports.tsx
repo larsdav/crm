@@ -15,6 +15,7 @@ import { BarChart } from "../components/BarChart";
 import { useWorkspace } from "../components/Shell";
 import { Badge, Button, Card, cx, EmptyState, Field, Input, QueryError, Select, Skeleton, useConfirm, useToast } from "../components/ui";
 import { api, ApiError } from "../lib/api";
+import { downloadCsv } from "../lib/exportCsv";
 import { money } from "../lib/format";
 import { MoneyInput } from "../components/MoneyInput";
 import { useDebounced, useFeatures, useMembers } from "../lib/hooks";
@@ -221,7 +222,30 @@ export function ReportsPage() {
 
         <Card
           title={<span className="text-sm font-normal text-muted">{obj && !waitingForSaved ? describeSpec(ready, catalog, memberName) : catalogQ.isLoading || waitingForSaved ? "Loading…" : "Pick what to report on"}</span>}
-          actions={updating && obj && !waitingForSaved && <span className="shrink-0 text-xs text-muted">Updating…</span>}
+          actions={
+            <div className="flex shrink-0 items-center gap-2">
+              {updating && obj && !waitingForSaved && <span className="text-xs text-muted">Updating…</span>}
+              {result.data && !waitingForSaved && (
+                <Button
+                  size="sm"
+                  onClick={() => {
+                    const r = result.data!;
+                    const rows = r.rows.length
+                      ? r.rows.map((row) => [
+                          labelText(row.label, r.label_type, runSpec, memberName),
+                          r.value_type === "money" ? (row.value / 100).toFixed(2) : row.value,
+                          row.count,
+                        ])
+                      : [["Total", r.value_type === "money" ? (r.total.value / 100).toFixed(2) : r.total.value, r.total.count]];
+                    const slug = (name || "report").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "report";
+                    downloadCsv(`${slug}-${new Date().toISOString().slice(0, 10)}.csv`, ["Group", "Value", "Count"], rows);
+                  }}
+                >
+                  Export CSV
+                </Button>
+              )}
+            </div>
+          }
         >
           {catalogQ.error ? (
             <p className="text-sm text-muted">Report settings didn't load, so there's nothing to run yet.</p>

@@ -1,9 +1,9 @@
-import { useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, Navigate, Outlet, useNavigate, useParams } from "@tanstack/react-router";
 import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { Role } from "../lib/api";
 import { api, ApiError } from "../lib/api";
-import { useFeatures, useHotkey, useLiveUpdates, useMe, useObjects } from "../lib/hooks";
+import { invalidateRecords, useFeatures, useHotkey, useLiveUpdates, useMe, useObjects } from "../lib/hooks";
 import { clearOfflineData, useOnline } from "../lib/offline";
 import { LoadingOrOffline } from "../routes/Home";
 import { CreateDialog, type CreateType } from "./RecordForms";
@@ -85,6 +85,22 @@ export function Shell() {
   const objects = useObjects(wid);
   // Warm the feature flags once per workspace so AI panels don't pop in after their page has rendered.
   useFeatures(wid);
+  const sampleQ = useQuery({
+    queryKey: ["w", wid, "sample-data"],
+    queryFn: () => api<{ has_sample_data: boolean }>(`/w/${wid}/sample-data`),
+    enabled: Boolean(ws),
+    staleTime: 60_000,
+  });
+  const [bannerDismissed, setBannerDismissed] = useState(false);
+  const clearSample = useMutation({
+    mutationFn: () => api<{ removed: number }>(`/w/${wid}/sample-data`, { method: "DELETE" }),
+    onSuccess: (r) => {
+      qc.invalidateQueries({ queryKey: ["w", wid, "sample-data"] });
+      invalidateRecords(qc, wid);
+      toast({ message: `Cleared ${r.removed} sample records`, tone: "info" });
+    },
+    onError: (e) => toast({ message: e.message, tone: "error" }),
+  });
   useEffect(() => {
     try {
       localStorage.setItem("last-workspace", wid);
@@ -251,9 +267,14 @@ export function Shell() {
             <p className="truncate" title={me.data!.user.email}>
               {me.data!.user.name ?? me.data!.user.email}
             </p>
-            <button type="button" onClick={logout} className="-mx-1 mt-1 rounded px-1 py-1 underline hover:text-fg">
-              Sign out
-            </button>
+            <div className="mt-1 flex items-center justify-between gap-2">
+              <button type="button" onClick={logout} className="-mx-1 rounded px-1 py-1 underline hover:text-fg">
+                Sign out
+              </button>
+              <Link to="/" search={{ landing: "1" }} className="text-[11px] text-muted hover:text-fg">
+                Clearline
+              </Link>
+            </div>
           </div>
         </aside>
         {navOpen && <div className="fixed inset-0 z-20 bg-black/30 md:hidden" onClick={closeNav} aria-hidden />}
@@ -271,6 +292,19 @@ export function Shell() {
           {!online && (
             <div role="status" className="border-b border-border bg-surface-2 px-4 py-2 text-sm">
               You're offline. Showing data saved on this device; changes will be sent when you reconnect (keep this tab open).
+            </div>
+          )}
+          {sampleQ.data?.has_sample_data && !bannerDismissed && (
+            <div role="status" className="flex flex-wrap items-center gap-2 border-b border-accent/25 bg-accent-soft/50 px-4 py-2 text-xs">
+              <span>Exploring with sample companies, deals, quotes &amp; tasks.</span>
+              {ctx.isAdmin && (
+                <Button size="sm" loading={clearSample.isPending} onClick={() => clearSample.mutate()}>
+                  Clear sample data
+                </Button>
+              )}
+              <button type="button" className="ml-auto text-muted hover:text-fg" onClick={() => setBannerDismissed(true)} aria-label="Dismiss banner">
+                ✕
+              </button>
             </div>
           )}
           <main id="main" className="min-h-0 flex-1 overflow-auto">

@@ -66,6 +66,16 @@ quotes.post("/quotes/:id/duplicate", async (c) => {
   requireRole(c, "member");
   return c.json(await stub(c).duplicateQuote(idParam(c), actor(c)), 201);
 });
+quotes.post("/quotes/:id/share", async (c) => {
+  requireRole(c, "member");
+  const { token, quote } = await stub(c).enableQuoteShare(idParam(c), actor(c));
+  const wid = c.get("membership").workspace_id;
+  return c.json({ token, url: `${c.env.APP_URL}/q/${wid}/${token}`, quote });
+});
+quotes.delete("/quotes/:id/share", async (c) => {
+  requireRole(c, "member");
+  return c.json(await stub(c).disableQuoteShare(idParam(c), actor(c)));
+});
 quotes.delete("/quotes/:id", async (c) => {
   requireRole(c, "member");
   const key = await stub(c).deleteQuote(idParam(c), actor(c));

@@ -6,7 +6,7 @@ import { type FormEvent, useEffect, useMemo, useState } from "react";
 import "../lib/zod-jitless";
 import { computeTotals, formatPct, formatQty, type QuoteStatus } from "../../shared/quotes";
 import { useWorkspace } from "../components/Shell";
-import { Badge, Button, Card, Dialog, EmptyState, Field, Input, QueryError, Select, Skeleton, SkeletonCard, Textarea, useConfirm, useToast } from "../components/ui";
+import { Badge, Button, Card, Dialog, EmptyState, Field, Input, QueryError, Select, Skeleton, SkeletonCard, Textarea, useConfirm, useCopy, useToast } from "../components/ui";
 import { api, ApiError } from "../lib/api";
 import { STATUS_LABEL, STATUS_TONE } from "./DealQuotes";
 import { date, money } from "../lib/format";
@@ -48,6 +48,11 @@ interface QuoteFull {
   total_minor: number;
   sent_at: number | null;
   sent_to: string | null;
+  decided_at?: number | null;
+  share_enabled?: number | boolean;
+  accepted_by_name?: string | null;
+  accepted_by_email?: string | null;
+  accepted_note?: string | null;
   version: number;
   lines: (Line & { id: string; total_minor: number })[];
 }
@@ -108,6 +113,7 @@ export function QuotePage() {
   const { canEdit } = useWorkspace();
   const qc = useQueryClient();
   const toast = useToast();
+  const copy = useCopy();
   const confirm = useConfirm();
   const navigate = useNavigate();
   const key = ["w", wid, "quote", qid];
@@ -116,11 +122,13 @@ export function QuotePage() {
   const [draft, setDraft] = useState<Draft | null>(null);
   const [dirty, setDirty] = useState(false);
   const [sending, setSending] = useState(false);
+  const [shareUrl, setShareUrl] = useState<string | null>(null);
 
   // Reset draft when switching quotes so unsaved edits never leak across routes.
   useEffect(() => {
     setDraft(null);
     setDirty(false);
+    setShareUrl(null);
   }, [wid, qid]);
 
   // Load (or reload after a save) unless the user has unsaved edits.
@@ -198,6 +206,24 @@ export function QuotePage() {
     onSuccess: () => {
       invalidateRecords(qc, wid);
       navigate({ to: "/w/$wid/$type/$id", params: { wid, type: "deals", id: q.data!.deal_id } });
+    },
+    onError: (e) => toast({ message: e.message, tone: "error" }),
+  });
+  const enableShare = useMutation({
+    mutationFn: () => api<{ url: string; quote: QuoteFull }>(`/w/${wid}/quotes/${qid}/share`, { method: "POST" }),
+    onSuccess: (res) => {
+      qc.setQueryData(key, res.quote);
+      setShareUrl(res.url);
+      copy(res.url, "Public quote link copied");
+    },
+    onError: (e) => toast({ message: e.message, tone: "error" }),
+  });
+  const disableShare = useMutation({
+    mutationFn: () => api<QuoteFull>(`/w/${wid}/quotes/${qid}/share`, { method: "DELETE" }),
+    onSuccess: (data) => {
+      qc.setQueryData(key, data);
+      setShareUrl(null);
+      toast({ message: "Share link disabled", tone: "info" });
     },
     onError: (e) => toast({ message: e.message, tone: "error" }),
   });
@@ -353,6 +379,51 @@ export function QuotePage() {
               {quote.bill_to.person_email && <span className="block text-muted">{quote.bill_to.person_email}</span>}
             </p>
             {quote.status === "draft" && <p className="mt-2 text-xs text-muted">Taken from the deal's company and contact when you save or send.</p>}
+          </Card>
+          <Card title="Online acceptance">
+            {quote.accepted_by_name && (
+              <div className="mb-3 rounded-md border border-border bg-surface p-2.5 text-xs">
+                <div className="font-medium text-fg">
+                  {quote.status === "accepted" ? "Accepted" : "Declined"} online by {quote.accepted_by_name}
+                </div>
+                {quote.accepted_by_email && <div className="text-muted">{quote.accepted_by_email}</div>}
+                {quote.decided_at && <div className="text-muted">{date(quote.decided_at)}</div>}
+                {quote.accepted_note && <p className="mt-1 italic text-muted">&ldquo;{quote.accepted_note}&rdquo;</p>}
+              </div>
+            )}
+            <p className="mb-2.5 text-xs text-muted">
+              Share a live link so your buyer can view and accept or decline this quote online.
+            </p>
+            {shareUrl && (
+              <div className="mb-2.5 space-y-1.5">
+                <Input readOnly value={shareUrl} aria-label="Public quote link" className="h-8 text-xs" onFocus={(e) => e.target.select()} />
+                <div className="flex gap-1.5">
+                  <Button size="sm" onClick={() => copy(shareUrl, "Link copied")}>
+                    Copy link
+                  </Button>
+                  <a
+                    href={shareUrl}
+                    target="_blank"
+                    rel="noopener"
+                    className="inline-flex h-8 items-center rounded-md border border-border bg-surface px-2.5 text-xs font-medium hover:bg-surface-2"
+                  >
+                    Open ↗
+                  </a>
+                </div>
+              </div>
+            )}
+            {canEdit && (
+              <div className="flex flex-wrap gap-1.5">
+                <Button size="sm" loading={enableShare.isPending} disabled={dirty} onClick={() => enableShare.mutate()}>
+                  {quote.share_enabled ? "New share link" : "Create share link"}
+                </Button>
+                {Boolean(quote.share_enabled) && (
+                  <Button size="sm" variant="ghost" className="text-danger" loading={disableShare.isPending} onClick={() => disableShare.mutate()}>
+                    Disable
+                  </Button>
+                )}
+              </div>
+            )}
           </Card>
         </div>
       </div>

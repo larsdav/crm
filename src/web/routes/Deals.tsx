@@ -17,12 +17,15 @@ import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { defaultRangeExtractor, type Range, useVirtualizer } from "@tanstack/react-virtual";
 import { memo, useCallback, useMemo, useRef, useState } from "react";
 import { type Column, RecordTable } from "../components/RecordTable";
+import { BulkBar, FilterBar, type FilterFieldOption, type SavedView, SavedViewsBar } from "../components/ListControls";
 import { useWorkspace } from "../components/Shell";
 import { Badge, Button, cx, EmptyState, QueryError, Select, Skeleton, useToast } from "../components/ui";
 import { api, type Page, type Rec, type Stage } from "../lib/api";
+import { downloadCsv } from "../lib/exportCsv";
 import { date, money, relative } from "../lib/format";
-import { invalidateRecords, usePipelines } from "../lib/hooks";
+import { invalidateRecords, useFields, usePipelines } from "../lib/hooks";
 import { BOARD_LIMIT, boardQuery } from "../lib/queries";
+import type { ListFilter } from "../../shared/extras";
 import { dealSignals } from "../../shared/health";
 import { ListHeader, useDebouncedState } from "./ListPage";
 
@@ -105,8 +108,72 @@ export function DealsPage() {
   );
 }
 
+const DEAL_FILTER_FIELDS: FilterFieldOption[] = [
+  { key: "name", label: "Deal name" },
+  { key: "company_name", label: "Company" },
+  { key: "stage_kind", label: "Status (open/won/lost)" },
+  { key: "currency", label: "Currency" },
+  { key: "close_date", label: "Close date", kind: "date" },
+];
+
 function DealsTable({ wid, pipelineId, q }: { wid: string; pipelineId: string; q: string }) {
+  const { canEdit } = useWorkspace();
+  const fields = useFields(wid);
   const [sort, setSort] = useState("updated_desc");
+  const [filters, setFilters] = useState<ListFilter[]>([]);
+  const [activeView, setActiveView] = useState<string | null>(null);
+  const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const rowsRef = useRef<Rec[]>([]);
+
+  const filterFields = useMemo<FilterFieldOption[]>(
+    () => [
+      ...DEAL_FILTER_FIELDS,
+      ...(fields.data ?? [])
+        .filter((f) => f.object_type === "deals")
+        .map((f) => ({ key: `custom.${f.key}`, label: f.label, kind: (f.type === "number" ? "num" : f.type === "date" ? "date" : "text") as "text" | "num" | "date" })),
+    ],
+    [fields.data],
+  );
+  const toggleRow = useCallback((id: string) => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+  const toggleAll = useCallback((ids: string[]) => setSelected(new Set(ids)), []);
+  const onRows = useCallback((rows: Rec[]) => {
+    rowsRef.current = rows;
+  }, []);
+
+  const applyView = (v: SavedView) => {
+    setActiveView(v.id);
+    setSort(v.config.sort ?? "updated_desc");
+    setFilters(v.config.filters ?? []);
+    setSelected(new Set());
+  };
+  const resetView = () => {
+    setActiveView(null);
+    setSort("updated_desc");
+    setFilters([]);
+    setSelected(new Set());
+  };
+
+  const exportCsv = () => {
+    const headers = ["Deal", "Stage", "Status", "Amount", "Currency", "Company", "Close date"];
+    const data = rowsRef.current.map((r) => [
+      r.name ?? "",
+      r.stage_name ?? "",
+      r.stage_kind ?? "",
+      typeof r.amount_minor === "number" ? (r.amount_minor / 100).toFixed(2) : "",
+      r.currency ?? "USD",
+      r.company_name ?? "",
+      r.close_date ?? "",
+    ]);
+    downloadCsv(`deals-${new Date().toISOString().slice(0, 10)}.csv`, headers, data);
+  };
+
   const columns: Column[] = [
     { key: "name", label: "Deal", width: "minmax(180px,2fr)", render: (r) => String(r.name) },
     { key: "stage", label: "Stage", width: "minmax(110px,1fr)", render: (r) => <StageBadge kind={r.stage_kind as string} name={r.stage_name as string} /> },
@@ -117,21 +184,44 @@ function DealsTable({ wid, pipelineId, q }: { wid: string; pipelineId: string; q
   ];
   return (
     <div className="flex h-full flex-col">
-      <div className="flex justify-end border-b border-border px-4 py-2">
+      <div className="flex flex-wrap items-center justify-end gap-2 border-b border-border px-4 py-2">
+        <Button size="sm" onClick={exportCsv}>
+          Export CSV
+        </Button>
         <Select aria-label="Sort" value={sort} onChange={(e) => setSort(e.target.value)} className="w-44">
           <option value="updated_desc">Recently updated</option>
           <option value="close_date_asc">Close date</option>
           <option value="name_asc">Name A–Z</option>
         </Select>
       </div>
+      <SavedViewsBar
+        wid={wid}
+        type="deals"
+        activeId={activeView}
+        currentConfig={{ pipeline_id: pipelineId, sort: sort as "updated_desc", filters }}
+        onSelect={applyView}
+        onReset={resetView}
+      />
+      <FilterBar fields={filterFields} filters={filters} onChange={setFilters} />
+      {canEdit && <BulkBar wid={wid} type="deals" selected={selected} onClear={() => setSelected(new Set())} />}
       <div className="min-h-0 flex-1">
         <RecordTable
           wid={wid}
           type="deals"
-          params={{ pipeline_id: pipelineId, q: q || undefined, sort }}
+          params={{
+            pipeline_id: pipelineId,
+            q: q || undefined,
+            sort,
+            filters: filters.length ? JSON.stringify(filters) : undefined,
+          }}
           columns={columns}
+          selectable={canEdit}
+          selected={selected}
+          onToggle={toggleRow}
+          onToggleAll={toggleAll}
+          onRows={onRows}
           linkTo={(r) => ({ type: "deals", id: r.id })}
-          empty={<EmptyState title={q ? "No matches" : "No deals in this pipeline"} />}
+          empty={<EmptyState title={q || filters.length ? "No matches" : "No deals in this pipeline"} />}
         />
       </div>
     </div>

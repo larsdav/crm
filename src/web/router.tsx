@@ -17,7 +17,7 @@ import {
   todayQuery,
   warm,
 } from "./lib/queries";
-import { Home } from "./routes/Home";
+import { AppLauncher, Home } from "./routes/Home";
 
 const root = createRootRouteWithContext<{ queryClient: QueryClient }>()({ component: Outlet });
 
@@ -27,7 +27,25 @@ const root = createRootRouteWithContext<{ queryClient: QueryClient }>()({ compon
  * so the data is usually there, or on its way, by the time the page renders.
  */
 
-const home = createRoute({ getParentRoute: () => root, path: "/", component: Home });
+const home = createRoute({
+  getParentRoute: () => root,
+  path: "/",
+  validateSearch: (s: Record<string, unknown>): { landing?: "1" } => ({
+    landing: s.landing === "1" || s.landing === 1 ? "1" : undefined,
+  }),
+  component: Home,
+});
+const appLauncher = createRoute({ getParentRoute: () => root, path: "/app", component: AppLauncher });
+const publicQuote = createRoute({
+  getParentRoute: () => root,
+  path: "/q/$wid/$token",
+  component: lazyRouteComponent(() => import("./routes/PublicQuote"), "PublicQuotePage"),
+});
+const publicForm = createRoute({
+  getParentRoute: () => root,
+  path: "/f/$wid/$token",
+  component: lazyRouteComponent(() => import("./routes/PublicForm"), "PublicFormPage"),
+});
 // Sign-in pages (and the passkey library they use) load on demand: signed-in users never need them.
 const login = createRoute({
   getParentRoute: () => root,
@@ -157,6 +175,9 @@ const record = createRoute({
 
 const routeTree = root.addChildren([
   home,
+  appLauncher,
+  publicQuote,
+  publicForm,
   login,
   verify,
   invite,

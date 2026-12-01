@@ -411,4 +411,85 @@ export const TENANT_MIGRATIONS: string[] = [
   /* 13: public records linked to a company (SEC, IRS nonprofit, SAM.gov), keyed by source */ `
   ALTER TABLE companies ADD COLUMN public_records TEXT;
   `,
+  /* 14: saved views, email templates, public quote links, web-to-lead forms, deal contacts, attachments, calendar tokens */ `
+  CREATE TABLE saved_views (
+    id TEXT PRIMARY KEY,
+    object_type TEXT NOT NULL CHECK (object_type IN ('people', 'companies', 'deals', 'tasks', 'records')),
+    object_id TEXT,
+    name TEXT NOT NULL,
+    config TEXT NOT NULL DEFAULT '{}',
+    shared INTEGER NOT NULL DEFAULT 1,
+    created_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE INDEX saved_views_object ON saved_views(object_type, object_id);
+
+  CREATE TABLE email_templates (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE lead_forms (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    token_preview TEXT NOT NULL,
+    heading TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    submit_label TEXT NOT NULL DEFAULT 'Send message',
+    success_message TEXT NOT NULL DEFAULT 'Thanks! We''ll be in touch shortly.',
+    fields TEXT NOT NULL DEFAULT '[]',
+    create_deal INTEGER NOT NULL DEFAULT 1,
+    pipeline_id TEXT,
+    stage_id TEXT,
+    owner_id TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    submissions INTEGER NOT NULL DEFAULT 0,
+    created_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE deal_people (
+    deal_id TEXT NOT NULL REFERENCES deals(id) ON DELETE CASCADE,
+    person_id TEXT NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+    role TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (deal_id, person_id)
+  ) WITHOUT ROWID;
+  CREATE INDEX deal_people_person ON deal_people(person_id);
+
+  CREATE TABLE attachments (
+    id TEXT PRIMARY KEY,
+    object_type TEXT NOT NULL CHECK (object_type IN ('people', 'companies', 'deals', 'records')),
+    object_id TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    content_type TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    r2_key TEXT NOT NULL,
+    uploaded_by TEXT,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX attachments_object ON attachments(object_type, object_id, created_at DESC);
+
+  CREATE TABLE calendar_tokens (
+    user_id TEXT PRIMARY KEY,
+    token_hash TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL
+  );
+
+  ALTER TABLE quotes ADD COLUMN share_token_hash TEXT;
+  ALTER TABLE quotes ADD COLUMN share_enabled INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE quotes ADD COLUMN accepted_by_name TEXT;
+  ALTER TABLE quotes ADD COLUMN accepted_by_email TEXT;
+  ALTER TABLE quotes ADD COLUMN accepted_note TEXT;
+  ALTER TABLE quotes ADD COLUMN accepted_ip TEXT;
+  CREATE UNIQUE INDEX quotes_share_token ON quotes(share_token_hash) WHERE share_token_hash IS NOT NULL;
+  `,
 ];

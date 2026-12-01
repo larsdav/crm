@@ -22,7 +22,7 @@ import type {
   Page,
 } from "../../shared/schema";
 import { AppError } from "../lib/errors";
-import { DAY, randomToken, ulid } from "../lib/util";
+import { DAY, randomToken, sha256, ulid } from "../lib/util";
 import type { QueueMessage, WebhookEvent } from "../queue";
 import { aiEnabled } from "../ai";
 import { TENANT_MIGRATIONS } from "./tenant-schema";
@@ -32,6 +32,14 @@ import { isReservedDomain } from "../enrich";
 import { batchesBySize, fitWebhookEvent } from "../lib/batch";
 import { computeTotals, type ProductInput, type QuoteInput, type QuoteSettings, type QuoteStatus, quotePatch, quoteSettingsInput } from "../../shared/quotes";
 import { MAX_OBJECT_DEFS, type objectDefPatch } from "../../shared/schema";
+import {
+  DEFAULT_FORM_FIELDS,
+  type emailTemplateInput,
+  type leadFormInput,
+  type leadFormPatch,
+  type savedViewInput,
+  type savedViewPatch,
+} from "../../shared/extras";
 import type { z } from "zod";
 
 type Row = Record<string, SqlStorageValue>;
@@ -59,6 +67,11 @@ export const EXPORT_TABLES: Record<string, string[]> = {
   products: ["id"],
   quotes: ["id"],
   quote_lines: ["id"],
+  saved_views: ["id"],
+  email_templates: ["id"],
+  deal_people: ["deal_id", "person_id"],
+  attachments: ["id"],
+  lead_forms: ["id"],
   events: ["seq"],
 };
 
@@ -96,6 +109,7 @@ const SELECT: Record<ObjectType, string> = {
           c.name AS company_name, p.first_name || coalesce(' ' || p.last_name, '') AS person_name,
           (SELECT count(*) FROM tasks k WHERE k.related_type = 'deals' AND k.related_id = t.id AND k.done_at IS NULL AND k.deleted_at IS NULL) AS open_tasks,
           (SELECT count(*) FROM (SELECT t.person_id AS pid WHERE t.person_id IS NOT NULL
+             UNION SELECT dp.person_id FROM deal_people dp WHERE dp.deal_id = t.id
              UNION SELECT l2.object_id FROM activity_links l JOIN activity_links l2 ON l2.activity_id = l.activity_id AND l2.object_type = 'people'
              WHERE l.object_type = 'deals' AND l.object_id = t.id)) AS contact_count
           FROM deals t JOIN stages s ON s.id = t.stage_id
@@ -221,6 +235,9 @@ export class WorkspaceDO extends DurableObject<Env> {
       if (q.status === "open" || !q.status) where.push("t.done_at IS NULL");
       if (q.status === "done") where.push("t.done_at IS NOT NULL");
     }
+    if (q.filters?.length) {
+      applyListFilters(type, q.filters, where, args);
+    }
 
     const sortKey = q.sort ?? (type === "tasks" ? "due_asc" : "updated_desc");
     const sort = SORTS[sortKey];
@@ -257,7 +274,11 @@ export class WorkspaceDO extends DurableObject<Env> {
     const record = parseRow(row);
     const related: Values = {};
     if (type === "people") {
-      related.deals = this.rows(`${SELECT.deals} WHERE t.person_id = ? AND t.deleted_at IS NULL ORDER BY t.updated_at DESC LIMIT 50`, id);
+      related.deals = this.rows(
+        `${SELECT.deals} WHERE (t.person_id = ? OR EXISTS (SELECT 1 FROM deal_people dp WHERE dp.deal_id = t.id AND dp.person_id = ?)) AND t.deleted_at IS NULL ORDER BY t.updated_at DESC LIMIT 50`,
+        id,
+        id,
+      );
     }
     if (type === "companies") {
       related.people = this.rows(`${SELECT.people} WHERE t.company_id = ? AND t.deleted_at IS NULL ORDER BY t.updated_at DESC LIMIT 100`, id);
@@ -275,10 +296,21 @@ export class WorkspaceDO extends DurableObject<Env> {
         `SELECT id, number, title, status, currency, total_minor, valid_until, sent_at, updated_at FROM quotes WHERE deal_id = ? AND deleted_at IS NULL ORDER BY number DESC`,
         id,
       );
+      related.contacts = this.rows(
+        `SELECT dp.person_id AS id, dp.role, p.first_name, p.last_name, p.email, p.title, c.name AS company_name
+         FROM deal_people dp JOIN people p ON p.id = dp.person_id LEFT JOIN companies c ON c.id = p.company_id
+         WHERE dp.deal_id = ? AND p.deleted_at IS NULL ORDER BY dp.created_at ASC`,
+        id,
+      );
     }
     if (type !== "tasks") {
       related.tasks = this.rows(
         `SELECT * FROM tasks WHERE related_type = ? AND related_id = ? AND deleted_at IS NULL ORDER BY done_at IS NOT NULL, due_at`,
+        type,
+        id,
+      );
+      related.attachments = this.rows(
+        `SELECT id, filename, content_type, size_bytes, uploaded_by, created_at FROM attachments WHERE object_type = ? AND object_id = ? ORDER BY created_at DESC`,
         type,
         id,
       );
@@ -555,24 +587,48 @@ export class WorkspaceDO extends DurableObject<Env> {
           redacted++;
         }
       }
-      const linkedDeals = this.sql.exec(`SELECT id FROM deals WHERE person_id = ?`, id).toArray();
+      const linkedDeals = this.sql.exec(`SELECT id FROM deals WHERE person_id = ? UNION SELECT deal_id AS id FROM deal_people WHERE person_id = ?`, id, id).toArray();
       this.sql.exec(`UPDATE deals SET person_id = NULL WHERE person_id = ?`, id);
+      this.sql.exec(`DELETE FROM deal_people WHERE person_id = ?`, id);
       this.sql.exec(`UPDATE records SET person_id = NULL WHERE person_id = ?`, id);
-      // Quotes keep a copy of who they were addressed/sent to: scrub it and drop rendered PDFs.
+      // Quotes keep a copy of who they were addressed/sent/accepted by: scrub it and drop rendered PDFs.
       const quotes = email
         ? this.sql
-            .exec(`SELECT id, bill_to, sent_to, pdf_key FROM quotes WHERE json_extract(bill_to, '$.person_id') = ? OR lower(coalesce(sent_to, '')) = ?`, id, email)
+            .exec(
+              `SELECT id, bill_to, sent_to, accepted_by_email, pdf_key FROM quotes
+               WHERE json_extract(bill_to, '$.person_id') = ? OR lower(coalesce(sent_to, '')) = ? OR lower(coalesce(accepted_by_email, '')) = ?`,
+              id,
+              email,
+              email,
+            )
             .toArray()
-        : this.sql.exec(`SELECT id, bill_to, sent_to, pdf_key FROM quotes WHERE json_extract(bill_to, '$.person_id') = ?`, id).toArray();
+        : this.sql.exec(`SELECT id, bill_to, sent_to, accepted_by_email, pdf_key FROM quotes WHERE json_extract(bill_to, '$.person_id') = ?`, id).toArray();
       for (const q of quotes) {
         const parsedBill = JSON.parse((q.bill_to as string) || "{}") as Record<string, unknown>;
         const matchesBill =
           parsedBill.person_id === id || (!!email && String(parsedBill.person_email ?? "").toLowerCase() === email);
         const bill = matchesBill ? { ...parsedBill, person_id: null, person_name: "[erased]", person_email: null } : parsedBill;
         const sentTo = q.sent_to != null ? "[erased]" : null;
-        this.sql.exec(`UPDATE quotes SET bill_to = ?, sent_to = ?, pdf_key = NULL, pdf_version = NULL WHERE id = ?`, JSON.stringify(bill), sentTo, q.id);
+        const acceptedMatch = !!email && String(q.accepted_by_email ?? "").toLowerCase() === email;
+        this.sql.exec(
+          `UPDATE quotes SET bill_to = ?, sent_to = ?,
+             accepted_by_name = CASE WHEN ? THEN '[erased]' ELSE accepted_by_name END,
+             accepted_by_email = CASE WHEN ? THEN NULL ELSE accepted_by_email END,
+             accepted_ip = CASE WHEN ? THEN NULL ELSE accepted_ip END,
+             pdf_key = NULL, pdf_version = NULL WHERE id = ?`,
+          JSON.stringify(bill),
+          sentTo,
+          acceptedMatch ? 1 : 0,
+          acceptedMatch ? 1 : 0,
+          acceptedMatch ? 1 : 0,
+          q.id,
+        );
         if (q.pdf_key) raw_keys.push(q.pdf_key as string);
       }
+      for (const att of this.sql.exec(`SELECT r2_key FROM attachments WHERE object_type = 'people' AND object_id = ?`, id).toArray()) {
+        if (att.r2_key) raw_keys.push(att.r2_key as string);
+      }
+      this.sql.exec(`DELETE FROM attachments WHERE object_type = 'people' AND object_id = ?`, id);
       this.sql.exec(`DELETE FROM reply_tokens WHERE person_id = ?`, id);
       this.sql.exec(`DELETE FROM ai_cache WHERE key LIKE ?`, `summary:people:${id}:%`);
       if (person.company_id) this.sql.exec(`DELETE FROM ai_cache WHERE key LIKE ?`, `summary:companies:${person.company_id}:%`);
@@ -1930,7 +1986,7 @@ export class WorkspaceDO extends DurableObject<Env> {
     );
   }
 
-  private quoteActivity(quoteId: string, subject: string, actorId: string) {
+  private quoteActivity(quoteId: string, subject: string, actorId: string | null) {
     const q = this.sql.exec(`SELECT deal_id FROM quotes WHERE id = ?`, quoteId).one();
     this.insertActivity({ type: "system", subject, actor_id: actorId, metadata: { quote_id: quoteId } }, [["deals", q.deal_id as string]]);
   }
@@ -2875,6 +2931,762 @@ export class WorkspaceDO extends DurableObject<Env> {
     this.sql.exec(`DELETE FROM search WHERE rowid = ?`, k.rowid);
     this.sql.exec(`DELETE FROM search_keys WHERE rowid = ?`, k.rowid);
   }
+  // ---------------------------------------------------------------- saved views
+
+  async listViews(objectType: ObjectType, userId: string, objectId?: string | null): Promise<Values[]> {
+    const rows = objectId
+      ? this.rows(
+          `SELECT * FROM saved_views WHERE object_type = ? AND object_id = ? AND (shared = 1 OR created_by = ?) ORDER BY name`,
+          objectType,
+          objectId,
+          userId,
+        )
+      : this.rows(
+          `SELECT * FROM saved_views WHERE object_type = ? AND object_id IS NULL AND (shared = 1 OR created_by = ?) ORDER BY name`,
+          objectType,
+          userId,
+        );
+    return rows.map((r) => ({ ...r, shared: Boolean(r.shared), config: typeof r.config === "string" ? JSON.parse(r.config) : r.config }));
+  }
+
+  async createView(input: z.infer<typeof savedViewInput>, actor: Actor): Promise<Values> {
+    const id = ulid();
+    const now = Date.now();
+    this.sql.exec(
+      `INSERT INTO saved_views (id, object_type, object_id, name, config, shared, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      input.object_type,
+      input.object_id ?? null,
+      input.name,
+      JSON.stringify(input.config ?? { filters: [] }),
+      input.shared ? 1 : 0,
+      actor.id,
+      now,
+      now,
+    );
+    const row = this.sql.exec(`SELECT * FROM saved_views WHERE id = ?`, id).one();
+    return { ...row, shared: Boolean(row.shared), config: JSON.parse(row.config as string) };
+  }
+
+  async updateView(id: string, patch: z.infer<typeof savedViewPatch>, actor: Actor, isAdmin: boolean): Promise<Values> {
+    const existing = this.sql.exec(`SELECT * FROM saved_views WHERE id = ?`, id).toArray()[0];
+    if (!existing) throw new AppError("not_found", "View not found");
+    if (existing.created_by !== actor.id && !isAdmin) throw new AppError("forbidden", "You can only edit your own saved views");
+    this.sql.exec(
+      `UPDATE saved_views SET name = ?, config = ?, shared = ?, updated_at = ? WHERE id = ?`,
+      patch.name ?? existing.name,
+      patch.config ? JSON.stringify(patch.config) : existing.config,
+      patch.shared !== undefined ? (patch.shared ? 1 : 0) : existing.shared,
+      Date.now(),
+      id,
+    );
+    const row = this.sql.exec(`SELECT * FROM saved_views WHERE id = ?`, id).one();
+    return { ...row, shared: Boolean(row.shared), config: JSON.parse(row.config as string) };
+  }
+
+  async deleteView(id: string, actor: Actor, isAdmin: boolean): Promise<void> {
+    const existing = this.sql.exec(`SELECT created_by FROM saved_views WHERE id = ?`, id).toArray()[0];
+    if (!existing) throw new AppError("not_found", "View not found");
+    if (existing.created_by !== actor.id && !isAdmin) throw new AppError("forbidden", "You can only delete your own saved views");
+    this.sql.exec(`DELETE FROM saved_views WHERE id = ?`, id);
+  }
+
+  // ---------------------------------------------------------------- bulk actions
+
+  async bulkUpdate(type: ObjectType, ids: string[], patch: Values, actor: Actor): Promise<{ updated: number; failed: number }> {
+    let updated = 0;
+    let failed = 0;
+    for (const id of ids) {
+      try {
+        await this.update(type, id, patch, actor);
+        updated++;
+      } catch {
+        failed++;
+      }
+    }
+    return { updated, failed };
+  }
+
+  async bulkDelete(type: ObjectType, ids: string[], actor: Actor): Promise<{ deleted: number; failed: number }> {
+    let deleted = 0;
+    let failed = 0;
+    for (const id of ids) {
+      try {
+        await this.remove(type, id, actor);
+        deleted++;
+      } catch {
+        failed++;
+      }
+    }
+    return { deleted, failed };
+  }
+
+  // ---------------------------------------------------------------- email templates
+
+  async listEmailTemplates(): Promise<Values[]> {
+    return this.rows(`SELECT * FROM email_templates ORDER BY name ASC`);
+  }
+
+  async saveEmailTemplate(input: z.infer<typeof emailTemplateInput>, actor: Actor, id?: string): Promise<Values> {
+    const now = Date.now();
+    if (id) {
+      const existing = this.sql.exec(`SELECT id FROM email_templates WHERE id = ?`, id).toArray()[0];
+      if (!existing) throw new AppError("not_found", "Template not found");
+      this.sql.exec(`UPDATE email_templates SET name = ?, subject = ?, body = ?, updated_at = ? WHERE id = ?`, input.name, input.subject, input.body, now, id);
+      return this.sql.exec(`SELECT * FROM email_templates WHERE id = ?`, id).one();
+    }
+    const newId = ulid();
+    this.sql.exec(
+      `INSERT INTO email_templates (id, name, subject, body, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      newId,
+      input.name,
+      input.subject,
+      input.body,
+      actor.id,
+      now,
+      now,
+    );
+    return this.sql.exec(`SELECT * FROM email_templates WHERE id = ?`, newId).one();
+  }
+
+  async deleteEmailTemplate(id: string): Promise<void> {
+    const r = this.sql.exec(`DELETE FROM email_templates WHERE id = ?`, id);
+    if (r.rowsWritten === 0) throw new AppError("not_found", "Template not found");
+  }
+
+  // ---------------------------------------------------------------- shareable quotes
+
+  async enableQuoteShare(id: string, actor: Actor): Promise<{ token: string; quote: Values }> {
+    const q = this.sql.exec(`SELECT id, status FROM quotes WHERE id = ? AND deleted_at IS NULL`, id).toArray()[0];
+    if (!q) throw new AppError("not_found", "Quote not found");
+    const token = randomToken(24);
+    const hash = await sha256(token);
+    this.ctx.storage.transactionSync(() => {
+      const now = Date.now();
+      this.refreshQuote(id);
+      this.sql.exec(`UPDATE quotes SET share_token_hash = ?, share_enabled = 1, updated_at = ? WHERE id = ?`, hash, now, id);
+      this.event("updated", "quotes", id, actor.id, { share_enabled: true });
+    });
+    return { token, quote: await this.getQuote(id) };
+  }
+
+  async disableQuoteShare(id: string, actor: Actor): Promise<Values> {
+    const q = this.sql.exec(`SELECT id FROM quotes WHERE id = ? AND deleted_at IS NULL`, id).toArray()[0];
+    if (!q) throw new AppError("not_found", "Quote not found");
+    this.sql.exec(`UPDATE quotes SET share_token_hash = NULL, share_enabled = 0, updated_at = ? WHERE id = ?`, Date.now(), id);
+    this.event("updated", "quotes", id, actor.id, { share_enabled: false });
+    return this.getQuote(id);
+  }
+
+  async getPublicQuote(tokenHash: string): Promise<Values | null> {
+    const q = this.rows(
+      `SELECT q.id, q.number, q.title, q.status, q.currency, q.valid_until, q.discount_bp, q.tax_bp, q.tax_label,
+              q.subtotal_minor, q.discount_minor, q.tax_minor, q.total_minor, q.notes, q.terms, q.bill_to,
+              q.sent_at, q.decided_at, q.accepted_by_name, q.accepted_note, q.updated_at, d.name AS deal_name
+       FROM quotes q JOIN deals d ON d.id = q.deal_id
+       WHERE q.share_token_hash = ? AND q.share_enabled = 1 AND q.deleted_at IS NULL`,
+      tokenHash,
+    )[0];
+    if (!q) return null;
+    const settings = await this.quoteSettings();
+    const lines = this.rows(`SELECT id, name, description, quantity_milli, unit_price_minor, discount_bp, total_minor FROM quote_lines WHERE quote_id = ? ORDER BY position`, q.id as string);
+    const bill = (q.bill_to ?? {}) as Record<string, unknown>;
+    return {
+      ...q,
+      bill_to: { company_name: bill.company_name ?? null, person_name: bill.person_name ?? null, person_title: bill.person_title ?? null },
+      seller: settings.seller,
+      lines,
+    };
+  }
+
+  async decidePublicQuote(
+    tokenHash: string,
+    decision: "accepted" | "declined",
+    info: { name: string; email?: string | null; note?: string | null; ip?: string | null },
+  ): Promise<{ quote: Values; notify_user_id: string | null }> {
+    let quoteId = "";
+    let notifyUserId: string | null = null;
+    this.ctx.storage.transactionSync(() => {
+      const q = this.sql
+        .exec(`SELECT * FROM quotes WHERE share_token_hash = ? AND share_enabled = 1 AND deleted_at IS NULL`, tokenHash)
+        .toArray()[0];
+      if (!q) throw new AppError("not_found", "Quote link not found or expired");
+      if (q.status === "accepted" || q.status === "declined") {
+        throw new AppError("conflict", `This quote has already been ${q.status}`);
+      }
+      quoteId = q.id as string;
+      const now = Date.now();
+      const deal = this.sql.exec(`SELECT id, owner_id, amount_minor FROM deals WHERE id = ? AND deleted_at IS NULL`, q.deal_id).toArray()[0];
+      notifyUserId = (deal?.owner_id as string | null) ?? (q.created_by as string | null) ?? null;
+      this.sql.exec(
+        `UPDATE quotes SET status = ?, decided_at = ?, accepted_by_name = ?, accepted_by_email = ?, accepted_note = ?, accepted_ip = ?, updated_at = ?, version = version + 1 WHERE id = ?`,
+        decision,
+        now,
+        info.name,
+        info.email || null,
+        info.note || null,
+        info.ip || null,
+        now,
+        quoteId,
+      );
+      const amount = new Intl.NumberFormat("en-US", { style: "currency", currency: q.currency as string }).format((q.total_minor as number) / 100);
+      if (decision === "accepted" && deal) {
+        this.sql.exec(`UPDATE deals SET amount_minor = ?, currency = ?, updated_at = ?, version = version + 1 WHERE id = ?`, q.total_minor, q.currency, now, q.deal_id);
+        this.event("updated", "deals", q.deal_id as string, null, { amount_minor: { from: deal.amount_minor, to: q.total_minor } });
+      }
+      const noteSuffix = info.note ? ` — "${info.note}"` : "";
+      this.quoteActivity(quoteId, `Quote Q-${q.number} ${decision} online by ${info.name} (${amount})${noteSuffix}`, null);
+      this.event(decision, "quotes", quoteId, null, { number: q.number, by: info.name, total_minor: q.total_minor, currency: q.currency });
+    });
+    this.broadcast({ type: "change", object_type: "quotes", id: quoteId, op: "update", actor_id: null });
+    const pub = await this.getPublicQuote(tokenHash);
+    return { quote: pub!, notify_user_id: notifyUserId };
+  }
+
+  // ---------------------------------------------------------------- deal buying committee
+
+  async addDealContact(dealId: string, personId: string, role: string, actor: Actor): Promise<Values[]> {
+    this.ctx.storage.transactionSync(() => {
+      const deal = this.sql.exec(`SELECT id FROM deals WHERE id = ? AND deleted_at IS NULL`, dealId).toArray()[0];
+      if (!deal) throw new AppError("not_found", "Deal not found");
+      const person = this.sql.exec(`SELECT id FROM people WHERE id = ? AND deleted_at IS NULL`, personId).toArray()[0];
+      if (!person) throw new AppError("validation", "Person not found");
+      this.sql.exec(
+        `INSERT INTO deal_people (deal_id, person_id, role, created_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(deal_id, person_id) DO UPDATE SET role = excluded.role`,
+        dealId,
+        personId,
+        role,
+        Date.now(),
+      );
+      this.event("updated", "deals", dealId, actor.id, { contact_added: personId, role });
+    });
+    this.broadcast({ type: "change", object_type: "deals", id: dealId, op: "update", actor_id: actor.id });
+    return this.rows(
+      `SELECT dp.person_id AS id, dp.role, p.first_name, p.last_name, p.email, p.title, c.name AS company_name
+       FROM deal_people dp JOIN people p ON p.id = dp.person_id LEFT JOIN companies c ON c.id = p.company_id
+       WHERE dp.deal_id = ? AND p.deleted_at IS NULL ORDER BY dp.created_at ASC`,
+      dealId,
+    );
+  }
+
+  async removeDealContact(dealId: string, personId: string, actor: Actor): Promise<void> {
+    this.sql.exec(`DELETE FROM deal_people WHERE deal_id = ? AND person_id = ?`, dealId, personId);
+    this.event("updated", "deals", dealId, actor.id, { contact_removed: personId });
+    this.broadcast({ type: "change", object_type: "deals", id: dealId, op: "update", actor_id: actor.id });
+  }
+
+  // ---------------------------------------------------------------- attachments
+
+  async listAttachments(objectType: "people" | "companies" | "deals" | "records", objectId: string): Promise<Values[]> {
+    return this.rows(
+      `SELECT id, object_type, object_id, filename, content_type, size_bytes, uploaded_by, created_at FROM attachments WHERE object_type = ? AND object_id = ? ORDER BY created_at DESC`,
+      objectType,
+      objectId,
+    );
+  }
+
+  async addAttachment(
+    input: { id: string; object_type: "people" | "companies" | "deals" | "records"; object_id: string; filename: string; content_type: string; size_bytes: number; r2_key: string },
+    actor: Actor,
+  ): Promise<Values> {
+    const exists = this.sql.exec(`SELECT id FROM ${input.object_type} WHERE id = ? AND deleted_at IS NULL`, input.object_id).toArray()[0];
+    if (!exists) throw new AppError("not_found", "Record not found");
+    const now = Date.now();
+    this.sql.exec(
+      `INSERT INTO attachments (id, object_type, object_id, filename, content_type, size_bytes, r2_key, uploaded_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      input.id,
+      input.object_type,
+      input.object_id,
+      input.filename,
+      input.content_type,
+      input.size_bytes,
+      input.r2_key,
+      actor.id,
+      now,
+    );
+    this.event("updated", input.object_type, input.object_id, actor.id, { attachment: input.filename });
+    this.broadcast({ type: "change", object_type: input.object_type, id: input.object_id, op: "update", actor_id: actor.id });
+    return { id: input.id, object_type: input.object_type, object_id: input.object_id, filename: input.filename, content_type: input.content_type, size_bytes: input.size_bytes, uploaded_by: actor.id, created_at: now };
+  }
+
+  async getAttachment(id: string): Promise<{ id: string; filename: string; content_type: string; r2_key: string; object_type: string; object_id: string } | null> {
+    const row = this.sql.exec(`SELECT id, filename, content_type, r2_key, object_type, object_id FROM attachments WHERE id = ?`, id).toArray()[0];
+    return row ? (row as { id: string; filename: string; content_type: string; r2_key: string; object_type: string; object_id: string }) : null;
+  }
+
+  async deleteAttachment(id: string, actor: Actor): Promise<string | null> {
+    const row = this.sql.exec(`SELECT r2_key, object_type, object_id FROM attachments WHERE id = ?`, id).toArray()[0];
+    if (!row) throw new AppError("not_found", "Attachment not found");
+    this.sql.exec(`DELETE FROM attachments WHERE id = ?`, id);
+    this.broadcast({ type: "change", object_type: row.object_type as ObjectType, id: row.object_id as string, op: "update", actor_id: actor.id });
+    return row.r2_key as string;
+  }
+
+  // ---------------------------------------------------------------- web-to-lead forms
+
+  async listLeadForms(): Promise<Values[]> {
+    return this.rows(`SELECT id, name, token_preview, heading, description, submit_label, success_message, fields, create_deal, pipeline_id, stage_id, owner_id, enabled, submissions, created_at, updated_at FROM lead_forms ORDER BY created_at DESC`).map((r) => ({
+      ...r,
+      fields: typeof r.fields === "string" ? JSON.parse(r.fields) : r.fields,
+      create_deal: Boolean(r.create_deal),
+      enabled: Boolean(r.enabled),
+    }));
+  }
+
+  async createLeadForm(input: z.infer<typeof leadFormInput>, actor: Actor): Promise<{ form: Values; token: string }> {
+    const id = ulid();
+    const token = randomToken(20);
+    const hash = await sha256(token);
+    const now = Date.now();
+    this.sql.exec(
+      `INSERT INTO lead_forms (id, name, token_hash, token_preview, heading, description, submit_label, success_message, fields, create_deal, pipeline_id, stage_id, owner_id, enabled, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      input.name,
+      hash,
+      token.slice(0, 8),
+      input.heading,
+      input.description,
+      input.submit_label,
+      input.success_message,
+      JSON.stringify(input.fields ?? DEFAULT_FORM_FIELDS),
+      input.create_deal ? 1 : 0,
+      input.pipeline_id ?? null,
+      input.stage_id ?? null,
+      input.owner_id ?? null,
+      input.enabled ? 1 : 0,
+      actor.id,
+      now,
+      now,
+    );
+    const row = this.sql
+      .exec(`SELECT id, name, token_preview, heading, description, submit_label, success_message, fields, create_deal, pipeline_id, stage_id, owner_id, enabled, submissions, created_at, updated_at FROM lead_forms WHERE id = ?`, id)
+      .one();
+    return {
+      token,
+      form: { ...row, fields: JSON.parse(row.fields as string), create_deal: Boolean(row.create_deal), enabled: Boolean(row.enabled) },
+    };
+  }
+
+  async updateLeadForm(id: string, patch: z.infer<typeof leadFormPatch>): Promise<Values> {
+    const existing = this.sql.exec(`SELECT * FROM lead_forms WHERE id = ?`, id).toArray()[0];
+    if (!existing) throw new AppError("not_found", "Form not found");
+    this.sql.exec(
+      `UPDATE lead_forms SET name = ?, heading = ?, description = ?, submit_label = ?, success_message = ?, fields = ?, create_deal = ?, pipeline_id = ?, stage_id = ?, owner_id = ?, enabled = ?, updated_at = ? WHERE id = ?`,
+      patch.name ?? existing.name,
+      patch.heading ?? existing.heading,
+      patch.description ?? existing.description,
+      patch.submit_label ?? existing.submit_label,
+      patch.success_message ?? existing.success_message,
+      patch.fields ? JSON.stringify(patch.fields) : existing.fields,
+      patch.create_deal !== undefined ? (patch.create_deal ? 1 : 0) : existing.create_deal,
+      patch.pipeline_id !== undefined ? patch.pipeline_id : existing.pipeline_id,
+      patch.stage_id !== undefined ? patch.stage_id : existing.stage_id,
+      patch.owner_id !== undefined ? patch.owner_id : existing.owner_id,
+      patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : existing.enabled,
+      Date.now(),
+      id,
+    );
+    const row = this.sql
+      .exec(`SELECT id, name, token_preview, heading, description, submit_label, success_message, fields, create_deal, pipeline_id, stage_id, owner_id, enabled, submissions, created_at, updated_at FROM lead_forms WHERE id = ?`, id)
+      .one();
+    return { ...row, fields: JSON.parse(row.fields as string), create_deal: Boolean(row.create_deal), enabled: Boolean(row.enabled) };
+  }
+
+  async deleteLeadForm(id: string): Promise<void> {
+    const r = this.sql.exec(`DELETE FROM lead_forms WHERE id = ?`, id);
+    if (r.rowsWritten === 0) throw new AppError("not_found", "Form not found");
+  }
+
+  async getPublicLeadForm(tokenHash: string): Promise<Values | null> {
+    const row = this.sql
+      .exec(`SELECT id, name, heading, description, submit_label, success_message, fields, enabled FROM lead_forms WHERE token_hash = ? AND enabled = 1`, tokenHash)
+      .toArray()[0];
+    if (!row) return null;
+    return { id: row.id, name: row.name, heading: row.heading, description: row.description, submit_label: row.submit_label, success_message: row.success_message, fields: JSON.parse(row.fields as string) };
+  }
+
+  async submitPublicLeadForm(tokenHash: string, values: Record<string, string>): Promise<{ person_id: string; company_id: string | null; deal_id: string | null; success_message: string }> {
+    const form = this.sql.exec(`SELECT * FROM lead_forms WHERE token_hash = ? AND enabled = 1`, tokenHash).toArray()[0];
+    if (!form) throw new AppError("not_found", "Form not found");
+    const fields = JSON.parse(form.fields as string) as { key: string; label: string; type: string; required?: boolean }[];
+    for (const f of fields) {
+      const v = (values[f.key] ?? "").trim();
+      if (f.required && !v) throw new AppError("validation", `${f.label} is required`);
+      if (f.type === "email" && v && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)) throw new AppError("validation", `Enter a valid ${f.label.toLowerCase()}`);
+    }
+
+    const emailField = fields.find((f) => f.type === "email");
+    const companyField = fields.find((f) => f.type === "company");
+    const phoneField = fields.find((f) => f.type === "phone");
+    const email = emailField ? (values[emailField.key] ?? "").trim().toLowerCase() || null : null;
+    const companyName = companyField ? (values[companyField.key] ?? "").trim() || null : null;
+    const phone = phoneField ? (values[phoneField.key] ?? "").trim() || null : null;
+    const rawName = (values.name ?? values.full_name ?? values.first_name ?? "").trim();
+    const [firstName, lastName] = rawName
+      ? splitName(rawName, email ?? "lead@unknown")
+      : email
+        ? splitName(null, email)
+        : ["New", "Lead"];
+    const ownerId = (form.owner_id as string | null) ?? null;
+
+    let companyId: string | null = null;
+    let personId = "";
+    let dealId: string | null = null;
+    const now = Date.now();
+
+    this.ctx.storage.transactionSync(() => {
+      // 1. Find or create Company
+      const emailDomain = email && !FREEMAIL.has(email.split("@")[1] ?? "") ? email.split("@")[1] : null;
+      if (emailDomain) {
+        const existingCo = this.sql.exec(`SELECT id FROM companies WHERE domain = ? AND deleted_at IS NULL`, emailDomain).toArray()[0];
+        if (existingCo) companyId = existingCo.id as string;
+      }
+      if (!companyId && companyName) {
+        const existingByName = this.sql.exec(`SELECT id FROM companies WHERE lower(name) = lower(?) AND deleted_at IS NULL`, companyName).toArray()[0];
+        if (existingByName) companyId = existingByName.id as string;
+      }
+      if (!companyId && (companyName || emailDomain)) {
+        companyId = ulid();
+        const coName = companyName || emailDomain!;
+        this.sql.exec(
+          `INSERT INTO companies (id, name, domain, owner_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`,
+          companyId,
+          coName,
+          emailDomain,
+          ownerId,
+          now,
+          now,
+        );
+        this.index("companies", companyId);
+        this.event("created", "companies", companyId, null, { name: coName, source: "lead_form", form_id: form.id });
+      }
+
+      // 2. Find or create Person
+      if (email) {
+        const existingP = this.sql.exec(`SELECT id, company_id FROM people WHERE email = ? AND deleted_at IS NULL`, email).toArray()[0];
+        if (existingP) {
+          personId = existingP.id as string;
+          if (!companyId && existingP.company_id) companyId = existingP.company_id as string;
+          if (phone) this.sql.exec(`UPDATE people SET phone = coalesce(phone, ?), updated_at = ? WHERE id = ?`, phone, now, personId);
+        }
+      }
+      if (!personId) {
+        personId = ulid();
+        this.sql.exec(
+          `INSERT INTO people (id, first_name, last_name, email, phone, company_id, owner_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          personId,
+          firstName,
+          lastName,
+          email,
+          phone,
+          companyId,
+          ownerId,
+          now,
+          now,
+        );
+        this.index("people", personId);
+        this.event("created", "people", personId, null, { first_name: firstName, email, source: "lead_form", form_id: form.id });
+      }
+
+      // 3. Optionally create Deal
+      if (form.create_deal) {
+        let pipelineId = form.pipeline_id as string | null;
+        let stageId = form.stage_id as string | null;
+        if (!pipelineId) {
+          pipelineId = (this.sql.exec(`SELECT id FROM pipelines ORDER BY position LIMIT 1`).toArray()[0]?.id as string | undefined) ?? null;
+        }
+        if (pipelineId && !stageId) {
+          stageId = (this.sql.exec(`SELECT id FROM stages WHERE pipeline_id = ? ORDER BY position LIMIT 1`, pipelineId).toArray()[0]?.id as string | undefined) ?? null;
+        }
+        if (pipelineId && stageId) {
+          dealId = ulid();
+          const dealName = `${companyName ?? `${firstName}${lastName ? ` ${lastName}` : ""}`} — ${form.name}`;
+          this.sql.exec(
+            `INSERT INTO deals (id, name, pipeline_id, stage_id, company_id, person_id, owner_id, stage_changed_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            dealId,
+            dealName.slice(0, 200),
+            pipelineId,
+            stageId,
+            companyId,
+            personId,
+            ownerId,
+            now,
+            now,
+            now,
+          );
+          this.index("deals", dealId);
+          this.event("created", "deals", dealId, null, { name: dealName, source: "lead_form", form_id: form.id });
+        }
+      }
+
+      // 4. Log form submission as timeline activity
+      const lines = fields
+        .map((f) => {
+          const val = (values[f.key] ?? "").trim();
+          return val ? `${f.label}: ${val}` : null;
+        })
+        .filter(Boolean);
+      const links: [string, string][] = [["people", personId]];
+      if (companyId) links.push(["companies", companyId]);
+      if (dealId) links.push(["deals", dealId]);
+      this.insertActivity(
+        {
+          type: "note",
+          subject: `Submitted form: ${form.name}`,
+          body: lines.join("\n"),
+          direction: "inbound",
+          actor_id: null,
+          source: "lead_form",
+          metadata: { form_id: form.id, form_name: form.name },
+        },
+        links,
+      );
+      this.sql.exec(`UPDATE lead_forms SET submissions = submissions + 1, updated_at = ? WHERE id = ?`, now, form.id);
+    });
+
+    this.broadcast({ type: "change", object_type: "people", id: personId, op: "create", actor_id: null });
+    if (dealId) this.broadcast({ type: "change", object_type: "deals", id: dealId, op: "create", actor_id: null });
+    return { person_id: personId, company_id: companyId, deal_id: dealId, success_message: (form.success_message as string) || "Thanks! We'll be in touch shortly." };
+  }
+
+  // ---------------------------------------------------------------- private calendar feed (.ics)
+
+  async hasCalendarFeed(userId: string): Promise<boolean> {
+    return this.sql.exec(`SELECT 1 FROM calendar_tokens WHERE user_id = ?`, userId).toArray().length > 0;
+  }
+
+  async createCalendarToken(userId: string): Promise<string> {
+    const token = randomToken(24);
+    const hash = await sha256(token);
+    this.sql.exec(`INSERT OR REPLACE INTO calendar_tokens (user_id, token_hash, created_at) VALUES (?, ?, ?)`, userId, hash, Date.now());
+    return token;
+  }
+
+  async revokeCalendarFeed(userId: string): Promise<void> {
+    this.sql.exec(`DELETE FROM calendar_tokens WHERE user_id = ?`, userId);
+  }
+
+  async calendarFeedData(tokenHash: string): Promise<{ tasks: Values[]; deals: Values[] } | null> {
+    const tok = this.sql.exec(`SELECT user_id FROM calendar_tokens WHERE token_hash = ?`, tokenHash).toArray()[0];
+    if (!tok) return null;
+    const uid = tok.user_id as string;
+    const tasks = this.rows(
+      `SELECT id, title, notes, due_at, related_type, related_id, updated_at FROM tasks WHERE (assignee_id = ? OR assignee_id IS NULL) AND done_at IS NULL AND due_at IS NOT NULL AND deleted_at IS NULL ORDER BY due_at ASC LIMIT 200`,
+      uid,
+    );
+    const deals = this.rows(
+      `SELECT d.id, d.name, d.close_date, d.amount_minor, d.currency, d.updated_at, s.name AS stage_name, c.name AS company_name
+       FROM deals d JOIN stages s ON s.id = d.stage_id LEFT JOIN companies c ON c.id = d.company_id
+       WHERE (d.owner_id = ? OR d.owner_id IS NULL) AND s.kind = 'open' AND d.close_date IS NOT NULL AND d.deleted_at IS NULL ORDER BY d.close_date ASC LIMIT 200`,
+      uid,
+    );
+    return { tasks, deals };
+  }
+
+  // ---------------------------------------------------------------- guided sample data
+
+  async hasSampleData(): Promise<boolean> {
+    const row = this.sql.exec(`SELECT value FROM meta WHERE key = 'sample_ids'`).toArray()[0];
+    return !!row?.value;
+  }
+
+  async seedSampleData(actor: Actor): Promise<{ created: number }> {
+    if (await this.hasSampleData()) return { created: 0 };
+    const now = Date.now();
+    const dayStr = (offsetDays: number) => new Date(now + offsetDays * DAY).toISOString().slice(0, 10);
+    const ids: Record<string, string[]> = { companies: [], people: [], deals: [], tasks: [], activities: [], products: [], quotes: [], email_templates: [], saved_views: [] };
+
+    this.ctx.storage.transactionSync(() => {
+      const stages = this.rows(`SELECT s.id, s.pipeline_id, s.name, s.position, s.kind FROM stages s JOIN pipelines p ON p.id = s.pipeline_id ORDER BY p.position, s.position`);
+      const pipelineId = stages[0]?.pipeline_id as string | undefined;
+      const openStages = stages.filter((s) => s.pipeline_id === pipelineId && s.kind === "open");
+      const wonStage = stages.find((s) => s.pipeline_id === pipelineId && s.kind === "won") ?? openStages[openStages.length - 1];
+      const stageAt = (idx: number) => (openStages[Math.min(idx, openStages.length - 1)]?.id ?? stages[0]?.id) as string;
+
+      const mkCo = (name: string, domain: string, industry: string, size: string, city: string, state: string) => {
+        const id = ulid();
+        this.sql.exec(
+          `INSERT INTO companies (id, name, domain, industry, size, city, state, owner_id, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          id, name, domain, industry, size, city, state, actor.id, actor.id, now, now,
+        );
+        this.index("companies", id);
+        ids.companies.push(id);
+        return id;
+      };
+      const cNorth = mkCo("Northstar Logistics", "northstar-logistics.example", "Supply Chain", "51-200", "Minneapolis", "MN");
+      const cHarbor = mkCo("Harbor Health", "harbor-health.example", "Healthcare", "201-500", "Boston", "MA");
+      const cCinder = mkCo("Cinder Robotics", "cinder-robotics.example", "Manufacturing", "11-50", "Austin", "TX");
+      const cLoom = mkCo("Redwood Studio", "redwood-studio.example", "Design Agency", "11-50", "Portland", "OR");
+
+      const mkP = (first: string, last: string, email: string, title: string, companyId: string) => {
+        const id = ulid();
+        this.sql.exec(
+          `INSERT INTO people (id, first_name, last_name, email, title, company_id, owner_id, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          id, first, last, email, title, companyId, actor.id, actor.id, now, now,
+        );
+        this.index("people", id);
+        ids.people.push(id);
+        return id;
+      };
+      const pElena = mkP("Elena", "Vance", "elena@northstar-logistics.example", "VP of Operations", cNorth);
+      const pMarcus = mkP("Marcus", "Chen", "marcus@northstar-logistics.example", "IT Director", cNorth);
+      const pPriya = mkP("Priya", "Nair", "priya@harbor-health.example", "Chief Operating Officer", cHarbor);
+      const pDevon = mkP("Devon", "Brooks", "devon@cinder-robotics.example", "Head of Procurement", cCinder);
+      const pHannah = mkP("Hannah", "Lind", "hannah@redwood-studio.example", "Managing Partner", cLoom);
+
+      if (pipelineId && openStages.length) {
+        const mkD = (name: string, stageId: string, amount: number, closeDate: string, companyId: string, personId: string, closedAt: number | null = null) => {
+          const id = ulid();
+          this.sql.exec(
+            `INSERT INTO deals (id, name, pipeline_id, stage_id, amount_minor, currency, close_date, company_id, person_id, owner_id, stage_changed_at, closed_at, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'USD', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            id, name, pipelineId, stageId, amount, closeDate, companyId, personId, actor.id, now - 4 * DAY, closedAt, actor.id, now - 8 * DAY, now,
+          );
+          this.index("deals", id);
+          ids.deals.push(id);
+          return id;
+        };
+        const dNorth = mkD("Northstar Annual Rollout", stageAt(2), 48_000_00, dayStr(12), cNorth, pElena);
+        const dHarbor = mkD("Harbor Clinic Expansion", stageAt(1), 72_000_00, dayStr(25), cHarbor, pPriya);
+        const dCinder = mkD("Cinder Pilot Program", stageAt(0), 18_500_00, dayStr(35), cCinder, pDevon);
+        const dLoom = mkD("Redwood Team License", (wonStage?.id as string) ?? stageAt(2), 14_400_00, dayStr(-3), cLoom, pHannah, now - 3 * DAY);
+
+        // Multi-contact buying committee on Northstar deal
+        this.sql.exec(`INSERT OR IGNORE INTO deal_people (deal_id, person_id, role, created_at) VALUES (?, ?, 'Champion', ?), (?, ?, 'Technical', ?)`, dNorth, pElena, now, dNorth, pMarcus, now);
+
+        // Sample tasks (one overdue, one today, two upcoming)
+        const mkT = (title: string, dueOffsetDays: number, relType: string, relId: string) => {
+          const id = ulid();
+          this.sql.exec(
+            `INSERT INTO tasks (id, title, due_at, assignee_id, related_type, related_id, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            id, title, now + dueOffsetDays * DAY, actor.id, relType, relId, actor.id, now, now,
+          );
+          this.index("tasks", id);
+          ids.tasks.push(id);
+        };
+        mkT("Send revised security checklist to Marcus", -1, "deals", dNorth);
+        mkT("Follow up with Elena on rollout quote", 0, "deals", dNorth);
+        mkT("Prep discovery agenda for Harbor Health", 2, "deals", dHarbor);
+        mkT("Schedule onboarding kickoff with Hannah", 4, "deals", dLoom);
+
+        // Sample activities
+        const a1 = this.insertActivity(
+          { type: "call", subject: "Discovery call with Elena & Marcus", body: "Team needs 45 seats across 3 regional hubs. Main priorities: fast search, automated email capture, and clean quotes.", actor_id: actor.id, occurred_at: now - 3 * DAY },
+          [["deals", dNorth], ["companies", cNorth], ["people", pElena], ["people", pMarcus]],
+        );
+        const a2 = this.insertActivity(
+          { type: "note", subject: "Harbor Health requirements", body: "Priya wants a live demo focused on custom objects and reporting next Tuesday.", actor_id: actor.id, occurred_at: now - 2 * DAY },
+          [["deals", dHarbor], ["companies", cHarbor], ["people", pPriya]],
+        );
+        const a3 = this.insertActivity(
+          { type: "meeting", subject: "Kickoff intro with Devon", body: "Evaluating a 90-day pilot before scaling to full operations team.", actor_id: actor.id, occurred_at: now - 1 * DAY },
+          [["deals", dCinder], ["companies", cCinder], ["people", pDevon]],
+        );
+        ids.activities.push(a1, a2, a3);
+
+        // Sample products & quote
+        const prod1 = ulid();
+        const prod2 = ulid();
+        this.sql.exec(
+          `INSERT INTO products (id, name, sku, description, unit_price_minor, currency, active, created_at, updated_at) VALUES (?, 'Annual Team Plan', 'PLAN-YR', 'Unlimited records, automations, and API access', 3600000, 'USD', 1, ?, ?), (?, 'Guided Onboarding & Migration', 'ONB-01', 'Data import, pipeline setup, and team training', 1200000, 'USD', 1, ?, ?)`,
+          prod1, now, now, prod2, now, now,
+        );
+        ids.products.push(prod1, prod2);
+
+        const qId = ulid();
+        const used = Number(this.sql.exec(`SELECT coalesce(max(number), 0) AS m FROM quotes`).one().m);
+        const qNum = Math.max(used, 1000) + 1;
+        this.sql.exec(`INSERT OR REPLACE INTO meta (key, value) VALUES ('quote_seq', ?)`, String(qNum));
+        this.sql.exec(
+          `INSERT INTO quotes (id, number, deal_id, title, currency, valid_until, discount_bp, tax_bp, tax_label, notes, terms, created_by, created_at, updated_at)
+           VALUES (?, ?, ?, 'Northstar Annual Rollout', 'USD', ?, 0, 0, 'Tax', 'Includes priority migration support.', 'Net 30 upon acceptance.', ?, ?, ?)`,
+          qId, qNum, dNorth, dayStr(30), actor.id, now, now,
+        );
+        this.writeQuoteLines(qId, "USD", [
+          { product_id: prod1, name: "Annual Team Plan", description: "45 seats across 3 hubs", quantity_milli: 1000, unit_price_minor: 3600000, discount_bp: 0 },
+          { product_id: prod2, name: "Guided Onboarding & Migration", description: "White-glove data import & training", quantity_milli: 1000, unit_price_minor: 1200000, discount_bp: 0 },
+        ]);
+        this.refreshQuote(qId);
+        ids.quotes.push(qId);
+      }
+
+      // Sample email templates
+      const t1 = ulid();
+      const t2 = ulid();
+      this.sql.exec(
+        `INSERT INTO email_templates (id, name, subject, body, created_by, created_at, updated_at) VALUES
+         (?, 'Quick follow-up', 'Checking in, {{first_name}}', 'Hi {{first_name}},\n\nWanted to quickly follow up on our last conversation and see if you had any questions on next steps for {{company}}.\n\nHappy to jump on a 10-minute call this week if helpful.\n\nBest,\n{{sender_name}}', ?, ?, ?),
+         (?, 'Post-demo recap', 'Recap & next steps for {{company}}', 'Hi {{first_name}},\n\nThanks for making time today! Here is a quick summary of what we covered and the next steps we discussed.\n\nLet me know if you want me to loop in anyone else on your team.\n\nBest,\n{{sender_name}}', ?, ?, ?)`,
+        t1, actor.id, now, now, t2, actor.id, now, now,
+      );
+      ids.email_templates.push(t1, t2);
+
+      // Sample saved view
+      const v1 = ulid();
+      this.sql.exec(
+        `INSERT INTO saved_views (id, object_type, object_id, name, config, shared, created_by, created_at, updated_at) VALUES (?, 'people', NULL, 'VPs & Executives', ?, 1, ?, ?, ?)`,
+        v1,
+        JSON.stringify({ sort: "updated_desc", filters: [{ field: "title", op: "contains", value: "VP" }] }),
+        actor.id,
+        now,
+        now,
+      );
+      ids.saved_views.push(v1);
+
+      this.sql.exec(`INSERT OR REPLACE INTO meta (key, value) VALUES ('sample_ids', ?)`, JSON.stringify(ids));
+    });
+
+    this.dashboardCache.clear();
+    this.broadcast({ type: "change", object_type: "deals", id: ids.deals[0] ?? "", op: "create", actor_id: actor.id });
+    return { created: Object.values(ids).reduce((a, b) => a + b.length, 0) };
+  }
+
+  async clearSampleData(actor: Actor): Promise<{ removed: number }> {
+    const row = this.sql.exec(`SELECT value FROM meta WHERE key = 'sample_ids'`).toArray()[0];
+    if (!row?.value) return { removed: 0 };
+    const ids = JSON.parse(row.value as string) as Record<string, string[]>;
+    let removed = 0;
+    this.ctx.storage.transactionSync(() => {
+      for (const id of ids.quotes ?? []) {
+        this.sql.exec(`DELETE FROM quote_lines WHERE quote_id = ?`, id);
+        removed += this.sql.exec(`DELETE FROM quotes WHERE id = ?`, id).rowsWritten;
+      }
+      for (const id of ids.products ?? []) removed += this.sql.exec(`DELETE FROM products WHERE id = ?`, id).rowsWritten;
+      for (const id of ids.activities ?? []) {
+        this.sql.exec(`DELETE FROM activity_links WHERE activity_id = ?`, id);
+        this.unindex("activities", id);
+        removed += this.sql.exec(`DELETE FROM activities WHERE id = ?`, id).rowsWritten;
+      }
+      for (const id of ids.tasks ?? []) {
+        this.unindex("tasks", id);
+        removed += this.sql.exec(`DELETE FROM tasks WHERE id = ?`, id).rowsWritten;
+      }
+      for (const id of ids.deals ?? []) {
+        this.sql.exec(`DELETE FROM deal_people WHERE deal_id = ?`, id);
+        this.sql.exec(`DELETE FROM activity_links WHERE object_type = 'deals' AND object_id = ?`, id);
+        this.unindex("deals", id);
+        removed += this.sql.exec(`DELETE FROM deals WHERE id = ?`, id).rowsWritten;
+      }
+      for (const id of ids.people ?? []) {
+        this.sql.exec(`DELETE FROM deal_people WHERE person_id = ?`, id);
+        this.sql.exec(`DELETE FROM activity_links WHERE object_type = 'people' AND object_id = ?`, id);
+        this.unindex("people", id);
+        removed += this.sql.exec(`DELETE FROM people WHERE id = ?`, id).rowsWritten;
+      }
+      for (const id of ids.companies ?? []) {
+        this.sql.exec(`DELETE FROM activity_links WHERE object_type = 'companies' AND object_id = ?`, id);
+        this.unindex("companies", id);
+        removed += this.sql.exec(`DELETE FROM companies WHERE id = ?`, id).rowsWritten;
+      }
+      for (const id of ids.email_templates ?? []) removed += this.sql.exec(`DELETE FROM email_templates WHERE id = ?`, id).rowsWritten;
+      for (const id of ids.saved_views ?? []) removed += this.sql.exec(`DELETE FROM saved_views WHERE id = ?`, id).rowsWritten;
+      this.sql.exec(`DELETE FROM meta WHERE key = 'sample_ids'`);
+    });
+    this.dashboardCache.clear();
+    this.broadcast({ type: "change", object_type: "deals", id: "", op: "delete", actor_id: actor.id });
+    return { removed };
+  }
 }
 
 // ------------------------------------------------------------------ helpers
@@ -2917,6 +3729,114 @@ function searchDoc(type: ObjectType, r: Row): { title: string; body: string } {
       return { title: s(r.title), body: s(r.notes) };
     case "records":
       return { title: s(r.name), body: "" };
+  }
+}
+
+/** Explicit column allowlist per object type for multi-condition list filters. */
+const FILTER_COLS: Record<ObjectType, Record<string, { expr: string; kind: "text" | "num" | "date" }>> = {
+  people: {
+    first_name: { expr: "t.first_name", kind: "text" },
+    last_name: { expr: "t.last_name", kind: "text" },
+    email: { expr: "t.email", kind: "text" },
+    phone: { expr: "t.phone", kind: "text" },
+    title: { expr: "t.title", kind: "text" },
+    company_name: { expr: "c.name", kind: "text" },
+    owner_id: { expr: "t.owner_id", kind: "text" },
+  },
+  companies: {
+    name: { expr: "t.name", kind: "text" },
+    domain: { expr: "t.domain", kind: "text" },
+    industry: { expr: "t.industry", kind: "text" },
+    size: { expr: "t.size", kind: "text" },
+    city: { expr: "t.city", kind: "text" },
+    state: { expr: "t.state", kind: "text" },
+    owner_id: { expr: "t.owner_id", kind: "text" },
+  },
+  deals: {
+    name: { expr: "t.name", kind: "text" },
+    stage_id: { expr: "t.stage_id", kind: "text" },
+    stage_kind: { expr: "s.kind", kind: "text" },
+    currency: { expr: "t.currency", kind: "text" },
+    amount_minor: { expr: "t.amount_minor", kind: "num" },
+    close_date: { expr: "t.close_date", kind: "date" },
+    company_name: { expr: "c.name", kind: "text" },
+    owner_id: { expr: "t.owner_id", kind: "text" },
+  },
+  tasks: {
+    title: { expr: "t.title", kind: "text" },
+    assignee_id: { expr: "t.assignee_id", kind: "text" },
+    related_type: { expr: "t.related_type", kind: "text" },
+  },
+  records: {
+    name: { expr: "t.name", kind: "text" },
+    owner_id: { expr: "t.owner_id", kind: "text" },
+    company_name: { expr: "c.name", kind: "text" },
+  },
+};
+
+function applyListFilters(
+  type: ObjectType,
+  filters: NonNullable<ListQuery["filters"]>,
+  where: string[],
+  args: SqlStorageValue[],
+) {
+  for (const f of filters) {
+    let expr: string | null = null;
+    let kind: "text" | "num" | "date" = "text";
+    if (f.field.startsWith("custom.") && HAS_CUSTOM[type]) {
+      const key = f.field.slice(7);
+      if (!/^[a-z][a-z0-9_]{0,40}$/.test(key)) continue;
+      expr = `json_extract(t.custom, '$.${key}')`;
+    } else {
+      const col = FILTER_COLS[type][f.field];
+      if (!col) continue;
+      expr = col.expr;
+      kind = col.kind;
+    }
+    const val = f.value ?? "";
+    switch (f.op) {
+      case "empty":
+        where.push(`(${expr} IS NULL OR ${expr} = '')`);
+        break;
+      case "not_empty":
+        where.push(`(${expr} IS NOT NULL AND ${expr} <> '')`);
+        break;
+      case "contains":
+        where.push(`lower(coalesce(cast(${expr} as text), '')) LIKE ? ESCAPE '\\'`);
+        args.push(`%${val.toLowerCase().replace(/[\\%_]/g, (m) => `\\${m}`)}%`);
+        break;
+      case "eq":
+        if (kind === "num" && val !== "" && Number.isFinite(Number(val))) {
+          where.push(`${expr} = ?`);
+          args.push(Number(val));
+        } else {
+          where.push(`lower(coalesce(cast(${expr} as text), '')) = lower(?)`);
+          args.push(val);
+        }
+        break;
+      case "neq":
+        where.push(`lower(coalesce(cast(${expr} as text), '')) <> lower(?)`);
+        args.push(val);
+        break;
+      case "gte":
+        if (kind === "num" && val !== "" && Number.isFinite(Number(val))) {
+          where.push(`${expr} >= ?`);
+          args.push(Number(val));
+        } else {
+          where.push(`${expr} >= ?`);
+          args.push(val);
+        }
+        break;
+      case "lte":
+        if (kind === "num" && val !== "" && Number.isFinite(Number(val))) {
+          where.push(`${expr} <= ?`);
+          args.push(Number(val));
+        } else {
+          where.push(`${expr} <= ?`);
+          args.push(val);
+        }
+        break;
+    }
   }
 }
 

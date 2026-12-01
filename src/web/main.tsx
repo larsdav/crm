@@ -9,8 +9,11 @@ import { router } from "./router";
 import { clearOfflineData, PERSIST_MAX_AGE, persister, registerServiceWorker, shouldPersist } from "./lib/offline";
 import "./styles.css";
 
+const isPublicPath = (p: string) =>
+  p === "/" || p.startsWith("/login") || p.startsWith("/auth/") || p.startsWith("/invite") || p.startsWith("/q/") || p.startsWith("/f/");
+
 const onAuthError = (err: unknown) => {
-  if (err instanceof ApiError && err.status === 401 && !location.pathname.startsWith("/login")) {
+  if (err instanceof ApiError && err.status === 401 && !isPublicPath(location.pathname)) {
     queryClient.clear();
     void clearOfflineData();
     router.navigate({ to: "/login", search: { next: location.pathname + location.search, error: undefined } });

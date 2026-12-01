@@ -153,6 +153,13 @@ export const noteInput = z.object({
   type: z.enum(["note", "call", "meeting"]).default("note"),
 });
 
+export const listFilter = z.object({
+  field: z.string().regex(/^(?:[a-z][a-z0-9_]{0,40}|custom\.[a-z][a-z0-9_]{0,40})$/),
+  op: z.enum(["eq", "neq", "contains", "empty", "not_empty", "gte", "lte"]),
+  value: z.string().max(200).optional(),
+});
+export type ListFilterSpec = z.infer<typeof listFilter>;
+
 export const listQuery = z.object({
   cursor: z.string().max(200).optional(),
   limit: z.coerce.number().int().min(1).max(200).default(50),
@@ -164,6 +171,15 @@ export const listQuery = z.object({
   object_id: id.optional(),
   status: z.enum(["open", "done", "all"]).optional(),
   sort: z.enum(["updated_desc", "created_desc", "name_asc", "close_date_asc", "due_asc"]).optional(),
+  filters: z
+    .preprocess((v) => {
+      if (typeof v !== "string" || !v.trim()) return undefined;
+      try {
+        return JSON.parse(v);
+      } catch {
+        return v;
+      }
+    }, z.array(listFilter).max(10).optional()),
 });
 export type ListQuery = z.infer<typeof listQuery>;
 

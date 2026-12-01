@@ -169,7 +169,7 @@ function timingSafeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
-async function verifyTurnstile(env: Env, token: string | undefined, ip: string) {
+export async function verifyTurnstile(env: Env, token: string | undefined, ip: string) {
   if (!env.TURNSTILE_SECRET) {
     // Only allowed outside production; production fails closed.
     if (env.ENVIRONMENT === "production") throw new AppError("forbidden", "Bot protection is not configured");

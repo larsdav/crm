@@ -74,7 +74,9 @@ export const tasksQuery = (wid: string, status: "open" | "done", owner: string) 
   });
 };
 
-export type FullRecord = Rec & { related: { people?: Rec[]; deals?: Rec[]; tasks?: Rec[]; records?: Rec[]; quotes?: Rec[] } };
+export type FullRecord = Rec & {
+  related: { people?: Rec[]; deals?: Rec[]; tasks?: Rec[]; records?: Rec[]; quotes?: Rec[]; contacts?: Rec[]; attachments?: Rec[] };
+};
 export const RECORD_TYPES = ["people", "companies", "deals", "records"] as const;
 export const recordQuery = (wid: string, type: string, id: string) =>
   queryOptions({ queryKey: ["w", wid, type, id], queryFn: () => api<FullRecord>(`/w/${wid}/${type}/${id}`) });
