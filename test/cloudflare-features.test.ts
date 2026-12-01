@@ -90,9 +90,9 @@ describe("D1 read replication sessions", () => {
     expect(second.opened).toEqual([B1]);
     expect(second.setCookie).toBeNull();
     expect((await run(B1, true, B2)).setCookie).toContain(B2);
-    // API-key clients keep no cookies.
+    // API-key clients keep no cookies and read from primary so revocations take effect immediately.
     const key = await run(B1, false, B2);
-    expect(key.opened).toEqual(["first-unconstrained"]);
+    expect(key.opened).toEqual(["first-primary"]);
     expect(key.setCookie).toBeNull();
   });
 

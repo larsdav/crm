@@ -6,7 +6,8 @@
  * load or run anything. PDFs are cached in R2 per quote version.
  */
 import { formatPct, formatQty, type QuoteSettings } from "../shared/quotes";
-import { escapeHtml } from "./lib/util";
+import { openBrowser, type BrowserLauncher } from "./enrich";
+import { escapeHtml, sha256 } from "./lib/util";
 
 type Values = Record<string, unknown>;
 export type PdfRenderer = (env: Env, html: string, paper: QuoteSettings["paper"]) => Promise<Uint8Array>;
@@ -145,9 +146,10 @@ export const browserRenderer: PdfRenderer = async (env, html, paper) => {
   const binding = env.BROWSER;
   if (!binding) throw new PdfUnavailable();
   const { default: puppeteer } = await import("@cloudflare/puppeteer");
-  const browser = await puppeteer.launch(binding as never);
+  const { browser } = await openBrowser(puppeteer as unknown as BrowserLauncher<import("@cloudflare/puppeteer").Browser>, binding);
+  const context = await browser.createBrowserContext();
   try {
-    const page = await browser.newPage();
+    const page = await context.newPage();
     await page.setJavaScriptEnabled(false);
     await page.setRequestInterception(true);
     page.on("request", (r) => (r.url().startsWith("data:") ? r.continue() : r.abort()));
@@ -155,7 +157,8 @@ export const browserRenderer: PdfRenderer = async (env, html, paper) => {
     const pdf = await page.pdf({ format: paper === "a4" ? "a4" : "letter", printBackground: true, preferCSSPageSize: true });
     return new Uint8Array(pdf);
   } finally {
-    await browser.close();
+    await context.close().catch(() => {});
+    await Promise.resolve(browser.disconnect()).catch(() => {});
   }
 };
 
@@ -175,7 +178,47 @@ export class PdfUnavailable extends Error {
   }
 }
 
-/** The PDF for the quote's current version, rendering and caching it in R2 if needed. */
+export async function quotePdfKey(
+  workspaceId: string,
+  quoteId: string,
+  version: number,
+  settings: QuoteSettings,
+  workspaceName: string,
+): Promise<string> {
+  const hash = (await sha256(JSON.stringify({ seller: settings.seller, paper: settings.paper, workspaceName }))).slice(0, 12);
+  return `quotes/${workspaceId}/${quoteId}/v${version}-${hash}.pdf`;
+}
+
+/** Render a quote to PDF bytes without writing to R2 (lets send verify rendering before locking a draft). */
+export async function renderQuotePdfBytes(
+  env: Env,
+  quote: Values,
+  settings: QuoteSettings,
+  workspaceName: string,
+  render: PdfRenderer = rendererFor(env),
+): Promise<Uint8Array> {
+  return render(env, quoteHtml(quote, settings, workspaceName), settings.paper);
+}
+
+/** Store already-rendered PDF bytes in R2 and point the quote at the new key, deleting any replaced file. */
+export async function storeQuotePdf(
+  env: Env,
+  workspaceId: string,
+  workspaceName: string,
+  quoteId: string,
+  version: number,
+  settings: QuoteSettings,
+  bytes: Uint8Array,
+): Promise<string> {
+  const stub = env.WORKSPACE.getByName(workspaceId);
+  const key = await quotePdfKey(workspaceId, quoteId, version, settings, workspaceName);
+  await env.FILES.put(key, bytes, { httpMetadata: { contentType: "application/pdf" } });
+  const replaced = await stub.setQuotePdf(quoteId, version, key);
+  if (replaced && replaced !== key) await env.FILES.delete(replaced);
+  return key;
+}
+
+/** The PDF for the quote's current version and settings, rendering and caching it in R2 if needed. */
 export async function ensureQuotePdf(
   env: Env,
   workspaceId: string,
@@ -184,14 +227,13 @@ export async function ensureQuotePdf(
   render: PdfRenderer = rendererFor(env),
 ): Promise<{ key: string; filename: string; quote: Values }> {
   const stub = env.WORKSPACE.getByName(workspaceId);
-  const q = (await stub.getQuote(quoteId)) as Values;
+  const [q, settings] = (await Promise.all([stub.getQuote(quoteId), stub.quoteSettings()])) as [Values, QuoteSettings];
   const filename = quoteFilename(q);
-  if (q.pdf_key && q.pdf_version === q.version && (await env.FILES.head(q.pdf_key as string))) return { key: q.pdf_key as string, filename, quote: q };
-  const settings = (await stub.quoteSettings()) as QuoteSettings;
-  const bytes = await render(env, quoteHtml(q, settings, workspaceName), settings.paper);
-  const key = `quotes/${workspaceId}/${quoteId}/v${q.version}.pdf`;
-  await env.FILES.put(key, bytes, { httpMetadata: { contentType: "application/pdf" } });
-  const replaced = await stub.setQuotePdf(quoteId, q.version as number, key);
-  if (replaced) await env.FILES.delete(replaced);
+  const expectedKey = await quotePdfKey(workspaceId, quoteId, q.version as number, settings, workspaceName);
+  if (q.pdf_key === expectedKey && q.pdf_version === q.version && (await env.FILES.head(expectedKey))) {
+    return { key: expectedKey, filename, quote: q };
+  }
+  const bytes = await renderQuotePdfBytes(env, q, settings, workspaceName, render);
+  const key = await storeQuotePdf(env, workspaceId, workspaceName, quoteId, q.version as number, settings, bytes);
   return { key, filename, quote: q };
 }

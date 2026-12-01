@@ -499,16 +499,29 @@ export class WorkspaceDO extends DurableObject<Env> {
    * Returns the raw email files and activity ids the caller must also purge
    * (R2 and Vectorize). Backups age out within 30 days.
    */
-  async erasePerson(id: string, actor: Actor): Promise<{ raw_keys: string[]; activity_ids: string[]; deleted: number; redacted: number }> {
+  async erasePerson(
+    id: string,
+    actor: Actor,
+  ): Promise<{ raw_keys: string[]; activity_ids: string[]; redacted_activity_ids: string[]; deleted: number; redacted: number }> {
     const raw_keys: string[] = [];
     const activity_ids: string[] = [];
+    const redacted_activity_ids: string[] = [];
     let deleted = 0;
     let redacted = 0;
+    const redactText = (text: string, needles: string[]) => {
+      let out = text;
+      for (const n of needles) {
+        if (!n) continue;
+        out = out.replace(new RegExp(n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"), "[erased]");
+      }
+      return out;
+    };
     this.ctx.storage.transactionSync(() => {
       const person = this.sql.exec(`SELECT * FROM people WHERE id = ?`, id).toArray()[0];
       if (!person) throw new AppError("not_found", "Person not found");
       const email = (person.email as string | null)?.toLowerCase() ?? null;
-      const names = [person.first_name, person.last_name].filter(Boolean).join(" ");
+      const names = [person.first_name, person.last_name].filter(Boolean).join(" ").trim();
+      const needles = [email, names.length > 2 ? names : null].filter((x): x is string => !!x);
       const acts = this.sql
         .exec(`SELECT a.id, a.body, a.subject, a.metadata FROM activity_links l JOIN activities a ON a.id = l.activity_id WHERE l.object_type = 'people' AND l.object_id = ?`, id)
         .toArray();
@@ -533,23 +546,37 @@ export class WorkspaceDO extends DurableObject<Env> {
                 ? { email: "[erased]", name: null }
                 : v;
           for (const k of ["from", "to", "cc", "forwarded"]) if (k in meta) meta[k] = scrub(meta[k]);
-          let body = (a.body as string) ?? "";
-          if (email) body = body.split(email).join("[erased]");
-          if (names.length > 2) body = body.split(names).join("[erased]");
-          this.sql.exec(`UPDATE activities SET body = ?, metadata = ? WHERE id = ?`, body, JSON.stringify(meta), a.id);
+          const body = redactText((a.body as string) ?? "", needles);
+          const subject = a.subject != null ? redactText(a.subject as string, needles) : null;
+          this.sql.exec(`UPDATE activities SET subject = ?, body = ?, metadata = ? WHERE id = ?`, subject, body, JSON.stringify(meta), a.id);
           this.sql.exec(`DELETE FROM activity_links WHERE activity_id = ? AND object_type = 'people' AND object_id = ?`, a.id, id);
           this.index("activities", a.id as string);
+          redacted_activity_ids.push(a.id as string);
           redacted++;
         }
       }
+      const linkedDeals = this.sql.exec(`SELECT id FROM deals WHERE person_id = ?`, id).toArray();
       this.sql.exec(`UPDATE deals SET person_id = NULL WHERE person_id = ?`, id);
       this.sql.exec(`UPDATE records SET person_id = NULL WHERE person_id = ?`, id);
-      // Quotes keep a copy of who they were addressed to: scrub it and drop rendered PDFs.
-      for (const q of this.sql.exec(`SELECT id, bill_to, pdf_key FROM quotes WHERE json_extract(bill_to, '$.person_id') = ?`, id).toArray()) {
-        const bill = { ...JSON.parse(q.bill_to as string), person_id: null, person_name: "[erased]", person_email: null };
-        this.sql.exec(`UPDATE quotes SET bill_to = ?, sent_to = CASE WHEN sent_to IS NOT NULL THEN '[erased]' END, pdf_key = NULL, pdf_version = NULL WHERE id = ?`, JSON.stringify(bill), q.id);
+      // Quotes keep a copy of who they were addressed/sent to: scrub it and drop rendered PDFs.
+      const quotes = email
+        ? this.sql
+            .exec(`SELECT id, bill_to, sent_to, pdf_key FROM quotes WHERE json_extract(bill_to, '$.person_id') = ? OR lower(coalesce(sent_to, '')) = ?`, id, email)
+            .toArray()
+        : this.sql.exec(`SELECT id, bill_to, sent_to, pdf_key FROM quotes WHERE json_extract(bill_to, '$.person_id') = ?`, id).toArray();
+      for (const q of quotes) {
+        const parsedBill = JSON.parse((q.bill_to as string) || "{}") as Record<string, unknown>;
+        const matchesBill =
+          parsedBill.person_id === id || (!!email && String(parsedBill.person_email ?? "").toLowerCase() === email);
+        const bill = matchesBill ? { ...parsedBill, person_id: null, person_name: "[erased]", person_email: null } : parsedBill;
+        const sentTo = q.sent_to != null ? "[erased]" : null;
+        this.sql.exec(`UPDATE quotes SET bill_to = ?, sent_to = ?, pdf_key = NULL, pdf_version = NULL WHERE id = ?`, JSON.stringify(bill), sentTo, q.id);
         if (q.pdf_key) raw_keys.push(q.pdf_key as string);
       }
+      this.sql.exec(`DELETE FROM reply_tokens WHERE person_id = ?`, id);
+      this.sql.exec(`DELETE FROM ai_cache WHERE key LIKE ?`, `summary:people:${id}:%`);
+      if (person.company_id) this.sql.exec(`DELETE FROM ai_cache WHERE key LIKE ?`, `summary:companies:${person.company_id}:%`);
+      for (const d of linkedDeals) this.sql.exec(`DELETE FROM ai_cache WHERE key LIKE ?`, `summary:deals:${d.id}:%`);
       this.sql.exec(`DELETE FROM tasks WHERE related_type = 'people' AND related_id = ?`, id);
       this.sql.exec(`DELETE FROM suggestions WHERE object_type = 'people' AND object_id = ?`, id);
       this.sql.exec(`UPDATE events SET data = '{}' WHERE object_type = 'people' AND object_id = ?`, id);
@@ -558,7 +585,7 @@ export class WorkspaceDO extends DurableObject<Env> {
       this.event("erased", "people", id, actor.id, { activities_deleted: deleted, activities_redacted: redacted });
     });
     this.broadcast({ type: "change", object_type: "people", id, op: "delete", actor_id: actor.id });
-    return { raw_keys, activity_ids, deleted, redacted };
+    return { raw_keys, activity_ids, redacted_activity_ids, deleted, redacted };
   }
 
   /** Page of activity ids (for purging vectors when a workspace is deleted). */
@@ -945,7 +972,7 @@ export class WorkspaceDO extends DurableObject<Env> {
             if (!id) id = (this.sql.exec(`SELECT id FROM companies WHERE lower(name) = lower(?) AND deleted_at IS NULL LIMIT 1`, r.name as string).toArray()[0]?.id as string) ?? null;
             const data = { name: r.name, domain: r.domain ?? undefined, industry: r.industry ?? undefined, size: r.size ?? undefined, description: r.description ?? undefined };
             if (id) {
-              this.fillEmpty("companies", id, data);
+              this.fillEmpty("companies", id, data, actor);
               updated++;
             } else {
               id = this.insertRecord("companies", data, actor);
@@ -957,7 +984,7 @@ export class WorkspaceDO extends DurableObject<Env> {
             if (!id && r.email) id = (this.sql.exec(`SELECT id FROM people WHERE email = ? AND deleted_at IS NULL`, r.email as string).toArray()[0]?.id as string) ?? null;
             const data = { first_name: r.first_name, last_name: r.last_name ?? undefined, email: r.email ?? undefined, phone: r.phone ?? undefined, title: r.title ?? undefined, company_id: companyFor(r) ?? undefined };
             if (id) {
-              this.fillEmpty("people", id, data);
+              this.fillEmpty("people", id, data, actor);
               updated++;
             } else {
               id = this.insertRecord("people", data, actor);
@@ -978,10 +1005,19 @@ export class WorkspaceDO extends DurableObject<Env> {
             };
             let id = alive("deals", mapGet("deals", r.ext_id));
             if (id) {
-              const cur = this.sql.exec(`SELECT stage_id FROM deals WHERE id = ?`, id).one();
+              const cur = this.sql.exec(`SELECT * FROM deals WHERE id = ?`, id).one();
               const values = this.prepareValues("deals", data, cur as never);
               const sets = Object.keys(values);
-              if (sets.length) this.sql.exec(`UPDATE deals SET ${sets.map((k) => `${k} = ?`).join(", ")}, updated_at = ?, version = version + 1 WHERE id = ?`, ...(Object.values(values) as SqlStorageValue[]), Date.now(), id);
+              if (sets.length) {
+                const now = Date.now();
+                this.sql.exec(`UPDATE deals SET ${sets.map((k) => `${k} = ?`).join(", ")}, updated_at = ?, version = version + 1 WHERE id = ?`, ...(Object.values(values) as SqlStorageValue[]), now, id);
+                if (values.stage_id && values.stage_id !== cur.stage_id) {
+                  this.onStageChange(id, cur.stage_id as string, values.stage_id as string, actor.id, now);
+                }
+                const diff: Values = {};
+                for (const k of sets) if (cur[k] !== values[k]) diff[k] = { from: cur[k], to: values[k] };
+                if (Object.keys(diff).length) this.event("updated", "deals", id, actor.id, diff);
+              }
               this.index("deals", id);
               updated++;
             } else {
@@ -1042,7 +1078,7 @@ export class WorkspaceDO extends DurableObject<Env> {
   }
 
   /** On re-import, only fill fields that are still empty: never overwrite edits made in this CRM. */
-  private fillEmpty(type: "companies" | "people", id: string, data: Values) {
+  private fillEmpty(type: "companies" | "people", id: string, data: Values, actor: Actor) {
     const cur = this.sql.exec(`SELECT * FROM ${type} WHERE id = ?`, id).one();
     const patch: Values = {};
     for (const [k, v] of Object.entries(data)) if (v != null && v !== "" && (cur[k] == null || cur[k] === "")) patch[k] = v;
@@ -1052,6 +1088,9 @@ export class WorkspaceDO extends DurableObject<Env> {
     if (!keys.length) return;
     this.sql.exec(`UPDATE ${type} SET ${keys.map((k) => `${k} = ?`).join(", ")}, updated_at = ?, version = version + 1 WHERE id = ?`, ...(Object.values(values) as SqlStorageValue[]), Date.now(), id);
     this.index(type, id);
+    const diff: Values = {};
+    for (const k of keys) diff[k] = { from: cur[k] ?? null, to: values[k] };
+    this.event("updated", type, id, actor.id, diff);
   }
 
   /**
@@ -1153,7 +1192,7 @@ export class WorkspaceDO extends DurableObject<Env> {
     if (!wid) return;
     const pending = this.sql.exec(`SELECT * FROM events WHERE dispatched = 0 ORDER BY seq LIMIT 100`).toArray();
     if (!pending.length) return;
-    const hooks = this.rows(`SELECT id, url, secret, events FROM webhooks WHERE enabled = 1`);
+    const hooks = this.rows(`SELECT id, events FROM webhooks WHERE enabled = 1`);
     const autos = this.rows(`SELECT * FROM automations WHERE enabled = 1`);
 
     const messages: { body: QueueMessage }[] = [];
@@ -1166,7 +1205,7 @@ export class WorkspaceDO extends DurableObject<Env> {
       if (subscribed.length) {
         const event = fitWebhookEvent(this.webhookEvent(wid, e, name));
         for (const h of subscribed) {
-          messages.push({ body: { kind: "webhook", workspace_id: wid, webhook_id: h.id as string, url: h.url as string, secret: h.secret as string, event } });
+          messages.push({ body: { kind: "webhook", workspace_id: wid, webhook_id: h.id as string, event } });
         }
       }
       // Look up a company's website when it gets (or changes) its domain.
@@ -1207,9 +1246,9 @@ export class WorkspaceDO extends DurableObject<Env> {
         if (!/already exists/i.test(String(err))) throw err;
       }
     }
+    for (const [a, e] of immediate) await this.runAutomation(a, e, false);
     const last = pending[pending.length - 1].seq as number;
     this.sql.exec(`UPDATE events SET dispatched = 1 WHERE dispatched = 0 AND seq <= ?`, last);
-    for (const [a, e] of immediate) await this.runAutomation(a, e, false);
 
     if (this.sql.exec(`SELECT 1 FROM events WHERE dispatched = 0 LIMIT 1`).toArray().length) {
       await this.ctx.storage.setAlarm(Date.now() + 50);
@@ -1285,6 +1324,7 @@ export class WorkspaceDO extends DurableObject<Env> {
                 .first<{ email: string }>()
             : null;
           if (!owner) continue; // No owner to notify: nothing to do.
+          if (!(await this.reserveDaily("email"))) throw new AppError("rate_limited", "Daily workspace email limit reached");
           await this.env.EMAIL.send({
             from: { email: this.env.MAIL_FROM, name: "CRM automations" },
             to: owner.email,
@@ -1295,6 +1335,12 @@ export class WorkspaceDO extends DurableObject<Env> {
       }
       return finish("done", null);
     } catch (err) {
+      if (recheck && !(err instanceof AppError)) {
+        // Release the run claim so AutomationWorkflow's retry policy can re-attempt transient failures.
+        this.sql.exec(`DELETE FROM automation_runs WHERE automation_id = ? AND event_seq = ?`, a.id as string, e.seq);
+        this.sql.exec(`UPDATE automations SET last_run_at = ?, last_error = ? WHERE id = ?`, Date.now(), String(err).slice(0, 300), a.id as string);
+        throw err;
+      }
       return finish("failed", err instanceof AppError ? err.detail : String(err).slice(0, 300));
     }
   }
@@ -1363,17 +1409,21 @@ export class WorkspaceDO extends DurableObject<Env> {
     if (r.rowsWritten === 0) throw new AppError("not_found", "Webhook not found");
   }
 
+  /** Look up current webhook URL, secret, and enabled status at delivery time. */
+  async webhookForDelivery(id: string): Promise<{ url: string; secret: string; enabled: boolean } | null> {
+    const h = this.sql.exec(`SELECT url, secret, enabled FROM webhooks WHERE id = ?`, id).toArray()[0];
+    return h ? { url: h.url as string, secret: h.secret as string, enabled: Boolean(h.enabled) } : null;
+  }
+
   /** A one-off test delivery, bypassing the outbox. */
   async pingWebhook(id: string): Promise<void> {
-    const h = this.rows(`SELECT id, url, secret FROM webhooks WHERE id = ?`, id)[0];
+    const h = this.sql.exec(`SELECT id FROM webhooks WHERE id = ?`, id).toArray()[0];
     if (!h) throw new AppError("not_found", "Webhook not found");
     const wid = this.workspaceId()!;
     await this.env.EVENTS.send({
       kind: "webhook",
       workspace_id: wid,
       webhook_id: id,
-      url: h.url as string,
-      secret: h.secret as string,
       event: {
         id: `evt_${wid}_ping_${ulid()}`,
         type: "ping",
@@ -1475,7 +1525,12 @@ export class WorkspaceDO extends DurableObject<Env> {
       .toArray();
     return groups.map((g) => {
       const ids = String(g.ids).split(",");
-      return this.rows(`${SELECT[type]} WHERE t.id IN (${ids.map(() => "?").join(",")}) ORDER BY t.created_at`, ...ids);
+      const rows: Values[] = [];
+      for (let i = 0; i < ids.length; i += 50) {
+        const chunk = ids.slice(i, i + 50);
+        rows.push(...this.rows(`${SELECT[type]} WHERE t.id IN (${chunk.map(() => "?").join(",")})`, ...chunk));
+      }
+      return rows.sort((a, b) => Number(a.created_at) - Number(b.created_at));
     });
   }
 
@@ -1527,10 +1582,12 @@ export class WorkspaceDO extends DurableObject<Env> {
         [[type, winnerId]],
       );
       this.event("merged", type, winnerId, actor.id, { merged_id: loserId });
+      this.event("deleted", type, loserId, actor.id, { merged_into: winnerId });
       this.unindex(type, loserId);
       this.index(type, winnerId);
     });
     this.broadcast({ type: "change", object_type: type, id: winnerId, op: "update", actor_id: actor.id });
+    this.broadcast({ type: "change", object_type: type, id: loserId, op: "delete", actor_id: actor.id });
     return this.get(type, winnerId);
   }
 
@@ -1569,10 +1626,15 @@ export class WorkspaceDO extends DurableObject<Env> {
     return r ? { person_id: r.person_id as string, user_id: r.user_id as string } : null;
   }
 
+  /** Whether an email with this Message-ID has already been logged. */
+  async hasEmailMessage(messageId: string): Promise<boolean> {
+    return this.sql.exec(`SELECT 1 FROM activities WHERE source = 'email' AND external_id = ? LIMIT 1`, messageId).toArray().length > 0;
+  }
+
   /** Log a customer's reply on the person, their company and open deals. Deduped by Message-ID. */
   async logReply(input: { person_id: string; user_id: string; message_id: string; subject: string; text: string; from: EmailAddress; occurred_at: number; raw_key: string | null }): Promise<string | null> {
     const existing = this.sql.exec(`SELECT id FROM activities WHERE source = 'email' AND external_id = ?`, input.message_id).toArray()[0];
-    if (existing) return existing.id as string;
+    if (existing) return null;
     const id = this.ctx.storage.transactionSync(() => {
       const person = this.sql.exec(`SELECT id, company_id FROM people WHERE id = ? AND deleted_at IS NULL`, input.person_id).toArray()[0];
       if (!person) return null;
@@ -1709,7 +1771,7 @@ export class WorkspaceDO extends DurableObject<Env> {
         `INSERT INTO quotes (id, number, deal_id, title, currency, valid_until, discount_bp, tax_bp, tax_label, notes, terms, created_by, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         id, number, input.deal_id, input.title ?? (deal.name as string), deal.currency as string, validUntil,
-        input.discount_bp, input.tax_bp || settings.default_tax_bp, input.tax_label ?? settings.tax_label, input.notes ?? null,
+        input.discount_bp, input.tax_bp ?? settings.default_tax_bp, input.tax_label ?? settings.tax_label, input.notes ?? null,
         input.terms ?? (settings.default_terms || null), actor.id, now, now,
       );
       this.writeQuoteLines(id, deal.currency as string, input.lines);
@@ -1878,16 +1940,32 @@ export class WorkspaceDO extends DurableObject<Env> {
   /** Which directory listings are already companies here: linked before, or same website domain. */
   async directoryMatches(places: { id: string; domain: string | null }[]): Promise<Record<string, string>> {
     const out: Record<string, string> = {};
-    for (const p of places) {
-      const linked = this.sql
+    if (!places.length) return out;
+    const byExternal = new Map<string, string>();
+    for (let i = 0; i < places.length; i += 50) {
+      const ids = places.slice(i, i + 50).map((p) => p.id);
+      for (const r of this.sql
         .exec(
-          `SELECT c.id FROM import_map m JOIN companies c ON c.id = m.object_id AND c.deleted_at IS NULL
-           WHERE m.source = 'directory' AND m.object_type = 'companies' AND m.external_id = ?`,
-          p.id,
+          `SELECT m.external_id, c.id FROM import_map m JOIN companies c ON c.id = m.object_id AND c.deleted_at IS NULL
+           WHERE m.source = 'directory' AND m.object_type = 'companies' AND m.external_id IN (${ids.map(() => "?").join(",")})`,
+          ...ids,
         )
-        .toArray()[0];
-      const byDomain = !linked && p.domain ? this.sql.exec(`SELECT id FROM companies WHERE domain = ? AND deleted_at IS NULL`, p.domain).toArray()[0] : null;
-      const hit = (linked ?? byDomain)?.id as string | undefined;
+        .toArray()) {
+        byExternal.set(r.external_id as string, r.id as string);
+      }
+    }
+    const needDomain = [...new Set(places.filter((p) => !byExternal.has(p.id) && p.domain).map((p) => p.domain as string))];
+    const byDomain = new Map<string, string>();
+    for (let i = 0; i < needDomain.length; i += 50) {
+      const domains = needDomain.slice(i, i + 50);
+      for (const r of this.sql
+        .exec(`SELECT domain, id FROM companies WHERE deleted_at IS NULL AND domain IN (${domains.map(() => "?").join(",")})`, ...domains)
+        .toArray()) {
+        byDomain.set(r.domain as string, r.id as string);
+      }
+    }
+    for (const p of places) {
+      const hit = byExternal.get(p.id) ?? (p.domain ? byDomain.get(p.domain) : undefined);
       if (hit) out[p.id] = hit;
     }
     return out;
@@ -1932,7 +2010,7 @@ export class WorkspaceDO extends DurableObject<Env> {
         if (existing) {
           id = existing.id as string;
           const { name: _n, ...rest } = data;
-          this.fillEmpty("companies", id, rest);
+          this.fillEmpty("companies", id, rest, actor);
         } else {
           id = this.insertRecord("companies", data, actor);
         }
@@ -2479,14 +2557,16 @@ export class WorkspaceDO extends DurableObject<Env> {
     // Scheduled after the current synchronous transaction finishes.
     if (!this.dispatchScheduled) {
       this.dispatchScheduled = true;
-      queueMicrotask(() => {
-        this.dispatchScheduled = false;
-        if (this.wiped) return;
-        this.ctx.storage
-          .getAlarm()
-          .then((at) => (at === null ? this.ctx.storage.setAlarm(Date.now() + 200) : undefined))
-          .catch((err) => console.error("schedule dispatch failed", err));
-      });
+      this.ctx.waitUntil(
+        Promise.resolve()
+          .then(async () => {
+            this.dispatchScheduled = false;
+            if (this.wiped) return;
+            const at = await this.ctx.storage.getAlarm();
+            if (at === null) await this.ctx.storage.setAlarm(Date.now() + 200);
+          })
+          .catch((err) => console.error("schedule dispatch failed", err)),
+      );
     }
   }
 
@@ -2867,11 +2947,19 @@ function parseRow(row: Row): Values {
 }
 
 function encodeCursor(v: [SqlStorageValue, string]): string {
-  return btoa(JSON.stringify(v));
+  const bytes = new TextEncoder().encode(JSON.stringify(v));
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 function decodeCursor(c: string): [SqlStorageValue, string] {
   try {
-    const v = JSON.parse(atob(c));
+    const b64 = c.replace(/-/g, "+").replace(/_/g, "/");
+    const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
+    const bin = atob(padded);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const v = JSON.parse(new TextDecoder().decode(bytes));
     if (Array.isArray(v) && v.length === 2 && typeof v[1] === "string") return v as [SqlStorageValue, string];
   } catch {
     // fall through

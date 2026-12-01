@@ -200,6 +200,9 @@ function WorkspaceSettings() {
   const toast = useToast();
   const current = me.data?.workspaces.find((w) => w.id === wid)?.name ?? "";
   const [name, setName] = useState(current);
+  useEffect(() => {
+    setName(current);
+  }, [wid, current]);
   const save = useMutation({
     mutationFn: () => api(`/w/${wid}`, { method: "PATCH", body: { name: name.trim() } }),
     onSuccess: () => {
@@ -767,6 +770,7 @@ function Import() {
       setRows(null);
       setInputKey((k) => k + 1);
       invalidateRecords(qc, wid);
+      if (objectId) invalidateConfig(qc, wid, "objects");
     },
   });
 

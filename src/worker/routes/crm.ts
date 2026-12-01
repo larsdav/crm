@@ -14,7 +14,7 @@ import {
   companyInput,
   recordInput,
 } from "../../shared/schema";
-import { type AppEnv, type Ctx, jsonBody, parse, requireRole, workspaceStub } from "../lib/context";
+import { type AppEnv, type Ctx, jsonBody, parse, parseIfMatch, requireRole, workspaceStub } from "../lib/context";
 import { AppError } from "../lib/errors";
 import { hybridSearch } from "../lib/search";
 
@@ -176,9 +176,7 @@ crm.patch("/:type/:id", async (c) => {
   const type = objectType(c);
   const patch = parse(inputSchemas[type].partial(), await jsonBody(c));
   // Optimistic concurrency: clients send If-Match: "<version>".
-  const ifMatch = c.req.header("if-match");
-  const version = ifMatch ? Number(ifMatch.replace(/\D/g, "")) : undefined;
-  return c.json(await stub(c).update(type, recordId(c), patch, actor(c), Number.isFinite(version) ? version : undefined));
+  return c.json(await stub(c).update(type, recordId(c), patch, actor(c), parseIfMatch(c)));
 });
 
 crm.delete("/:type/:id", async (c) => {

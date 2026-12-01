@@ -257,6 +257,7 @@ authMethods.get("/auth/oauth/:provider/callback", async (c) => {
 
     const tokenRes = await fetch(p.token, {
       method: "POST",
+      signal: AbortSignal.timeout(8_000),
       headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
       body: new URLSearchParams({
         grant_type: "authorization_code",
@@ -295,13 +296,11 @@ async function findOrCreateUser(env: Env, provider: string, subject: string, ema
     await env.DB.prepare(`UPDATE users SET last_login_at = ? WHERE id = ?`).bind(now, linked.user_id).run();
     return linked.user_id;
   }
-  let user = await env.DB.prepare(`SELECT id FROM users WHERE email = ?`).bind(email).first<{ id: string }>();
-  if (!user) {
-    user = { id: ulid() };
-    await env.DB.prepare(`INSERT INTO users (id, email, name, created_at) VALUES (?, ?, ?, ?)`).bind(user.id, email, name, now).run();
-  }
+  await env.DB.prepare(`INSERT OR IGNORE INTO users (id, email, name, created_at) VALUES (?, ?, ?, ?)`).bind(ulid(), email, name, now).run();
+  const user = await env.DB.prepare(`SELECT id FROM users WHERE email = ?`).bind(email).first<{ id: string }>();
+  if (!user) throw new Error("Failed to resolve user");
   await env.DB.batch([
-    env.DB.prepare(`INSERT INTO user_identities (provider, subject, user_id, email, created_at) VALUES (?, ?, ?, ?, ?)`).bind(provider, subject, user.id, email, now),
+    env.DB.prepare(`INSERT OR IGNORE INTO user_identities (provider, subject, user_id, email, created_at) VALUES (?, ?, ?, ?, ?)`).bind(provider, subject, user.id, email, now),
     env.DB.prepare(`UPDATE users SET last_login_at = ? WHERE id = ?`).bind(now, user.id),
   ]);
   return user.id;
@@ -337,8 +336,10 @@ async function findKey(url: string, kid: string | undefined): Promise<JsonWebKey
     if (k) return k;
   }
   // Unknown kid or stale cache: refetch (keys rotate).
-  const res = await fetch(url);
-  const { keys } = (await res.json()) as { keys: JsonWebKey[] };
+  const res = await fetch(url, { signal: AbortSignal.timeout(8_000) });
+  if (!res.ok) throw new Error(`JWKS fetch failed: ${res.status}`);
+  const { keys } = (await res.json()) as { keys?: JsonWebKey[] };
+  if (!Array.isArray(keys)) throw new Error("Invalid JWKS response");
   jwksCache.set(url, { at: Date.now(), keys });
   const k = pick(keys);
   if (!k) throw new Error("Signing key not found");

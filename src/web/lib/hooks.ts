@@ -68,15 +68,17 @@ const LIVE_CONFIG: Record<string, string[]> = { fields: ["fields", "reports"], o
  * itself are skipped: the mutation already refreshed what it touched, and refetching
  * again on the echo would double every request.
  */
-export function useLiveUpdates(wid: string, userId: string | undefined) {
+export function useLiveUpdates(wid: string, userId: string | undefined, enabled = true) {
   const qc = useQueryClient();
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const me = useRef(userId);
   me.current = userId;
   useEffect(() => {
+    if (!enabled) return;
     let ws: WebSocket | null = null;
     let ping: ReturnType<typeof setInterval> | undefined;
     let retry = 0;
+    let immediateFailures = 0;
     let stopped = false;
     let reconnect: ReturnType<typeof setTimeout> | undefined;
     let opening: ReturnType<typeof setTimeout> | undefined;
@@ -103,9 +105,13 @@ export function useLiveUpdates(wid: string, userId: string | undefined) {
       timer.current = setTimeout(flush, 150);
     };
     const connect = () => {
+      if (stopped || !navigator.onLine) return;
+      let opened = false;
       const proto = location.protocol === "https:" ? "wss" : "ws";
       ws = new WebSocket(`${proto}://${location.host}/api/w/${wid}/live`);
       ws.onopen = () => {
+        opened = true;
+        immediateFailures = 0;
         // Catch up on anything missed while disconnected.
         if (retry > 0) invalidate("*");
         retry = 0;
@@ -124,23 +130,36 @@ export function useLiveUpdates(wid: string, userId: string | undefined) {
       };
       ws.onclose = (e) => {
         clearInterval(ping);
-        if (stopped || e.code === 4403) return;
+        if (stopped || e.code === 4403 || e.code === 4404 || !navigator.onLine) return;
+        if (!opened) {
+          immediateFailures++;
+          // Repeated immediate rejections usually mean the session expired: re-check /me.
+          if (immediateFailures === 2) qc.invalidateQueries({ queryKey: ["me"] });
+        }
         const delay = Math.min(30_000, 1000 * 2 ** retry++) * (0.5 + Math.random() / 2);
         reconnect = setTimeout(connect, delay);
       };
     };
+    const onOnline = () => {
+      if (stopped || ws?.readyState === WebSocket.OPEN || ws?.readyState === WebSocket.CONNECTING) return;
+      clearTimeout(reconnect);
+      retry = 0;
+      connect();
+    };
+    window.addEventListener("online", onOnline);
     // Deferred a tick so a mount that is immediately torn down (StrictMode, fast navigation)
     // never opens a socket just to close it.
     opening = setTimeout(connect, 0);
     return () => {
       stopped = true;
+      window.removeEventListener("online", onOnline);
       clearInterval(ping);
       clearTimeout(reconnect);
       clearTimeout(opening);
       if (timer.current) clearTimeout(timer.current);
       ws?.close(1000);
     };
-  }, [wid, qc]);
+  }, [wid, qc, enabled]);
 }
 
 /** Global keyboard shortcut helper; ignores keystrokes while typing in fields. */

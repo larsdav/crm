@@ -21,27 +21,32 @@ const MIN_SEMANTIC_SCORE = 0.6;
  */
 export async function hybridSearch(env: Env, workspaceId: string, q: string, limit = 20): Promise<Hit[]> {
   const stub = env.WORKSPACE.getByName(workspaceId);
-  const keyword = (await stub.search(q, limit)).map((h) => ({ ...(h as unknown as Omit<Hit, "match">), match: "keyword" as const }));
-  if (!vectorsEnabled(env) || q.trim().length < 4) return keyword;
+  const keywordPromise = stub.search(q, limit).then((rows) => rows.map((h) => ({ ...(h as unknown as Omit<Hit, "match">), match: "keyword" as const })));
+  if (!vectorsEnabled(env) || q.trim().length < 4) return keywordPromise;
 
-  let semantic: Hit[] = [];
-  try {
-    const [vector] = await embed(env, [q.slice(0, 500)]);
-    const res = await env.VECTORS.query(vector, { topK: 20, filter: { ws: workspaceId }, returnMetadata: "none" });
-    const ids = [...new Set(res.matches.filter((m) => m.score >= MIN_SEMANTIC_SCORE).map((m) => m.id.split(":")[0]))].slice(0, limit);
-    const resolved = (await stub.resolveActivities(ids)) as unknown as Record<string, unknown>[];
-    semantic = resolved.map((a) => ({
-      object_type: "activities",
-      object_id: a.id as string,
-      title: (a.subject as string) || "",
-      snippet: (a.snippet as string) ?? "",
-      target: (a.target as string) ?? null,
-      match: "semantic" as const,
-    }));
-  } catch (err) {
-    // Semantic search is best-effort; keyword results still return.
-    console.error(JSON.stringify({ level: "warn", where: "semantic-search", error: String(err).slice(0, 200) }));
-  }
+  const semanticPromise = (async (): Promise<Hit[]> => {
+    try {
+      const [vector] = await embed(env, [q.slice(0, 500)]);
+      const res = await env.VECTORS.query(vector, { topK: 20, filter: { ws: workspaceId }, returnMetadata: "none" });
+      const ids = [...new Set(res.matches.filter((m) => m.score >= MIN_SEMANTIC_SCORE).map((m) => m.id.split(":")[0]))].slice(0, limit);
+      if (!ids.length) return [];
+      const resolved = (await stub.resolveActivities(ids)) as unknown as Record<string, unknown>[];
+      return resolved.map((a) => ({
+        object_type: "activities",
+        object_id: a.id as string,
+        title: (a.subject as string) || "",
+        snippet: (a.snippet as string) ?? "",
+        target: (a.target as string) ?? null,
+        match: "semantic" as const,
+      }));
+    } catch (err) {
+      // Semantic search is best-effort; keyword results still return.
+      console.error(JSON.stringify({ level: "warn", where: "semantic-search", error: String(err).slice(0, 200) }));
+      return [];
+    }
+  })();
+
+  const [keyword, semantic] = await Promise.all([keywordPromise, semanticPromise]);
 
   const score = new Map<string, { hit: Hit; score: number }>();
   const add = (list: Hit[]) =>

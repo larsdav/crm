@@ -1,10 +1,11 @@
 import { Hono } from "hono";
 import { z } from "zod";
-import { productInput, quoteInput, quotePatch, quoteSettingsInput } from "../../shared/quotes";
-import { type AppEnv, type Ctx, jsonBody, parse, requireRole, workspaceStub } from "../lib/context";
+import { productInput, quoteInput, quotePatch, quoteSettingsInput, type QuoteSettings } from "../../shared/quotes";
+import { type AppEnv, type Ctx, jsonBody, parse, parseIfMatch, requireRole, workspaceStub } from "../lib/context";
 import { AppError } from "../lib/errors";
-import { ensureQuotePdf, PdfUnavailable, quoteHtml } from "../quote-pdf";
+import { ensureQuotePdf, PdfUnavailable, quoteFilename, quoteHtml, renderQuotePdfBytes, storeQuotePdf } from "../quote-pdf";
 import { replyAddress } from "../lib/mail";
+import { takeUserDaily } from "../lib/usage";
 
 /** Price book and quotes, mounted at /api/w/:wid. */
 export const quotes = new Hono<AppEnv>();
@@ -16,10 +17,6 @@ const idParam = (c: Ctx, what = "Quote") => {
   const id = c.req.param("id") ?? "";
   if (!ID.test(id)) throw new AppError("not_found", `${what} not found`);
   return id;
-};
-const version = (c: Ctx) => {
-  const v = Number((c.req.header("if-match") ?? "").replace(/\D/g, ""));
-  return c.req.header("if-match") && Number.isFinite(v) ? v : undefined;
 };
 
 // ------------------------------------------------------------- price book
@@ -58,7 +55,7 @@ quotes.post("/quotes", async (c) => {
 quotes.get("/quotes/:id", async (c) => c.json(await stub(c).getQuote(idParam(c))));
 quotes.patch("/quotes/:id", async (c) => {
   requireRole(c, "member");
-  return c.json(await stub(c).updateQuote(idParam(c), parse(quotePatch, await jsonBody(c, 500_000)), actor(c), version(c)));
+  return c.json(await stub(c).updateQuote(idParam(c), parse(quotePatch, await jsonBody(c, 500_000)), actor(c), parseIfMatch(c)));
 });
 quotes.post("/quotes/:id/status", async (c) => {
   requireRole(c, "member");
@@ -122,18 +119,25 @@ quotes.post("/quotes/:id/send", async (c) => {
   if (!rl.success) throw new AppError("rate_limited", "You're sending a lot of email. Wait a minute and try again.");
   const id = idParam(c);
   const m = c.get("membership");
-  const q = (await stub(c).getQuote(id)) as Record<string, unknown>;
+  const [q, settings] = (await Promise.all([stub(c).getQuote(id), stub(c).quoteSettings()])) as [Record<string, unknown>, QuoteSettings];
   if (q.status === "accepted" || q.status === "declined") throw new AppError("conflict", `This quote was already ${q.status}`);
   const personId = input.person_id ?? (q.deal_person_id as string | null);
   if (!personId) throw new AppError("validation", "Add a contact to the deal, or choose who to send it to");
   const person = (await stub(c).get("people", personId)) as { email?: string | null };
   if (!person.email) throw new AppError("validation", "This person has no email address");
+  if (!(await takeUserDaily(c.env.DB, user.id, "email"))) {
+    throw new AppError("rate_limited", "You've reached today's email limit. It resets at midnight UTC.");
+  }
+  if (!(await stub(c).reserveDaily("email"))) {
+    throw new AppError("rate_limited", "This workspace has reached today's email limit. It resets at midnight UTC.");
+  }
 
-  // Mark as sent first so the emailed PDF is the final (non-draft) version. If the email then
-  // fails, the quote stays "sent" and Send can simply be retried.
-  if (q.status === "draft") await stub(c).setQuoteStatus(id, "sent", actor(c), person.email);
-  const pdf = await renderOrExplain(() => ensureQuotePdf(c.env, m.workspace_id, m.workspace_name, id));
-  const bytes = await (await c.env.FILES.get(pdf.key))!.arrayBuffer();
+  // Render the final (non-draft) PDF before locking the draft, so a PDF outage doesn't freeze an unsent draft.
+  const finalPreview = q.status === "draft" ? { ...q, status: "sent", sent_at: Date.now() } : q;
+  const pdfBytes = await renderOrExplain(() => renderQuotePdfBytes(c.env, finalPreview, settings, m.workspace_name));
+  const updated = q.status === "draft" ? ((await stub(c).setQuoteStatus(id, "sent", actor(c), person.email)) as Record<string, unknown>) : q;
+  const filename = quoteFilename(updated);
+  await storeQuotePdf(c.env, m.workspace_id, m.workspace_name, id, updated.version as number, settings, pdfBytes);
 
   const fromAddress = `${m.inbound_alias}@${c.env.INBOUND_DOMAIN}`;
   const fromName = user.name ?? user.email;
@@ -144,11 +148,11 @@ quotes.post("/quotes/:id/send", async (c) => {
     to: person.email,
     subject: input.subject,
     text: input.message,
-    attachments: [{ disposition: "attachment", filename: pdf.filename, type: "application/pdf", content: bytes }],
+    attachments: [{ disposition: "attachment", filename, type: "application/pdf", content: pdfBytes.slice().buffer }],
   });
   const messageId = (sent as { messageId?: string } | undefined)?.messageId?.replace(/^<|>$/g, "") ?? null;
   await stub(c).logOutboundEmail(
-    { person_id: personId, subject: input.subject, body: `${input.message}\n\n[Attached: ${pdf.filename}]`, message_id: messageId, from: { email: fromAddress, name: fromName }, to: person.email, reply_to: typeof replyTo === "string" ? replyTo : replyTo.email },
+    { person_id: personId, subject: input.subject, body: `${input.message}\n\n[Attached: ${filename}]`, message_id: messageId, from: { email: fromAddress, name: fromName }, to: person.email, reply_to: typeof replyTo === "string" ? replyTo : replyTo.email },
     actor(c),
   );
   return c.json(await stub(c).getQuote(id));

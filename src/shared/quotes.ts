@@ -36,7 +36,7 @@ export const quoteInput = z.object({
   title: text(200).nullable().optional(),
   valid_until: z.iso.date().nullable().optional(),
   discount_bp: bp.default(0),
-  tax_bp: bp.default(0),
+  tax_bp: bp.optional(),
   tax_label: text(40).nullable().optional(),
   notes: text(10_000).nullable().optional(),
   terms: text(10_000).nullable().optional(),

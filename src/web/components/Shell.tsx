@@ -81,7 +81,7 @@ export function Shell() {
   }, [me.data, browserTz, qc]);
 
   const ws = me.data?.workspaces.find((w) => w.id === wid);
-  useLiveUpdates(wid, me.data?.user.id);
+  useLiveUpdates(wid, me.data?.user.id, Boolean(ws && online));
   const objects = useObjects(wid);
   // Warm the feature flags once per workspace so AI panels don't pop in after their page has rendered.
   useFeatures(wid);
@@ -127,6 +127,13 @@ export function Shell() {
         : null,
     [ws, me.data, wid, openCreate],
   );
+
+  useEffect(() => {
+    if (me.error instanceof ApiError && me.error.status === 401) {
+      qc.clear();
+      void clearOfflineData();
+    }
+  }, [me.error, qc]);
 
   if (me.isPending) return <LoadingOrOffline />;
   if (me.error) {

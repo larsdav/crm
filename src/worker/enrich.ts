@@ -69,7 +69,11 @@ export async function safeGet(url: string, fetcher: Fetcher = fetch, accept = "t
       const loc = res.headers.get("location");
       await res.body?.cancel();
       if (!loc) return null;
-      current = new URL(loc, current).toString().replace(/^http:\/\//, "https://");
+      try {
+        current = new URL(loc, current).toString().replace(/^http:\/\//, "https://");
+      } catch {
+        return null;
+      }
       continue;
     }
     const type = res.headers.get("content-type") ?? "";
@@ -265,12 +269,19 @@ export async function parseHomepage(html: string, url: string): Promise<Parsed> 
       if (m && !found[k]) found[k] = m[0].replace(/\/$/, "");
     }
   }
+  const safeDecode = (s: string) => {
+    try {
+      return decodeURIComponent(s);
+    } catch {
+      return s;
+    }
+  };
   const tel = [...links].find((h) => /^tel:/i.test(h));
   // Only shared company inboxes: a mailto link to a named person isn't company data.
   const ROLE = /^(info|hello|hi|contact|sales|support|help|team|office|enquiries|inquiries|admin|press|media|partners|billing|service|customerservice)@/i;
   const mail = [...links]
     .filter((h) => /^mailto:/i.test(h))
-    .map((h) => decodeURIComponent(h.slice(7).split("?")[0]).trim())
+    .map((h) => safeDecode(h.slice(7).split("?")[0]).trim())
     .find((m) => ROLE.test(m));
 
   let size: string | null = null;
@@ -301,7 +312,7 @@ export async function parseHomepage(html: string, url: string): Promise<Parsed> 
       description: clean(str(o.description) ?? meta["og:description"] ?? meta.description ?? meta["twitter:description"], 1000),
       size,
       founded: clean(str(o.foundingDate), 20)?.slice(0, 4) ?? null,
-      phone: clean(str(o.telephone) ?? (tel ? decodeURIComponent(tel.slice(4)) : null), 40)?.replace(/[^\d+()\-.\s x]/gi, "") ?? null,
+      phone: clean(str(o.telephone) ?? (tel ? safeDecode(tel.slice(4)) : null), 40)?.replace(/[^\d+()\-.\s x]/gi, "") ?? null,
       email: clean(str(o.email) ?? mail ?? null, 200)?.replace(/^mailto:/i, "") ?? null,
       address: clean(address, 300),
       links: found,

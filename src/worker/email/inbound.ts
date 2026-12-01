@@ -39,6 +39,9 @@ export async function handleInboundEmail(message: ForwardableEmailMessage, env: 
   if (!senderAuthenticated(trustedAuthResults(parsed.headers, message.headers), sender)) return message.setReject("Sender could not be authenticated");
   const messageId = (parsed.messageId ?? `<${ulid()}@generated>`).slice(0, 500);
 
+  const stub = env.WORKSPACE.getByName(workspace.id);
+  if (parsed.messageId && (await stub.hasEmailMessage(messageId))) return;
+
   // Keep the original for audit/re-processing.
   const rawKey = `emails/${workspace.id}/${ulid()}.eml`;
   await env.FILES.put(rawKey, raw, { httpMetadata: { contentType: "message/rfc822" } });
@@ -47,7 +50,7 @@ export async function handleInboundEmail(message: ForwardableEmailMessage, env: 
   const subject = parsed.subject ?? "(no subject)";
   const forwarded = /^\s*(fwd?|fw)\s*:/i.test(subject) ? parseForwardedParticipants(text) : [];
 
-  await env.WORKSPACE.getByName(workspace.id).logEmail(
+  const logged = await stub.logEmail(
     {
       message_id: messageId,
       subject: subject.replace(/^\s*(fwd?|fw)\s*:\s*/i, ""),
@@ -63,13 +66,66 @@ export async function handleInboundEmail(message: ForwardableEmailMessage, env: 
     },
     { id: actor.id },
   );
+  if (logged.duplicate) await env.FILES.delete(rawKey);
+}
+
+/**
+ * Split an RFC 8601 Authentication-Results header into semicolon-delimited
+ * clauses while stripping nested (comments) and keeping quoted strings intact.
+ */
+function splitAuthClauses(raw: string): string[] {
+  const clauses: string[] = [];
+  let cur = "";
+  let inQuotes = false;
+  let escaped = false;
+  let commentDepth = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (escaped) {
+      if (commentDepth === 0) cur += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && (inQuotes || commentDepth > 0)) {
+      if (commentDepth === 0) cur += ch;
+      escaped = true;
+      continue;
+    }
+    if (!inQuotes) {
+      if (ch === "(") {
+        commentDepth++;
+        continue;
+      }
+      if (ch === ")" && commentDepth > 0) {
+        commentDepth--;
+        if (commentDepth === 0) cur += " ";
+        continue;
+      }
+    }
+    if (commentDepth > 0) continue;
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+      cur += ch;
+      continue;
+    }
+    if (ch === ";" && !inQuotes) {
+      if (cur.trim()) clauses.push(cur.trim().toLowerCase());
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) clauses.push(cur.trim().toLowerCase());
+  return clauses;
 }
 
 /**
  * True when an RFC 8601 Authentication-Results header shows DMARC pass, or
  * SPF/DKIM pass for the sender's own domain (or a parent domain of it).
+ * When `envelopeSender` is supplied (for displayed-From verification), SPF-only
+ * auth also requires the envelope sender to align with `sender`'s domain.
  */
-export function senderAuthenticated(headers: Headers | string, sender: string): boolean {
+export function senderAuthenticated(headers: Headers | string, sender: string, opts?: { envelopeSender?: string }): boolean {
   const domain = sender.split("@")[1]?.toLowerCase();
   if (!domain) return false;
   const aligned = (d: string | undefined) => {
@@ -78,12 +134,12 @@ export function senderAuthenticated(headers: Headers | string, sender: string): 
     return !!v && (v === domain || (v.includes(".") && domain.endsWith(`.${v}`)));
   };
   const raw = typeof headers === "string" ? headers : (headers.get("authentication-results") ?? "");
-  for (const clause of raw.split(";").map((c) => c.trim().toLowerCase())) {
+  for (const clause of splitAuthClauses(raw)) {
     const m = /^(spf|dkim|dmarc)=(\w+)(.*)$/s.exec(clause);
     if (!m || m[2] !== "pass") continue;
     const props = Object.fromEntries([...m[3].matchAll(/([\w.]+)=("[^"]*"|\S+)/g)].map((x) => [x[1], x[2].replace(/"/g, "")]));
     if (m[1] === "dmarc" && aligned(props["header.from"])) return true;
-    if (m[1] === "spf" && aligned(props["smtp.mailfrom"])) return true;
+    if (m[1] === "spf" && aligned(props["smtp.mailfrom"]) && (opts?.envelopeSender === undefined || aligned(opts.envelopeSender))) return true;
     if (m[1] === "dkim" && (aligned(props["header.d"]) || aligned(props["header.i"]))) return true;
   }
   return false;
@@ -107,9 +163,32 @@ export function replyTokenFromAddress(to: string): string | null {
   return m ? m[1].toLowerCase() : null;
 }
 
+function headerValue(parsed: { key: string; value: string }[] | undefined, fallback: Headers, name: string): string {
+  const lower = name.toLowerCase();
+  const h = (parsed ?? []).find((x) => x.key.toLowerCase() === lower);
+  return (h?.value ?? fallback.get(name) ?? "").trim().toLowerCase();
+}
+
+function isAutomatedOrLoop(
+  parsed: { key: string; value: string }[] | undefined,
+  fallback: Headers,
+  envelopeFrom: string,
+  headerFromEmail: string,
+  inboundDomain: string,
+): boolean {
+  if (!envelopeFrom.trim()) return true;
+  const ownSuffix = `@${inboundDomain.toLowerCase()}`;
+  if (envelopeFrom.toLowerCase().endsWith(ownSuffix) || headerFromEmail.toLowerCase().endsWith(ownSuffix)) return true;
+  const autoSubmitted = headerValue(parsed, fallback, "auto-submitted");
+  if (autoSubmitted && autoSubmitted !== "no") return true;
+  const precedence = headerValue(parsed, fallback, "precedence");
+  if (/^(bulk|junk|list|auto_reply)$/i.test(precedence)) return true;
+  return false;
+}
+
 /**
- * Reply capture: always pass the reply on to the rep (so nothing is lost), and
- * log it on the person's timeline only when the sender's own domain
+ * Reply capture: pass genuine replies on to the rep (so nothing is lost), and
+ * log them on the person's timeline only when the displayed From domain
  * authenticated the message, so nobody can plant fake replies.
  */
 async function handleReply(message: ForwardableEmailMessage, env: Env, workspaceId: string, alias: string, token: string): Promise<void> {
@@ -128,8 +207,12 @@ async function handleReply(message: ForwardableEmailMessage, env: Env, workspace
   const from = flatten(parsed.from ? [parsed.from] : [])[0] ?? { email: sender, name: null };
   const subject = parsed.subject ?? "(no subject)";
   const text = parsed.text ?? stripHtml(parsed.html ?? "");
-  // Believe only our own mail server's verdict (the topmost header), never one forged inside the message.
-  const verified = senderAuthenticated(trustedAuthResults(parsed.headers, message.headers), sender);
+  const messageId = (parsed.messageId ?? `<${ulid()}@generated>`).slice(0, 500);
+
+  if (parsed.messageId && (await stub.hasEmailMessage(messageId))) return;
+
+  // Believe only our own mail server's verdict (the topmost header), aligned with the displayed From address.
+  const verified = senderAuthenticated(trustedAuthResults(parsed.headers, message.headers), from.email, { envelopeSender: sender });
 
   let logged = false;
   if (verified) {
@@ -138,16 +221,22 @@ async function handleReply(message: ForwardableEmailMessage, env: Env, workspace
     const id = await stub.logReply({
       person_id: target.person_id,
       user_id: target.user_id,
-      message_id: (parsed.messageId ?? `<${ulid()}@generated>`).slice(0, 500),
+      message_id: messageId,
       subject,
       text,
       from,
       occurred_at: parsed.date ? Date.parse(parsed.date) || Date.now() : Date.now(),
       raw_key: rawKey,
     });
+    if (!id) {
+      await env.FILES.delete(rawKey);
+      if (parsed.messageId && (await stub.hasEmailMessage(messageId))) return;
+    }
     logged = !!id;
   }
   if (!rep) return; // The rep left the workspace: the reply is logged, there's no one to pass it to.
+  if (isAutomatedOrLoop(parsed.headers, message.headers, sender, from.email, env.INBOUND_DOMAIN)) return;
+  if (env.RL_EMAIL && !(await env.RL_EMAIL.limit({ key: `reply:${workspaceId}:${token}` })).success) return;
 
   const note = logged
     ? "Logged to their timeline in the CRM."

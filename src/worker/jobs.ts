@@ -32,6 +32,10 @@ export interface Manifest {
 export class ExportWorkflow extends WorkflowEntrypoint<Env, ExportParams> {
   async run(event: WorkflowEvent<ExportParams>, step: WorkflowStep) {
     const p = event.payload;
+    const exists = await step.do("check workspace", STEP_RETRY, async () =>
+      Boolean(await this.env.DB.prepare(`SELECT 1 FROM workspaces WHERE id = ?`).bind(p.workspace_id).first()),
+    );
+    if (!exists) return { parts: 0, counts: {} };
     const stub = this.env.WORKSPACE.getByName(p.workspace_id);
     const parts: string[] = [];
     const counts: Record<string, number> = {};
@@ -96,7 +100,9 @@ export class RestoreWorkflow extends WorkflowEntrypoint<Env, RestoreParams> {
           for (const line of (await obj.text()).split("\n")) {
             if (!line) continue;
             const { t, r } = JSON.parse(line) as { t: string; r: Record<string, unknown> };
-            byTable.set(t, [...(byTable.get(t) ?? []), r]);
+            let list = byTable.get(t);
+            if (!list) byTable.set(t, (list = []));
+            list.push(r);
           }
           let n = 0;
           for (const [table, rows] of byTable) n += await stub.restoreRows(table, rows);

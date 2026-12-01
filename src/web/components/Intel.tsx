@@ -362,9 +362,13 @@ export function PublicRecords({ company }: { company: Rec }) {
             <div key={s.key} className="text-sm">
               <div className="mb-1 flex items-center gap-2">
                 <Badge tone="accent">{s.label}</Badge>
-                <a className="min-w-0 flex-1 truncate font-medium hover:underline" href={r.url} target="_blank" rel="noopener noreferrer">
-                  {r.name} ↗
-                </a>
+                {httpsOnly(r.url) ? (
+                  <a className="min-w-0 flex-1 truncate font-medium hover:underline" href={httpsOnly(r.url)!} target="_blank" rel="noopener noreferrer">
+                    {r.name} ↗
+                  </a>
+                ) : (
+                  <span className="min-w-0 flex-1 truncate font-medium">{r.name}</span>
+                )}
                 {canEdit && (
                   <Button size="sm" variant="ghost" loading={unlink.isPending && unlink.variables === s.key} onClick={() => unlink.mutate(s.key)}>
                     Unlink
@@ -372,20 +376,23 @@ export function PublicRecords({ company }: { company: Rec }) {
                 )}
               </div>
               <dl className="grid grid-cols-[minmax(90px,140px)_1fr] gap-x-2 gap-y-1">
-                {r.facts.map((f) => (
-                  <div key={f.label} className="contents">
-                    <dt className="text-muted">{f.label}</dt>
-                    <dd className="min-w-0 break-words">
-                      {f.href ? (
-                        <a className="text-accent hover:underline" href={f.href} target="_blank" rel="noopener noreferrer">
-                          {f.value} ↗
-                        </a>
-                      ) : (
-                        f.value
-                      )}
-                    </dd>
-                  </div>
-                ))}
+                {r.facts.map((f) => {
+                  const safeHref = httpsOnly(f.href);
+                  return (
+                    <div key={f.label} className="contents">
+                      <dt className="text-muted">{f.label}</dt>
+                      <dd className="min-w-0 break-words">
+                        {safeHref ? (
+                          <a className="text-accent hover:underline" href={safeHref} target="_blank" rel="noopener noreferrer">
+                            {f.value} ↗
+                          </a>
+                        ) : (
+                          f.value
+                        )}
+                      </dd>
+                    </div>
+                  );
+                })}
               </dl>
               <p className="mt-1 text-xs text-muted">Checked {relative(r.fetched_at)}</p>
             </div>

@@ -13,18 +13,43 @@ export const DIGEST_HOUR = 7;
 /** Must match the hourly entry in wrangler.jsonc "triggers.crons". */
 export const DIGEST_CRON = "7 * * * *";
 
-/** Local date and hour for a timezone; null for an invalid zone. */
-export function localTime(now: number, timeZone: string): { date: string; hour: number } | null {
+const dtfCache = new Map<string, Intl.DateTimeFormat>();
+function tzFormatter(timeZone: string): Intl.DateTimeFormat | null {
+  const cached = dtfCache.get(timeZone);
+  if (cached) return cached;
   try {
-    const parts = Object.fromEntries(
-      new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", hourCycle: "h23" })
-        .formatToParts(new Date(now))
-        .map((p) => [p.type, p.value]),
-    );
-    return { date: `${parts.year}-${parts.month}-${parts.day}`, hour: Number(parts.hour) };
+    const fmt = new Intl.DateTimeFormat("en-CA", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    });
+    if (dtfCache.size < 600) dtfCache.set(timeZone, fmt);
+    return fmt;
   } catch {
     return null;
   }
+}
+
+/** Local date and hour for a timezone; null for an invalid zone. */
+export function localTime(now: number, timeZone: string): { date: string; hour: number } | null {
+  const fmt = tzFormatter(timeZone);
+  if (!fmt) return null;
+  const parts = Object.fromEntries(fmt.formatToParts(new Date(now)).map((p) => [p.type, p.value]));
+  return { date: `${parts.year}-${parts.month}-${parts.day}`, hour: Number(parts.hour) };
+}
+
+/** UTC minus local time in minutes (matches Date.prototype.getTimezoneOffset() sign convention). */
+export function tzOffsetMinutes(now: number, timeZone: string): number {
+  const fmt = tzFormatter(timeZone);
+  if (!fmt) return 0;
+  const parts = Object.fromEntries(fmt.formatToParts(new Date(now)).map((p) => [p.type, p.value]));
+  const localAsUtc = Date.UTC(Number(parts.year), Number(parts.month) - 1, Number(parts.day), Number(parts.hour), Number(parts.minute));
+  const utcMinute = Math.floor(now / 60_000) * 60_000;
+  return Math.round((utcMinute - localAsUtc) / 60_000);
 }
 
 export function validTimeZone(tz: string): boolean {
@@ -108,23 +133,26 @@ export function buildDigest(appUrl: string, name: string | null, sections: Diges
 }
 
 /** Send one user's digest for a local date. Safe to retry: the date is claimed before sending. */
-export async function sendDigest(env: Env, userId: string, date: string): Promise<"sent" | "empty" | "skipped"> {
+export async function sendDigest(env: Env, userId: string, date: string, now = Date.now()): Promise<"sent" | "empty" | "skipped"> {
   const claim = await env.DB.prepare(
     `UPDATE users SET digest_sent_on = ?, unsubscribe_token = coalesce(unsubscribe_token, ?)
-     WHERE id = ? AND digest = 1 AND (digest_sent_on IS NULL OR digest_sent_on <> ?) RETURNING email, name, unsubscribe_token`,
+     WHERE id = ? AND digest = 1 AND (digest_sent_on IS NULL OR digest_sent_on <> ?) RETURNING email, name, timezone, unsubscribe_token`,
   )
     .bind(date, randomToken(24), userId, date)
-    .first<{ email: string; name: string | null; unsubscribe_token: string }>();
+    .first<{ email: string; name: string | null; timezone: string | null; unsubscribe_token: string }>();
   if (!claim) return "skipped";
   const { results: workspaces } = await env.DB.prepare(
     `SELECT w.id, w.name FROM memberships m JOIN workspaces w ON w.id = m.workspace_id WHERE m.user_id = ? AND m.role <> 'viewer' ORDER BY w.created_at`,
   )
     .bind(userId)
     .all<{ id: string; name: string }>();
-  const sections: DigestSection[] = [];
-  for (const w of workspaces) {
-    sections.push({ workspace: w, today: (await env.WORKSPACE.getByName(w.id).today(userId)) as unknown as TodayData });
-  }
+  const tzOffset = claim.timezone ? tzOffsetMinutes(now, claim.timezone) : 0;
+  const sections: DigestSection[] = await Promise.all(
+    workspaces.map(async (w) => ({
+      workspace: w,
+      today: (await env.WORKSPACE.getByName(w.id).today(userId, now, tzOffset)) as unknown as TodayData,
+    })),
+  );
   const unsubscribeUrl = `${env.APP_URL}/api/digest/unsubscribe?u=${encodeURIComponent(userId)}&t=${encodeURIComponent(claim.unsubscribe_token)}`;
   const mail = buildDigest(env.APP_URL, claim.name, sections, unsubscribeUrl);
   if (!mail) return "empty";

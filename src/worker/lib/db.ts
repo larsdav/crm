@@ -30,7 +30,8 @@ export async function withDbSession(c: Context, next: () => Promise<void>, useCo
   const db = c.env.DB as D1Database & { withSession?: (constraint: string) => SessionDb };
   if (typeof db.withSession !== "function") return next();
   const before = useCookie ? getCookie(c, DB_BOOKMARK_COOKIE) : undefined;
-  const session = db.withSession(sessionConstraint(before));
+  // API-key clients keep no bookmark cookie; pin to primary so key revocations and role changes take effect immediately.
+  const session = db.withSession(useCookie ? sessionConstraint(before) : "first-primary");
   // Route code keeps using `c.env.DB`; for this request that is the session.
   c.env = { ...c.env, DB: session as unknown as D1Database };
   await next();

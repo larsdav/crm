@@ -45,6 +45,9 @@ export function compileReport(spec: ReportSpec, catalog: ReportObjectInfo[], ctx
     return String(v);
   };
   const ci = (f: ReportField) => f.type === "text" || f.type === "enum";
+  const DAY_MS = 86_400_000;
+  const isDateString = (v: unknown) => typeof v === "string";
+  const dayStart = (v: unknown) => Date.parse(`${String(v).slice(0, 10)}T00:00:00Z`);
   for (const flt of spec.filters) {
     const f = field(flt.field);
     const e = f.sql;
@@ -62,22 +65,62 @@ export function compileReport(spec: ReportSpec, catalog: ReportObjectInfo[], ctx
         break;
       case "in": {
         const list = (Array.isArray(flt.value) ? flt.value : [flt.value]).slice(0, 50);
-        where.push(`${lower(e)} IN (${list.map(() => lower("?")).join(", ")})`);
-        args.push(...list.map((v) => value(f, v)));
+        if (f.type === "time" && list.some(isDateString)) {
+          const clauses = list.map((v) => {
+            if (isDateString(v)) {
+              const start = dayStart(v);
+              args.push(start, start + DAY_MS);
+              return `(${e} >= ? AND ${e} < ?)`;
+            }
+            args.push(value(f, v));
+            return `${e} = ?`;
+          });
+          where.push(`(${clauses.join(" OR ")})`);
+        } else {
+          where.push(`${lower(e)} IN (${list.map(() => lower("?")).join(", ")})`);
+          args.push(...list.map((v) => value(f, v)));
+        }
         break;
       }
       case "eq":
-        where.push(`${lower(e)} = ${lower("?")}`);
-        args.push(value(f, flt.value));
+        if (f.type === "time" && isDateString(flt.value)) {
+          const start = dayStart(flt.value);
+          where.push(`(${e} >= ? AND ${e} < ?)`);
+          args.push(start, start + DAY_MS);
+        } else {
+          where.push(`${lower(e)} = ${lower("?")}`);
+          args.push(value(f, flt.value));
+        }
         break;
       case "neq":
-        where.push(`(${e} IS NULL OR ${lower(e)} <> ${lower("?")})`);
-        args.push(value(f, flt.value));
+        if (f.type === "time" && isDateString(flt.value)) {
+          const start = dayStart(flt.value);
+          where.push(`(${e} IS NULL OR ${e} < ? OR ${e} >= ?)`);
+          args.push(start, start + DAY_MS);
+        } else {
+          where.push(`(${e} IS NULL OR ${lower(e)} <> ${lower("?")})`);
+          args.push(value(f, flt.value));
+        }
         break;
       default: {
-        const op = { gt: ">", gte: ">=", lt: "<", lte: "<=" }[flt.op];
-        where.push(`${e} ${op} ?`);
-        args.push(value(f, flt.value));
+        if (f.type === "time" && isDateString(flt.value)) {
+          const start = dayStart(flt.value);
+          if (flt.op === "lte") {
+            where.push(`${e} < ?`);
+            args.push(start + DAY_MS);
+          } else if (flt.op === "gt") {
+            where.push(`${e} >= ?`);
+            args.push(start + DAY_MS);
+          } else {
+            const op = flt.op === "gte" ? ">=" : "<";
+            where.push(`${e} ${op} ?`);
+            args.push(start);
+          }
+        } else {
+          const op = { gt: ">", gte: ">=", lt: "<", lte: "<=" }[flt.op];
+          where.push(`${e} ${op} ?`);
+          args.push(value(f, flt.value));
+        }
       }
     }
   }

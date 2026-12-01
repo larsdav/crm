@@ -31,7 +31,7 @@ intel.post("/:type{people|companies|deals}/:id/summary", async (c) => {
   if (ctx.cached && !refresh) return c.json({ ...ctx.cached, cached: true });
   const rl = await c.env.RL_AI.limit({ key: `user:${c.get("user").id}` });
   if (!rl.success) throw new AppError("rate_limited", "Too many AI requests. Try again in a minute.");
-  const summary = await summarize(c.env, ctx.context);
+  const summary = await summarize(c.env, ctx.context, Boolean(refresh));
   const value = { ...summary, generated_at: Date.now() };
   await stub(c).putCache(ctx.key, value);
   return c.json({ ...value, cached: false });

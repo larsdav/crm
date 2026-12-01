@@ -6,11 +6,13 @@ import { createRoot } from "react-dom/client";
 import { ConfirmProvider, ToastProvider } from "./components/ui";
 import { ApiError } from "./lib/api";
 import { router } from "./router";
-import { PERSIST_MAX_AGE, persister, registerServiceWorker, shouldPersist } from "./lib/offline";
+import { clearOfflineData, PERSIST_MAX_AGE, persister, registerServiceWorker, shouldPersist } from "./lib/offline";
 import "./styles.css";
 
 const onAuthError = (err: unknown) => {
   if (err instanceof ApiError && err.status === 401 && !location.pathname.startsWith("/login")) {
+    queryClient.clear();
+    void clearOfflineData();
     router.navigate({ to: "/login", search: { next: location.pathname + location.search, error: undefined } });
   }
 };

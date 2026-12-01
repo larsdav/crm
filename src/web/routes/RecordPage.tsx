@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { EditableField } from "../components/EditableField";
 import { RecordPicker } from "../components/RecordForms";
 import { useWorkspace } from "../components/Shell";
@@ -130,7 +130,9 @@ export function RecordPage() {
             {type === "deals" && <StageBadge kind={r.stage_kind as string} name={r.stage_name as string} />}
           </div>
         </header>
-        {type === "people" && canEdit && Boolean(r.email) && <SendEmail wid={wid} personId={id} to={String(r.email)} firstName={r.first_name ? String(r.first_name) : ""} />}
+        {type === "people" && canEdit && Boolean(r.email) && (
+          <SendEmail key={id} wid={wid} personId={id} to={String(r.email)} firstName={r.first_name ? String(r.first_name) : ""} />
+        )}
 
         {type === "deals" && <DealHealth deal={r} />}
         <Card title="Details">
@@ -426,16 +428,30 @@ function SendEmail({ wid, personId, to, firstName }: { wid: string; personId: st
   const [subject, setSubject] = useState("");
   const greeting = `Hi${firstName ? ` ${firstName}` : ""},\n\n`;
   const [body, setBody] = useState(greeting);
+  const [edited, setEdited] = useState(false);
+  useEffect(() => {
+    if (!edited) setBody(greeting);
+  }, [greeting, edited]);
+  const emailSettings = useQuery({
+    queryKey: ["w", wid, "email-settings"],
+    queryFn: () => api<{ capture_replies: boolean }>(`/w/${wid}/email-settings`),
+    enabled: open,
+    staleTime: 60_000,
+  });
   const send = useMutation({
     mutationFn: () => api(`/w/${wid}/emails`, { body: { person_id: personId, subject, body } }),
     onSuccess: () => {
       setOpen(false);
       setSubject("");
       setBody(greeting);
+      setEdited(false);
       invalidateRecords(qc, wid);
       toast({ message: "Email sent and logged", tone: "info" });
     },
   });
+  const replyHint = emailSettings.data?.capture_replies
+    ? "Sent as plain text. Customer replies are logged to their timeline and forwarded to your inbox."
+    : "Sent as plain text. Replies go to your own inbox. BCC your workspace address on replies to log them.";
   return (
     <>
       <Button variant="primary" onClick={() => setOpen(true)}>
@@ -450,8 +466,18 @@ function SendEmail({ wid, personId, to, firstName }: { wid: string; personId: st
           }}
         >
           <Field label="Subject">{(p) => <Input {...p} autoFocus autoComplete="off" maxLength={200} value={subject} onChange={(e) => setSubject(e.target.value)} />}</Field>
-          <Field label="Message" hint="Sent as plain text. Replies go to your own inbox. BCC your workspace address on replies to log them.">
-            {(p) => <Textarea {...p} className="min-h-48" value={body} onChange={(e) => setBody(e.target.value)} />}
+          <Field label="Message" hint={replyHint}>
+            {(p) => (
+              <Textarea
+                {...p}
+                className="min-h-48"
+                value={body}
+                onChange={(e) => {
+                  setEdited(true);
+                  setBody(e.target.value);
+                }}
+              />
+            )}
           </Field>
           {send.error && <p role="alert" className="text-sm text-danger">{send.error.message}</p>}
           <div className="flex justify-end gap-2">

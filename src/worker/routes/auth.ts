@@ -73,11 +73,9 @@ auth.post("/auth/verify", async (c) => {
     .first<{ email: string }>();
   if (!row) throw new AppError("unauthorized", "This sign-in link is invalid or has expired. Request a new one.");
 
-  let user = await c.env.DB.prepare(`SELECT id FROM users WHERE email = ?`).bind(row.email).first<{ id: string }>();
-  if (!user) {
-    user = { id: ulid() };
-    await c.env.DB.prepare(`INSERT INTO users (id, email, created_at) VALUES (?, ?, ?)`).bind(user.id, row.email, now).run();
-  }
+  await c.env.DB.prepare(`INSERT OR IGNORE INTO users (id, email, created_at) VALUES (?, ?, ?)`).bind(ulid(), row.email, now).run();
+  const user = await c.env.DB.prepare(`SELECT id FROM users WHERE email = ?`).bind(row.email).first<{ id: string }>();
+  if (!user) throw new AppError("unavailable", "Could not sign in. Please try again.");
   await c.env.DB.prepare(`UPDATE users SET last_login_at = ? WHERE id = ?`).bind(now, user.id).run();
   await createSession(c, user.id);
   return c.json({ ok: true });
@@ -182,7 +180,17 @@ async function verifyTurnstile(env: Env, token: string | undefined, ip: string) 
   body.set("secret", env.TURNSTILE_SECRET);
   body.set("response", token);
   body.set("remoteip", ip);
-  const res = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", { method: "POST", body });
+  let res: Response;
+  try {
+    res = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
+      method: "POST",
+      body,
+      signal: AbortSignal.timeout(8_000),
+    });
+  } catch {
+    throw new AppError("unavailable", "Bot check service unavailable. Please try again.");
+  }
+  if (!res.ok) throw new AppError("unavailable", "Bot check service unavailable. Please try again.");
   const data = (await res.json()) as { success: boolean };
   if (!data.success) throw new AppError("forbidden", "Bot check failed. Please try again.");
 }

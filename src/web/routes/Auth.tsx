@@ -5,6 +5,7 @@ import { Button, Field, Input } from "../components/ui";
 import { api, ApiError } from "../lib/api";
 import { useMe } from "../lib/hooks";
 import { rememberNext, takeNext } from "../lib/nav";
+import { clearOfflineData } from "../lib/offline";
 import { INVITE_KEY, LoadingOrOffline } from "./Home";
 
 /** Fixed text for the error codes the OAuth callback redirects with. The raw query value is never rendered. */
@@ -113,6 +114,8 @@ export function LoginPage() {
       return api("/auth/passkeys/login/verify", { body: { challenge_id, response } });
     },
     onSuccess: async () => {
+      qc.clear();
+      await clearOfflineData();
       await qc.invalidateQueries({ queryKey: ["me"] });
       navigate({ to: takeNext() });
     },
@@ -225,6 +228,8 @@ export function VerifyPage() {
     mutationFn: () => api("/auth/verify", { body: { token } }),
     onSuccess: async () => {
       history.replaceState(null, "", location.pathname); // drop the token from the URL
+      qc.clear();
+      await clearOfflineData();
       await qc.invalidateQueries({ queryKey: ["me"] });
       navigate({ to: takeNext() });
     },

@@ -1,7 +1,7 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { invalidateRecords } from "../lib/hooks";
 import { Link } from "@tanstack/react-router";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { formatPhone } from "../../shared/directory";
 import { useWorkspace } from "../components/Shell";
 import { Badge, Button, cx, EmptyState, Input, openRowLink, QueryError, ROW_LINK, Select, Skeleton, useToast } from "../components/ui";
@@ -44,6 +44,16 @@ export function FindCompaniesPage() {
   const [unverified, setUnverified] = useState(false);
   const [page, setPage] = useState(0);
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [prevDq, setPrevDq] = useState(dq);
+  if (prevDq !== dq) {
+    setPrevDq(dq);
+    setPage(0);
+    setSelected(new Set());
+  }
+  const resetPage = () => {
+    setPage(0);
+    setSelected(new Set());
+  };
 
   const facets = useQuery({ queryKey: ["directory", "facets", "MN"], queryFn: () => api<Facets>(`/w/${wid}/directory/facets?state=MN`), staleTime: 60 * 60_000 });
   const params = new URLSearchParams(
@@ -51,12 +61,6 @@ export function FindCompaniesPage() {
       ([, v]) => v,
     ) as [string, string][],
   );
-  // Any filter change goes back to the first page and clears the selection.
-  const filterKey = `${dq}|${city}|${category}|${website}|${phone}|${unverified}`;
-  useEffect(() => {
-    setPage(0);
-    setSelected(new Set());
-  }, [filterKey]);
 
   const results = useQuery({
     queryKey: ["w", wid, "directory", params.toString()],
@@ -95,7 +99,15 @@ export function FindCompaniesPage() {
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Input type="search" aria-label="Search businesses" placeholder="Name, type or city…" className="w-64" value={q} onChange={(e) => setQ(e.target.value)} />
-          <Select aria-label="City" className="w-48" value={city} onChange={(e) => setCity(e.target.value)}>
+          <Select
+            aria-label="City"
+            className="w-48"
+            value={city}
+            onChange={(e) => {
+              setCity(e.target.value);
+              resetPage();
+            }}
+          >
             <option value="">All cities</option>
             {facets.data?.cities.map((c) => (
               <option key={c.city_key} value={c.city_key}>
@@ -103,7 +115,15 @@ export function FindCompaniesPage() {
               </option>
             ))}
           </Select>
-          <Select aria-label="Category" className="w-56" value={category} onChange={(e) => setCategory(e.target.value)}>
+          <Select
+            aria-label="Category"
+            className="w-56"
+            value={category}
+            onChange={(e) => {
+              setCategory(e.target.value);
+              resetPage();
+            }}
+          >
             <option value="">All categories</option>
             {facets.data?.categories.map((c) => (
               <option key={c.category} value={c.category}>
@@ -112,13 +132,37 @@ export function FindCompaniesPage() {
             ))}
           </Select>
           <label className="flex items-center gap-1.5 text-sm text-muted">
-            <input type="checkbox" checked={website} onChange={(e) => setWebsite(e.target.checked)} /> Has website
+            <input
+              type="checkbox"
+              checked={website}
+              onChange={(e) => {
+                setWebsite(e.target.checked);
+                resetPage();
+              }}
+            />{" "}
+            Has website
           </label>
           <label className="flex items-center gap-1.5 text-sm text-muted">
-            <input type="checkbox" checked={phone} onChange={(e) => setPhone(e.target.checked)} /> Has phone
+            <input
+              type="checkbox"
+              checked={phone}
+              onChange={(e) => {
+                setPhone(e.target.checked);
+                resetPage();
+              }}
+            />{" "}
+            Has phone
           </label>
           <label className="flex items-center gap-1.5 text-sm text-muted" title="Listings the source is less sure still exist">
-            <input type="checkbox" checked={unverified} onChange={(e) => setUnverified(e.target.checked)} /> Include unverified
+            <input
+              type="checkbox"
+              checked={unverified}
+              onChange={(e) => {
+                setUnverified(e.target.checked);
+                resetPage();
+              }}
+            />{" "}
+            Include unverified
           </label>
           {canEdit && (
             <Button variant="primary" className="ml-auto" disabled={!selected.size} loading={add.isPending} onClick={() => add.mutate([...selected])}>

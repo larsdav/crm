@@ -153,6 +153,7 @@ const TOOLS: Record<string, Tool> = {
         .min(1)
         .max(50),
       discount_pct: z.number().min(0).max(100).default(0),
+      tax_pct: z.number().min(0).max(100).optional(),
       notes: z.string().max(5000).optional(),
     }),
     write: true,
@@ -174,7 +175,16 @@ const TOOLS: Record<string, Tool> = {
           discount_bp: Math.round(l.discount_pct * 100),
         };
       });
-      const q = (await stub(c).createQuote({ deal_id: a.deal_id, lines, discount_bp: Math.round(a.discount_pct * 100), tax_bp: 0, notes: a.notes ?? null }, actor(c))) as Record<string, any>;
+      const q = (await stub(c).createQuote(
+        {
+          deal_id: a.deal_id,
+          lines,
+          discount_bp: Math.round(a.discount_pct * 100),
+          ...(a.tax_pct !== undefined ? { tax_bp: Math.round(a.tax_pct * 100) } : {}),
+          notes: a.notes ?? null,
+        },
+        actor(c),
+      )) as Record<string, any>;
       return { id: q.id, number: `Q-${q.number}`, status: q.status, total: q.total_minor / 100, currency: q.currency, url: `${c.env.APP_URL}/w/${c.get("membership").workspace_id}/quotes/${q.id}` };
     },
   },
@@ -200,7 +210,7 @@ const TOOLS: Record<string, Tool> = {
   search_public_records: {
     description:
       "Look a CRM company up in public records: SEC EDGAR (publicly traded companies), IRS nonprofit records (via ProPublica) and SAM.gov (federal contractors, when a SAM.gov key is configured). Searches by the company's name and state unless a query is given. Returns candidates; use link_public_record with the right one.",
-    input: z.object({ company_id: z.string(), query: z.string().min(2).max(120).optional() }),
+    input: z.object({ company_id: id, query: z.string().min(2).max(120).optional() }),
     write: true,
     run: async (c, a) => {
       const co = await stub(c).companyIdentity(a.company_id);
@@ -212,7 +222,7 @@ const TOOLS: Record<string, Tool> = {
   },
   link_public_record: {
     description: "Link a public record (a candidate from search_public_records) to a company. Stores its facts on the company and suggests values for empty fields.",
-    input: z.object({ company_id: z.string(), source: z.enum(["sec", "nonprofit", "sam"]), id: z.string().max(20) }),
+    input: z.object({ company_id: id, source: z.enum(["sec", "nonprofit", "sam"]), id: z.string().max(20) }),
     write: true,
     run: async (c, a) => {
       if (!(await stub(c).companyIdentity(a.company_id))) throw new AppError("not_found", "Company not found");
@@ -312,8 +322,16 @@ const TOOLS: Record<string, Tool> = {
 
 const MAX_BODY_BYTES = 200_000;
 export const MAX_BATCH = 10;
-/** Tools that search or aggregate: they share the per-key search limit with the REST API. */
-const COSTLY = new Set(["search_crm", "run_report", "pipeline_overview", "list_records"]);
+/** Tools that search, look up external records, or aggregate: share the per-key search limit. */
+const COSTLY = new Set([
+  "search_crm",
+  "run_report",
+  "pipeline_overview",
+  "list_records",
+  "search_directory",
+  "search_public_records",
+  "link_public_record",
+]);
 
 type RpcRequest = { jsonrpc: "2.0"; id?: string | number | null; method: string; params?: Record<string, unknown> };
 
@@ -326,6 +344,7 @@ mcp.post("/", async (c) => {
     const tooLarge = err instanceof AppError && /too large/i.test(err.detail);
     return c.json(rpcError(null, tooLarge ? -32600 : -32700, tooLarge ? "Request too large" : "Parse error"), tooLarge ? 413 : 400);
   }
+  if (Array.isArray(body) && body.length === 0) return c.json(rpcError(null, -32600, "Invalid request"), 400);
   const requests = (Array.isArray(body) ? body : [body]) as RpcRequest[];
   // One HTTP request is one unit for the API rate limit, so a batch can't be a way around it.
   if (requests.length > MAX_BATCH) return c.json(rpcError(null, -32600, `Too many requests in one batch (max ${MAX_BATCH})`), 400);
@@ -343,12 +362,13 @@ mcp.delete("/", (c) => c.body(null, 405, { allow: "POST" }));
 
 async function handle(c: Ctx, r: RpcRequest) {
   if (!r || r.jsonrpc !== "2.0" || typeof r.method !== "string") return rpcError(r?.id ?? null, -32600, "Invalid request");
-  const isNotification = r.id === undefined || r.id === null;
+  const isNotification = r.id === undefined;
   const canWrite = c.get("apiKey")?.role === "member";
   const visible = Object.entries(TOOLS).filter(([, t]) => canWrite || !t.write);
 
   switch (r.method) {
     case "initialize": {
+      if (isNotification) return null;
       const asked = String(r.params?.protocolVersion ?? "");
       return rpcResult(r.id, {
         protocolVersion: PROTOCOL_VERSIONS.includes(asked) ? asked : PROTOCOL_VERSIONS[0],
@@ -359,8 +379,9 @@ async function handle(c: Ctx, r: RpcRequest) {
       });
     }
     case "ping":
-      return rpcResult(r.id, {});
+      return isNotification ? null : rpcResult(r.id, {});
     case "tools/list":
+      if (isNotification) return null;
       return rpcResult(r.id, {
         tools: visible.map(([name, t]) => ({
           name,
@@ -372,24 +393,25 @@ async function handle(c: Ctx, r: RpcRequest) {
     case "tools/call": {
       const name = String(r.params?.name ?? "");
       const tool = TOOLS[name];
-      if (!tool || (tool.write && !canWrite)) return rpcError(r.id, -32602, `Unknown tool: ${name}`);
+      if (!tool || (tool.write && !canWrite)) return isNotification ? null : rpcError(r.id, -32602, `Unknown tool: ${name}`);
       const parsed = tool.input.safeParse(r.params?.arguments ?? {});
-      if (!parsed.success) return rpcResult(r.id, toolError(parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")));
+      if (!parsed.success) return isNotification ? null : rpcResult(r.id, toolError(parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")));
       if (COSTLY.has(name)) {
         const rl = await c.env.RL_SEARCH.limit({ key: `user:${c.get("user").id}` });
-        if (!rl.success) return rpcResult(r.id, toolError("Rate limited: too many searches and reports. Wait a minute and try again."));
+        if (!rl.success) return isNotification ? null : rpcResult(r.id, toolError("Rate limited: too many searches and reports. Wait a minute and try again."));
       }
       try {
         const out = await tool.run(c, parsed.data);
+        if (isNotification) return null;
         return rpcResult(r.id, { content: [{ type: "text", text: JSON.stringify(out, null, 1) }], structuredContent: Array.isArray(out) ? { items: out } : out });
       } catch (err) {
         const known = fromUnknown(err);
-        if (known) return rpcResult(r.id, toolError(known.detail));
+        if (known) return isNotification ? null : rpcResult(r.id, toolError(known.detail));
         throw err;
       }
     }
     default:
-      if (isNotification) return null; // notifications/initialized etc.
+      if (isNotification || r.id === null) return null; // notifications/initialized etc.
       return rpcError(r.id, -32601, `Method not found: ${r.method}`);
   }
 }

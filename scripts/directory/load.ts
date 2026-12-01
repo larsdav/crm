@@ -152,15 +152,18 @@ if (remote) {
   const token = process.env.CLOUDFLARE_API_TOKEN;
   if (!account || !db || !token) throw new Error("Set CLOUDFLARE_ACCOUNT_ID, DIRECTORY_DB_ID and CLOUDFLARE_API_TOKEN");
   const url = `https://api.cloudflare.com/client/v4/accounts/${account}/d1/database/${db}/query`;
+  class FatalD1Error extends Error {}
   const run = async (sql: string): Promise<{ changes: number }[]> => {
     for (let attempt = 1; ; attempt++) {
       try {
         const res = await fetch(url, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify({ sql }) });
         const body = (await res.json()) as { success: boolean; errors?: unknown; result?: { meta?: { changes?: number } }[] };
         if (res.ok && body.success) return (body.result ?? []).map((r) => ({ changes: r.meta?.changes ?? 0 }));
-        if (attempt >= 5 || (res.status < 500 && res.status !== 429)) throw new Error(`D1 ${res.status}: ${JSON.stringify(body.errors).slice(0, 500)}`);
+        const msg = `D1 ${res.status}: ${JSON.stringify(body.errors).slice(0, 500)}`;
+        if (res.status < 500 && res.status !== 429) throw new FatalD1Error(msg);
+        if (attempt >= 5) throw new Error(msg);
       } catch (err) {
-        if (attempt >= 5) throw err;
+        if (err instanceof FatalD1Error || attempt >= 5) throw err;
       }
       await new Promise((r) => setTimeout(r, 1000 * 2 ** attempt));
     }

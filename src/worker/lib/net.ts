@@ -12,7 +12,8 @@ export function isSafeOutboundUrl(raw: string): boolean {
   }
   if (url.protocol !== "https:" || url.username || url.password) return false;
   if (url.port && !["443", "8443"].includes(url.port)) return false;
-  const host = url.hostname.toLowerCase();
+  const host = url.hostname.toLowerCase().replace(/\.+$/, "");
+  if (!host || host.startsWith(".") || host.includes("..")) return false;
   if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) return false;
   // Reject every IP literal: v6 (bracketed) and v4. Webhooks must use DNS names.
   if (host.startsWith("[") || /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || /^\d+$/.test(host) || /^0x/i.test(host)) return false;

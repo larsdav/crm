@@ -348,7 +348,10 @@ export function Automations() {
         x.type === "create_task"
           ? `create task "${x.title}"`
           : x.type === "set_owner"
-            ? `assign to ${members.data?.members.find((m) => m.id === x.user_id)?.name ?? "a member"}`
+            ? (() => {
+                const m = members.data?.members.find((u) => u.id === x.user_id);
+                return `assign to ${m?.name || m?.email || "a member"}`;
+              })()
             : `email the owner "${x.subject}"`,
       )
       .join(", ");

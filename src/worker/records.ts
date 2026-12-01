@@ -113,25 +113,70 @@ const clean = <T extends Record<string, unknown>>(o: T) => Object.fromEntries(Ob
 // ------------------------------------------------------------------ SEC EDGAR
 
 type Tickers = Record<string, { cik_str: number; ticker: string; title: string }>;
+interface IndexedTicker {
+  cik_str: number;
+  ticker: string;
+  tickerLower: string;
+  title: string;
+  norm: string;
+  words: Set<string>;
+}
 const TICKERS_URL = "https://www.sec.gov/files/company_tickers.json";
+const TICKERS_MEM_TTL_MS = 3_600_000;
+let tickersMemCache: { at: number; items: IndexedTicker[] } | null = null;
 
-/** The list of listed companies (~10k rows, ~800 KB), cached at the edge for a day. */
-async function secTickers(env: Env, fetcher: Fetcher): Promise<Tickers> {
+function indexTickers(raw: Tickers): IndexedTicker[] {
+  return Object.values(raw).map((t) => {
+    const norm = normalizeName(t.title);
+    return {
+      cik_str: t.cik_str,
+      ticker: t.ticker,
+      tickerLower: t.ticker.toLowerCase(),
+      title: t.title,
+      norm,
+      words: new Set(norm ? norm.split(" ") : []),
+    };
+  });
+}
+
+/** The list of listed companies (~10k rows, ~800 KB), cached in isolate memory and at the edge. */
+async function secTickers(env: Env, fetcher: Fetcher): Promise<IndexedTicker[]> {
+  if (fetcher === fetch && tickersMemCache && Date.now() - tickersMemCache.at < TICKERS_MEM_TTL_MS) {
+    return tickersMemCache.items;
+  }
   const cache = typeof caches !== "undefined" ? caches.default : null;
   const key = new Request(TICKERS_URL);
   const hit = await cache?.match(key);
-  if (hit) return hit.json();
-  const res = await fetcher(TICKERS_URL, { headers: { "user-agent": secAgent(env), accept: "application/json" }, signal: AbortSignal.timeout(TIMEOUT_MS) });
-  if (!res.ok) throw new Error(`www.sec.gov answered ${res.status}`);
-  const body = await res.text();
-  await cache?.put(key, new Response(body, { headers: { "content-type": "application/json", "cache-control": "max-age=86400" } }));
-  return JSON.parse(body);
+  let raw: Tickers;
+  if (hit) {
+    raw = (await hit.json()) as Tickers;
+  } else {
+    const res = await fetcher(TICKERS_URL, { headers: { "user-agent": secAgent(env), accept: "application/json" }, signal: AbortSignal.timeout(TIMEOUT_MS) });
+    if (!res.ok) throw new Error(`www.sec.gov answered ${res.status}`);
+    const body = await res.text();
+    await cache?.put(key, new Response(body, { headers: { "content-type": "application/json", "cache-control": "max-age=86400" } }));
+    raw = JSON.parse(body) as Tickers;
+  }
+  const items = indexTickers(raw);
+  if (fetcher === fetch) tickersMemCache = { at: Date.now(), items };
+  return items;
 }
 
 async function searchSec(env: Env, name: string, fetcher: Fetcher): Promise<Candidate[]> {
+  const qNorm = normalizeName(name);
+  const qWords = qNorm ? qNorm.split(" ") : [];
+  const qLower = name.trim().toLowerCase();
   const byCik = new Map<number, { title: string; tickers: string[]; score: number }>();
-  for (const t of Object.values(await secTickers(env, fetcher))) {
-    const score = Math.max(nameScore(name, t.title), t.ticker.toLowerCase() === name.trim().toLowerCase() ? 1 : 0);
+  for (const t of await secTickers(env, fetcher)) {
+    let score = t.tickerLower === qLower ? 1 : 0;
+    if (score < 1 && qNorm && t.norm) {
+      if (qNorm === t.norm) score = 1;
+      else {
+        let shared = 0;
+        for (const w of qWords) if (t.words.has(w)) shared++;
+        score = shared ? (shared / Math.max(qWords.length, t.words.size)) * 0.9 : t.norm.startsWith(qNorm) ? 0.6 : 0;
+      }
+    }
     if (score < 0.45) continue;
     const e = byCik.get(t.cik_str) ?? { title: t.title, tickers: [], score };
     e.tickers.push(t.ticker);

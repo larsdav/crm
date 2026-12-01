@@ -33,7 +33,12 @@ data.post("/exports", async (c) => {
   const id = ulid();
   const prefix = `exports/${wid(c)}/${id}`;
   await stub(c).startJob(id, "export", prefix, c.get("user").id);
-  await c.env.EXPORTS.create({ id: `export-${id}`, params: { workspace_id: wid(c), job_id: id, prefix } });
+  try {
+    await c.env.EXPORTS.create({ id: `export-${id}`, params: { workspace_id: wid(c), job_id: id, prefix } });
+  } catch (err) {
+    await stub(c).finishJob(id, { ok: false, error: "Could not start export" });
+    throw err;
+  }
   return c.json({ id, status: "running" }, 202);
 });
 
@@ -76,12 +81,21 @@ data.post("/backups/:id/restore", async (c) => {
   const jobId = ulid();
   const targetStub = workspaceStub(c.env, target);
   await targetStub.startJob(jobId, "restore", backup.r2_prefix, c.get("user").id);
-  await c.env.RESTORES.create({ id: `restore-${jobId}`, params: { source_prefix: backup.r2_prefix, target_workspace_id: target, job_id: jobId } });
+  try {
+    await c.env.RESTORES.create({ id: `restore-${jobId}`, params: { source_prefix: backup.r2_prefix, target_workspace_id: target, job_id: jobId } });
+  } catch (err) {
+    await targetStub.finishJob(jobId, { ok: false, error: "Could not start restore" });
+    throw err;
+  }
   return c.json({ workspace_id: target, job_id: jobId }, 202);
 });
 
 data.get("/restore-status", async (c) => {
-  return c.json({ items: await stub(c).listJobs("restore") });
+  requireRole(c, "admin");
+  const items = (await stub(c).listJobs("restore")) as Record<string, unknown>[];
+  return c.json({
+    items: items.map(({ r2_prefix: _p, ...rest }) => rest),
+  });
 });
 
 const REWIND_WINDOW_MS = 30 * 86_400_000;

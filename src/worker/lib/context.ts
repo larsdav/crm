@@ -42,15 +42,57 @@ export function parse<S extends z.ZodType>(schema: S, data: unknown): z.output<S
 
 export async function jsonBody(c: Ctx, maxBytes = 1_000_000): Promise<unknown> {
   const len = Number(c.req.header("content-length") ?? "0");
-  if (len > maxBytes) throw new AppError("bad_request", "Request body too large");
-  const text = await c.req.text();
-  if (text.length > maxBytes || new TextEncoder().encode(text).byteLength > maxBytes) throw new AppError("bad_request", "Request body too large");
+  if (Number.isFinite(len) && len > maxBytes) throw new AppError("bad_request", "Request body too large");
+  let text: string;
+  const stream = c.req.raw.body;
+  if (stream) {
+    const reader = stream.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new AppError("bad_request", "Request body too large");
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const all = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      all.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    text = new TextDecoder().decode(all);
+  } else {
+    text = await c.req.text();
+    if (text.length > maxBytes || new TextEncoder().encode(text).byteLength > maxBytes) {
+      throw new AppError("bad_request", "Request body too large");
+    }
+  }
   if (!text) return {};
   try {
     return JSON.parse(text);
   } catch {
     throw new AppError("bad_request", "Body must be valid JSON");
   }
+}
+
+/** Strict parser for If-Match version headers ("<int>", W/"<int>", or <int>). Ignores "*"; rejects malformed values. */
+export function parseIfMatch(c: Ctx): number | undefined {
+  const raw = c.req.header("if-match")?.trim();
+  if (!raw || raw === "*") return undefined;
+  const m = /^(?:W\/)?"?(\d+)"?$/.exec(raw);
+  if (!m) throw new AppError("bad_request", "Invalid If-Match header");
+  const v = Number(m[1]);
+  if (!Number.isSafeInteger(v) || v < 0) throw new AppError("bad_request", "Invalid If-Match header");
+  return v;
 }
 
 const RANK: Record<Role, number> = { viewer: 0, member: 1, admin: 2, owner: 3 };

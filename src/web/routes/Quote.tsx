@@ -54,9 +54,13 @@ interface QuoteFull {
 
 
 // Text <-> integer helpers: money in minor units, quantities in thousandths, percentages in basis points.
-const toMinor = (s: string) => Math.round(parseFloat(s || "0") * 100);
-const toMilli = (s: string) => Math.round(parseFloat(s || "0") * 1000);
-const toBp = (s: string) => Math.round(parseFloat(s || "0") * 100);
+const safeNum = (s: string) => {
+  const n = parseFloat(s);
+  return Number.isFinite(n) ? n : 0;
+};
+const toMinor = (s: string) => Math.round(safeNum(s) * 100);
+const toMilli = (s: string) => Math.round(safeNum(s) * 1000);
+const toBp = (s: string) => Math.round(safeNum(s) * 100);
 const fromMinor = (n: number) => (n / 100).toFixed(2);
 const fromBp = (n: number) => (n ? String(n / 100) : "");
 
@@ -112,6 +116,12 @@ export function QuotePage() {
   const [draft, setDraft] = useState<Draft | null>(null);
   const [dirty, setDirty] = useState(false);
   const [sending, setSending] = useState(false);
+
+  // Reset draft when switching quotes so unsaved edits never leak across routes.
+  useEffect(() => {
+    setDraft(null);
+    setDirty(false);
+  }, [wid, qid]);
 
   // Load (or reload after a save) unless the user has unsaved edits.
   useEffect(() => {

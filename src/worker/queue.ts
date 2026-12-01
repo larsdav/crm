@@ -26,8 +26,9 @@ export type QueueMessage =
       kind: "webhook";
       workspace_id: string;
       webhook_id: string;
-      url: string;
-      secret: string;
+      /** Optional on newly queued messages; fetched fresh from the workspace DO on delivery. */
+      url?: string;
+      secret?: string;
       event: WebhookEvent;
     }
   | { kind: "embed" | "unembed" | "extract"; workspace_id: string; activity_id: string }
@@ -40,8 +41,12 @@ export type QueueMessage =
 
 const MAX_CHUNKS = 4;
 
-export const MAX_ATTEMPTS = 8;
+export const MAX_ATTEMPTS = 10;
 const TIMEOUT_MS = 10_000;
+
+async function workspaceExists(env: Env, workspaceId: string): Promise<boolean> {
+  return !!(await env.DB.prepare("SELECT 1 FROM workspaces WHERE id = ?").bind(workspaceId).first());
+}
 
 export async function handleQueue(batch: MessageBatch<QueueMessage>, env: Env): Promise<void> {
   // Dead-letter queue: just record that delivery was abandoned.
@@ -97,7 +102,9 @@ export function describeForLog(m: QueueMessage): Record<string, unknown> {
 async function maintenanceJob(msg: Message<QueueMessage>, env: Env): Promise<void> {
   try {
     if (msg.body.kind === "purge") await runPurge(env, msg.body);
-    else if (msg.body.kind === "backup") await backupWorkspace(env, msg.body.workspace_id, msg.body.date);
+    else if (msg.body.kind === "backup") {
+      if (await workspaceExists(env, msg.body.workspace_id)) await backupWorkspace(env, msg.body.workspace_id, msg.body.date);
+    }
     msg.ack();
   } catch (err) {
     console.error(JSON.stringify({ level: "error", where: `queue-${msg.body.kind}`, message: describeForLog(msg.body), attempt: msg.attempts, error: String(err).slice(0, 300) }));
@@ -163,7 +170,7 @@ async function digestJob(msg: Message<Extract<QueueMessage, { kind: "digest" }>>
 /** Website lookup for a company. A failed lookup is stored (and shown) rather than retried forever. */
 async function enrichJob(msg: Message<Extract<QueueMessage, { kind: "enrich" }>>, env: Env): Promise<void> {
   try {
-    await runEnrichment(env, msg.body.workspace_id, msg.body.company_id);
+    if (await workspaceExists(env, msg.body.workspace_id)) await runEnrichment(env, msg.body.workspace_id, msg.body.company_id);
     msg.ack();
   } catch (err) {
     console.error(JSON.stringify({ level: "error", where: "enrich", company: msg.body.company_id, attempt: msg.attempts, error: String(err).slice(0, 300) }));
@@ -187,7 +194,7 @@ export async function runEnrichment(env: Env, workspaceId: string, companyId: st
 async function aiJob(msg: Message<QueueMessage>, env: Env): Promise<void> {
   const m = msg.body as Extract<QueueMessage, { kind: "embed" | "unembed" | "extract" }>;
   try {
-    await runAiJob(m, env);
+    if (m.kind === "unembed" || (await workspaceExists(env, m.workspace_id))) await runAiJob(m, env);
     msg.ack();
   } catch (err) {
     console.error(JSON.stringify({ level: "error", where: `ai-${m.kind}`, activity: m.activity_id, attempt: msg.attempts, error: String(err).slice(0, 300) }));
@@ -226,21 +233,32 @@ export async function runAiJob(m: Extract<QueueMessage, { kind: "embed" | "unemb
 
 async function deliver(msg: Message<Extract<QueueMessage, { kind: "webhook" }>>, env: Env): Promise<void> {
   const m = msg.body;
+  if (!(await workspaceExists(env, m.workspace_id))) {
+    msg.ack();
+    return;
+  }
   const stub = env.WORKSPACE.getByName(m.workspace_id);
-  const result = await post(m);
+  const hook = await stub.webhookForDelivery(m.webhook_id);
+  if (!hook || !hook.enabled) {
+    msg.ack();
+    return;
+  }
+  const result = await post({ ...m, url: hook.url, secret: hook.secret });
   if (result.ok) {
     msg.ack();
     await stub.recordWebhookResult(m.webhook_id, result);
     return;
   }
-  const final = msg.attempts >= MAX_ATTEMPTS || result.permanent;
+  const exhausted = msg.attempts >= MAX_ATTEMPTS;
+  const final = exhausted || !!result.permanent;
   await stub.recordWebhookResult(m.webhook_id, { ...result, error: `${result.error}${final ? " (gave up)" : ` (attempt ${msg.attempts}, will retry)`}` });
-  if (final) msg.ack();
+  if (result.permanent) msg.ack();
+  else if (exhausted) msg.retry(); // let Cloudflare Queues route exhausted deliveries to the DLQ
   else msg.retry({ delaySeconds: Math.min(3600, 30 * 2 ** (msg.attempts - 1)) });
 }
 
 export async function post(m: Extract<QueueMessage, { kind: "webhook" }>): Promise<{ ok: boolean; status: number | null; error: string | null; permanent?: boolean }> {
-  if (!isSafeOutboundUrl(m.url)) return { ok: false, status: null, error: "URL not allowed", permanent: true };
+  if (!m.url || !m.secret || !isSafeOutboundUrl(m.url)) return { ok: false, status: null, error: "URL not allowed", permanent: true };
   const body = JSON.stringify(m.event);
   const ts = Math.floor(Date.now() / 1000);
   try {
@@ -259,8 +277,9 @@ export async function post(m: Extract<QueueMessage, { kind: "webhook" }>): Promi
     });
     await res.body?.cancel();
     if (res.ok) return { ok: true, status: res.status, error: null };
-    // 4xx (other than timeouts/rate limits) won't succeed on retry.
-    const permanent = res.status >= 400 && res.status < 500 && ![408, 409, 425, 429].includes(res.status);
+    // 3xx (manual redirect) and 4xx (other than timeouts/rate limits) won't succeed on retry.
+    const permanent =
+      (res.status >= 300 && res.status < 400) || (res.status >= 400 && res.status < 500 && ![408, 409, 425, 429].includes(res.status));
     return { ok: false, status: res.status, error: `HTTP ${res.status}`, permanent };
   } catch (err) {
     return { ok: false, status: null, error: err instanceof Error && err.name === "TimeoutError" ? "Timed out after 10s" : "Connection failed" };
