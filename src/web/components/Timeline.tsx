@@ -213,7 +213,7 @@ function Composer({ type, id }: { type: "people" | "companies" | "deals" | "reco
           })}
         </div>
       )}
-      <div className="mt-2 flex items-center justify-between">
+      <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
         <span className="text-xs text-muted">⌘↵ to save · @mention notifies by email</span>
         <Button type="submit" size="sm" variant="primary" loading={add.isPending} disabled={!body.trim()}>
           Log {kind}

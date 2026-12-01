@@ -690,7 +690,7 @@ export function ChatAlertsCard() {
             if (name.trim() && url.trim() && events.length && !create.isPending) create.mutate();
           }}
         >
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <Field label="Channel label">
               {(p) => <Input {...p} required maxLength={80} value={name} onChange={(e) => setName(e.target.value)} placeholder="#sales-wins" />}
             </Field>
@@ -708,7 +708,7 @@ export function ChatAlertsCard() {
           </Field>
           <div>
             <span className="mb-1.5 block text-xs font-medium text-muted">Notify on</span>
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               {CHAT_ALERT_EVENTS.map((ev) => (
                 <label key={ev} className="flex items-center gap-2 text-sm">
                   <input type="checkbox" checked={events.includes(ev)} onChange={() => toggleEvent(ev)} />

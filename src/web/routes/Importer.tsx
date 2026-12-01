@@ -118,7 +118,7 @@ export function SwitchCrm() {
             </Select>
           )}
         </Field>
-        <p className="min-w-60 flex-1 pt-5 text-xs text-muted">{def.howTo}</p>
+        <p className="min-w-0 flex-1 pt-1 text-xs text-muted sm:min-w-60 sm:pt-5">{def.howTo}</p>
       </div>
       <div className="space-y-3">
         {def.files.map((slot) => {

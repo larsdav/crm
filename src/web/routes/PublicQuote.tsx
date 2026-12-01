@@ -357,6 +357,7 @@ export function PublicQuotePage() {
 function SignaturePad({ onChange }: { onChange: (dataUrl: string | null) => void }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const drawing = useRef(false);
+  const hasInkRef = useRef(false);
   const [hasInk, setHasInk] = useState(false);
 
   const getPoint = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -368,11 +369,19 @@ function SignaturePad({ onChange }: { onChange: (dataUrl: string | null) => void
     };
   };
 
+  const finishStroke = () => {
+    if (!drawing.current) return;
+    drawing.current = false;
+    const c = canvasRef.current;
+    if (c && hasInkRef.current) onChange(c.toDataURL("image/png"));
+  };
+
   const clear = () => {
     const c = canvasRef.current;
     if (!c) return;
     const ctx = c.getContext("2d");
     ctx?.clearRect(0, 0, c.width, c.height);
+    hasInkRef.current = false;
     setHasInk(false);
     onChange(null);
   };
@@ -384,6 +393,7 @@ function SignaturePad({ onChange }: { onChange: (dataUrl: string | null) => void
         width={480}
         height={120}
         onPointerDown={(e) => {
+          e.preventDefault();
           const c = canvasRef.current;
           const ctx = c?.getContext("2d");
           if (!c || !ctx) return;
@@ -396,26 +406,29 @@ function SignaturePad({ onChange }: { onChange: (dataUrl: string | null) => void
           ctx.strokeStyle = "#111827";
           ctx.beginPath();
           ctx.moveTo(pt.x, pt.y);
+          ctx.lineTo(pt.x + 0.1, pt.y + 0.1);
+          ctx.stroke();
+          if (!hasInkRef.current) {
+            hasInkRef.current = true;
+            setHasInk(true);
+          }
         }}
         onPointerMove={(e) => {
           if (!drawing.current) return;
+          e.preventDefault();
           const ctx = canvasRef.current?.getContext("2d");
           if (!ctx) return;
           const pt = getPoint(e);
           ctx.lineTo(pt.x, pt.y);
           ctx.stroke();
-          if (!hasInk) setHasInk(true);
+          if (!hasInkRef.current) {
+            hasInkRef.current = true;
+            setHasInk(true);
+          }
         }}
-        onPointerUp={() => {
-          if (!drawing.current) return;
-          drawing.current = false;
-          const c = canvasRef.current;
-          if (c && hasInk) onChange(c.toDataURL("image/png"));
-        }}
-        onPointerCancel={() => {
-          drawing.current = false;
-        }}
-        className="h-28 w-full touch-none rounded border border-border bg-white cursor-crosshair"
+        onPointerUp={finishStroke}
+        onPointerCancel={finishStroke}
+        className="h-28 w-full touch-none select-none rounded border border-border bg-white cursor-crosshair"
         aria-label="Draw your signature"
       />
       <div className="flex items-center justify-between text-[11px] text-muted">

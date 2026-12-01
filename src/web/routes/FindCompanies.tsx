@@ -98,10 +98,10 @@ export function FindCompaniesPage() {
           {mn && <p className="text-sm text-muted">{mn.places.toLocaleString()} Minnesota businesses from open data</p>}
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Input type="search" aria-label="Search businesses" placeholder="Name, type or city…" className="w-64" value={q} onChange={(e) => setQ(e.target.value)} />
+          <Input type="search" aria-label="Search businesses" placeholder="Name, type or city…" className="w-full sm:w-64" value={q} onChange={(e) => setQ(e.target.value)} />
           <Select
             aria-label="City"
-            className="w-48"
+            className="w-full sm:w-48"
             value={city}
             onChange={(e) => {
               setCity(e.target.value);
@@ -117,7 +117,7 @@ export function FindCompaniesPage() {
           </Select>
           <Select
             aria-label="Category"
-            className="w-56"
+            className="w-full sm:w-56"
             value={category}
             onChange={(e) => {
               setCategory(e.target.value);

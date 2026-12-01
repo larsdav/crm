@@ -132,7 +132,7 @@ export function EditableField({
   }
 
   return (
-    <div className="grid grid-cols-[110px_1fr] items-start gap-2 py-1.5 text-sm">
+    <div className="grid grid-cols-[100px_minmax(0,1fr)] items-start gap-2 py-1.5 text-sm sm:grid-cols-[110px_minmax(0,1fr)]">
       <span className="pt-[6px] text-muted">{label}</span>
       {editing ? (
         kind === "select" ? (

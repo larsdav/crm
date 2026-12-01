@@ -240,7 +240,7 @@ export function CreateDialog({
       <form onSubmit={submit} className="space-y-3" noValidate autoComplete="off">
         {type === "people" && (
           <>
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <Field label="First name" error={errors.first_name}>
                 {(p) => <Input {...p} autoFocus required {...text("first_name")} />}
               </Field>
@@ -277,7 +277,7 @@ export function CreateDialog({
             <Field label="Deal name" error={errors.name}>
               {(p) => <Input {...p} autoFocus required {...text("name")} />}
             </Field>
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <Field label="Amount" error={errors.amount_minor}>
                 {(p) => <MoneyInput {...p} currency="USD" value={(values.amount as string) ?? ""} onValueChange={set("amount")} />}
               </Field>
@@ -344,7 +344,7 @@ export function CreateDialog({
             <Field label="Task" error={errors.title}>
               {(p) => <Input {...p} autoFocus required placeholder="Follow up on proposal" {...text("title")} />}
             </Field>
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <Field label="Due" error={errors.due_at}>
                 {(p) => <Input {...p} type="date" {...text("due")} />}
               </Field>

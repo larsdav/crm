@@ -59,13 +59,13 @@ export function LandingPage({ signedIn = false }: { signedIn?: boolean }) {
   const [tab, setTab] = useState<PreviewTab>("pipeline");
 
   return (
-    <div className="min-h-full bg-bg text-fg">
+    <div className="min-h-full overflow-x-clip bg-bg text-fg">
       {/* Sticky header */}
       <header className="sticky top-0 z-30 border-b border-border/80 bg-bg/90 backdrop-blur">
-        <div className="mx-auto flex h-14 max-w-6xl items-center justify-between px-4 sm:px-6">
-          <Link to="/" search={{ landing: "1" }} className="flex items-center gap-2.5 font-semibold tracking-tight">
-            <img src="/favicon.svg" alt="" className="size-7 rounded-md" />
-            <span className="text-base">Clearline</span>
+        <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-2 px-4 sm:px-6">
+          <Link to="/" search={{ landing: "1" }} className="flex min-w-0 items-center gap-2 font-semibold tracking-tight sm:gap-2.5">
+            <img src="/favicon.svg" alt="" className="size-7 shrink-0 rounded-md" />
+            <span className="truncate text-base">Clearline</span>
           </Link>
           <nav aria-label="Landing" className="hidden items-center gap-6 text-sm text-muted md:flex">
             <a href="#features" className="transition hover:text-fg">
@@ -78,11 +78,11 @@ export function LandingPage({ signedIn = false }: { signedIn?: boolean }) {
               Security &amp; data
             </a>
           </nav>
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
             {signedIn ? (
               <Link
                 to="/app"
-                className="inline-flex h-9 items-center rounded-md bg-accent px-3.5 text-sm font-medium text-accent-fg transition hover:opacity-90"
+                className="inline-flex h-9 items-center whitespace-nowrap rounded-md bg-accent px-3 text-sm font-medium text-accent-fg transition hover:opacity-90 sm:px-3.5"
               >
                 Open workspace →
               </Link>
@@ -91,14 +91,14 @@ export function LandingPage({ signedIn = false }: { signedIn?: boolean }) {
                 <Link
                   to="/login"
                   search={{ next: undefined, error: undefined }}
-                  className="inline-flex h-9 items-center rounded-md px-3 text-sm font-medium text-muted transition hover:bg-surface-2 hover:text-fg"
+                  className="inline-flex h-9 items-center whitespace-nowrap rounded-md px-2.5 text-sm font-medium text-muted transition hover:bg-surface-2 hover:text-fg sm:px-3"
                 >
                   Sign in
                 </Link>
                 <Link
                   to="/login"
                   search={{ next: undefined, error: undefined }}
-                  className="inline-flex h-9 items-center rounded-md bg-accent px-3.5 text-sm font-medium text-accent-fg transition hover:opacity-90"
+                  className="inline-flex h-9 items-center whitespace-nowrap rounded-md bg-accent px-3 text-sm font-medium text-accent-fg transition hover:opacity-90 sm:px-3.5"
                 >
                   Get started
                 </Link>
@@ -158,11 +158,11 @@ export function LandingPage({ signedIn = false }: { signedIn?: boolean }) {
             {/* Interactive Product Preview */}
             <div className="mt-12 rounded-2xl border border-border bg-surface p-2 shadow-sm sm:p-3">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-2 pb-2.5 pt-1">
-                <div className="flex items-center gap-1.5" aria-hidden="true">
-                  <span className="size-2.5 rounded-full bg-border" />
-                  <span className="size-2.5 rounded-full bg-border" />
-                  <span className="size-2.5 rounded-full bg-border" />
-                  <span className="ml-2 text-xs font-medium text-muted">clearline / northstar-workspace</span>
+                <div className="flex min-w-0 items-center gap-1.5" aria-hidden="true">
+                  <span className="size-2.5 shrink-0 rounded-full bg-border" />
+                  <span className="size-2.5 shrink-0 rounded-full bg-border" />
+                  <span className="size-2.5 shrink-0 rounded-full bg-border" />
+                  <span className="ml-2 truncate text-xs font-medium text-muted">clearline / northstar-workspace</span>
                 </div>
                 <div role="tablist" aria-label="Product preview" className="flex flex-wrap gap-1">
                   {(
@@ -456,7 +456,7 @@ function PipelinePreview() {
     },
   ];
   return (
-    <div className="grid gap-3 md:grid-cols-3">
+    <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
       {cols.map((col) => (
         <div key={col.name} className="rounded-lg border border-border bg-surface p-3">
           <div className="mb-2.5 flex items-center justify-between text-xs">
@@ -486,7 +486,7 @@ function PipelinePreview() {
 
 function TodayPreview() {
   return (
-    <div className="grid gap-4 md:grid-cols-2">
+    <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
       <div className="rounded-lg border border-border bg-surface p-4">
         <div className="flex items-center justify-between">
           <h3 className="text-sm font-semibold">Due today &amp; overdue</h3>
@@ -581,7 +581,7 @@ function QuotePreview() {
 
 function AiPreview() {
   return (
-    <div className="grid gap-4 md:grid-cols-2">
+    <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
       <div className="rounded-lg border border-border bg-surface p-4">
         <div className="text-xs font-semibold uppercase tracking-wider text-accent">Catch me up</div>
         <p className="mt-2 text-sm leading-relaxed">

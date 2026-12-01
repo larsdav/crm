@@ -187,7 +187,7 @@ export function Shell() {
       <a href="#main" className="sr-only focus:not-sr-only focus:fixed focus:left-2 focus:top-2 focus:z-50 focus:rounded focus:bg-bg focus:p-2">
         Skip to content
       </a>
-      <div className="flex h-full">
+      <div className="flex h-full min-h-0 h-dvh overflow-x-clip">
         <aside
           id="app-nav"
           // Off-screen on small screens: keep it out of the tab order and the accessibility tree.

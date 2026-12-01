@@ -249,7 +249,7 @@ function BoardSkeleton({ columns = 5 }: { columns?: number }) {
   return (
     <div aria-hidden data-skeleton className="flex h-full gap-3 overflow-hidden p-4">
       {Array.from({ length: columns }, (_, i) => (
-        <div key={i} className="flex w-72 shrink-0 flex-col rounded-[var(--radius-card)] border border-border bg-surface">
+        <div key={i} className="flex w-[min(18rem,calc(100vw-3.5rem))] shrink-0 flex-col rounded-[var(--radius-card)] border border-border bg-surface">
           <div className="space-y-1.5 border-b border-border px-3 py-2">
             <Skeleton className="h-4 w-24" />
             <Skeleton className="h-3 w-16" />
@@ -540,7 +540,7 @@ function StageColumn({
       ref={setNodeRef}
       aria-label={`${stage.name}, ${deals.length}${more} deals`}
       className={cx(
-        "flex w-72 shrink-0 flex-col rounded-[var(--radius-card)] border border-border bg-surface",
+        "flex w-[min(18rem,calc(100vw-3.5rem))] shrink-0 flex-col rounded-[var(--radius-card)] border border-border bg-surface",
         isOver && "ring-2 ring-accent",
       )}
     >
@@ -599,8 +599,9 @@ const DealCard = memo(function DealCard({ deal, wid, canEdit }: { deal: Rec; wid
       {...attributes}
       {...listeners}
       aria-roledescription="draggable deal"
+      style={{ WebkitTouchCallout: "none" }}
       className={cx(
-        "relative select-none rounded-md border border-border bg-bg p-2.5 text-sm shadow-sm",
+        "relative select-none touch-manipulation rounded-md border border-border bg-bg p-2.5 text-sm shadow-sm",
         canEdit && "cursor-grab",
         isDragging && "border-dashed opacity-35 shadow-none",
       )}

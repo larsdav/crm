@@ -69,7 +69,7 @@ export function Button({
 }
 
 const inputCls =
-  "w-full rounded-md border border-border bg-bg px-2.5 h-9 text-sm placeholder:text-muted focus:border-accent focus:outline-none aria-[invalid=true]:border-danger";
+  "w-full rounded-md border border-border bg-bg px-2.5 h-9 text-base sm:text-sm placeholder:text-muted focus:border-accent focus:outline-none aria-[invalid=true]:border-danger";
 
 /**
  * Full width and 36px tall by default. A width (w-40…) or height (h-8, h-auto…) utility in
@@ -277,12 +277,12 @@ export function Dialog({
       onClose={onClose}
       onClick={(e) => e.target === ref.current && onClose()}
       className={cx(
-        "m-auto w-[calc(100%-2rem)] rounded-[var(--radius-card)] border border-border bg-bg p-0 text-fg shadow-2xl",
+        "m-auto max-h-[90dvh] w-[calc(100%-2rem)] overflow-y-auto rounded-[var(--radius-card)] border border-border bg-bg p-0 text-fg shadow-2xl",
         wide ? "max-w-3xl" : "max-w-lg",
       )}
     >
       {open && (
-        <div className="relative p-5">
+        <div className="relative p-4 sm:p-5">
           <h2 id={titleId} className="mb-4 pr-10 text-base font-semibold">
             {title}
           </h2>
@@ -317,7 +317,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   return (
     <ToastCtx.Provider value={push}>
       {children}
-      <div aria-live="polite" className="pointer-events-none fixed bottom-4 left-1/2 z-50 flex -translate-x-1/2 flex-col gap-2">
+      <div aria-live="polite" className="pointer-events-none fixed bottom-4 left-1/2 z-50 flex w-max max-w-[calc(100vw-2rem)] -translate-x-1/2 flex-col gap-2">
         {toasts.map((t) => (
           <div
             key={t.id}

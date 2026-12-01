@@ -593,7 +593,7 @@ export function SequencesCard() {
                   <input type="checkbox" checked={weekdaysOnly} onChange={(e) => setWeekdaysOnly(e.target.checked)} />
                   Weekdays only (Mon–Fri)
                 </label>
-                <div className="grid grid-cols-3 gap-2">
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                   <Field label="From hour">
                     {(p) => <Input {...p} type="number" min={0} max={22} value={startHour} onChange={(e) => setStartHour(Number(e.target.value) || 0)} />}
                   </Field>

@@ -127,14 +127,14 @@ export function SettingsPage() {
   return (
     <div className="mx-auto max-w-5xl p-4 md:p-8">
       <h1 className="mb-4 text-xl font-semibold">Settings</h1>
-      <div className="grid gap-6 md:grid-cols-[180px_minmax(0,1fr)]">
+      <div className="grid grid-cols-1 gap-6 md:grid-cols-[180px_minmax(0,1fr)]">
         <div
           role="tablist"
           aria-label="Settings sections"
           aria-orientation="vertical"
           onKeyDown={onKeyDown}
           // A row that scrolls sideways on phones, a column beside the content from md up.
-          className="-mx-4 flex gap-1 overflow-x-auto border-b border-border px-4 pb-2 md:mx-0 md:flex-col md:self-start md:overflow-visible md:border-0 md:p-0"
+          className="-mx-4 flex min-w-0 gap-1 overflow-x-auto border-b border-border px-4 pb-2 md:mx-0 md:flex-col md:self-start md:overflow-visible md:border-0 md:p-0"
         >
           {sections.map((x, i) => (
             <button
@@ -871,7 +871,7 @@ function Import() {
             </Select>
           )}
         </Field>
-        <div className="min-w-56 flex-1">
+        <div className="min-w-0 flex-1 sm:min-w-56">
           <Field label="CSV file" error={fileError ?? undefined} hint="Exports from HubSpot, Pipedrive, Salesforce and spreadsheets work.">
             {(p) => <Input key={inputKey} {...p} type="file" accept=".csv,text/csv" aria-busy={parsing || undefined} onChange={(e) => onFile(e.target.files?.[0])} className="py-1.5" />}
           </Field>

@@ -335,26 +335,26 @@ export function LegalPage({ forcedSlug }: { forcedSlug?: LegalSlug }) {
   const doc = LEGAL_DOCS[raw] ?? LEGAL_DOCS.privacy;
 
   return (
-    <div className="min-h-full bg-bg text-fg">
+    <div className="min-h-full overflow-x-clip bg-bg text-fg">
       {/* Header */}
       <header className="sticky top-0 z-30 border-b border-border/80 bg-bg/90 backdrop-blur print:hidden">
-        <div className="mx-auto flex h-14 max-w-6xl items-center justify-between px-4 sm:px-6">
-          <Link to="/" search={{ landing: "1" }} className="flex items-center gap-2.5 font-semibold tracking-tight">
-            <img src="/favicon.svg" alt="" className="size-7 rounded-md" />
-            <span className="text-base">Clearline</span>
-            <span className="rounded bg-surface-2 px-1.5 py-0.5 text-[11px] font-medium text-muted">Legal</span>
+        <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-2 px-4 sm:px-6">
+          <Link to="/" search={{ landing: "1" }} className="flex min-w-0 items-center gap-2 font-semibold tracking-tight sm:gap-2.5">
+            <img src="/favicon.svg" alt="" className="size-7 shrink-0 rounded-md" />
+            <span className="truncate text-base">Clearline</span>
+            <span className="shrink-0 rounded bg-surface-2 px-1.5 py-0.5 text-[11px] font-medium text-muted">Legal</span>
           </Link>
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2">
             <button
               type="button"
               onClick={() => window.print()}
-              className="inline-flex h-8 items-center rounded-md border border-border px-2.5 text-xs font-medium text-muted transition hover:bg-surface-2 hover:text-fg"
+              className="hidden h-8 items-center rounded-md border border-border px-2.5 text-xs font-medium text-muted transition hover:bg-surface-2 hover:text-fg sm:inline-flex"
             >
               Print
             </button>
             <Link
               to="/app"
-              className="inline-flex h-8 items-center rounded-md bg-accent px-3 text-xs font-medium text-accent-fg transition hover:opacity-90"
+              className="inline-flex h-8 items-center whitespace-nowrap rounded-md bg-accent px-3 text-xs font-medium text-accent-fg transition hover:opacity-90"
             >
               Open Clearline
             </Link>
@@ -362,13 +362,13 @@ export function LegalPage({ forcedSlug }: { forcedSlug?: LegalSlug }) {
         </div>
       </header>
 
-      <div className="mx-auto grid max-w-6xl gap-8 px-4 py-10 sm:px-6 md:grid-cols-[220px_minmax(0,1fr)] md:py-14">
+      <div className="mx-auto grid max-w-6xl grid-cols-1 gap-8 px-4 py-8 sm:px-6 md:grid-cols-[220px_minmax(0,1fr)] md:py-14">
         {/* Sidebar nav */}
-        <aside className="print:hidden">
-          <div className="sticky top-20 space-y-6">
+        <aside className="min-w-0 print:hidden">
+          <div className="space-y-6 md:sticky md:top-20">
             <div>
               <div className="mb-2 text-xs font-semibold uppercase tracking-wider text-muted">Legal &amp; Trust</div>
-              <nav aria-label="Legal documents" className="flex gap-1 overflow-x-auto pb-2 md:flex-col md:overflow-visible md:pb-0">
+              <nav aria-label="Legal documents" className="flex flex-wrap gap-1.5 md:flex-col md:gap-1">
                 {LEGAL_LIST.map((item) => {
                   const active = item.slug === doc.slug;
                   return (
@@ -377,8 +377,8 @@ export function LegalPage({ forcedSlug }: { forcedSlug?: LegalSlug }) {
                       to="/legal/$doc"
                       params={{ doc: item.slug }}
                       className={cx(
-                        "whitespace-nowrap rounded-md px-3 py-2 text-sm transition",
-                        active ? "bg-accent-soft font-medium text-accent" : "text-muted hover:bg-surface-2 hover:text-fg",
+                        "whitespace-nowrap rounded-md px-3 py-1.5 text-sm transition md:py-2",
+                        active ? "bg-accent-soft font-medium text-accent" : "bg-surface text-muted hover:bg-surface-2 hover:text-fg md:bg-transparent",
                       )}
                     >
                       {item.shortTitle}
@@ -403,11 +403,11 @@ export function LegalPage({ forcedSlug }: { forcedSlug?: LegalSlug }) {
         </aside>
 
         {/* Main document */}
-        <main className="min-w-0 max-w-3xl">
+        <main className="min-w-0 max-w-3xl break-words">
           <div className="border-b border-border pb-6">
             <div className="text-xs font-semibold uppercase tracking-wider text-accent">Clearline Legal</div>
-            <h1 className="mt-1.5 text-3xl font-bold tracking-tight sm:text-4xl">{doc.title}</h1>
-            <p className="mt-3 text-base leading-relaxed text-muted">{doc.summary}</p>
+            <h1 className="mt-1.5 text-2xl font-bold tracking-tight sm:text-4xl">{doc.title}</h1>
+            <p className="mt-3 text-sm leading-relaxed text-muted sm:text-base">{doc.summary}</p>
             <p className="mt-3 text-xs text-muted">Last updated: {doc.updated}</p>
           </div>
 
@@ -431,13 +431,13 @@ export function LegalPage({ forcedSlug }: { forcedSlug?: LegalSlug }) {
             ))}
           </div>
 
-          <div className="mt-12 rounded-xl border border-border bg-surface p-5 text-xs leading-relaxed text-muted">
+          <div className="mt-12 rounded-xl border border-border bg-surface p-4 text-xs leading-relaxed text-muted sm:p-5">
             <strong className="font-semibold text-fg">Questions about legal or compliance?</strong> Reach out to{" "}
-            <a href="mailto:privacy@clearlinecrm.com" className="text-accent hover:underline">
+            <a href="mailto:privacy@clearlinecrm.com" className="break-all text-accent hover:underline">
               privacy@clearlinecrm.com
             </a>{" "}
             or{" "}
-            <a href="mailto:security@clearlinecrm.com" className="text-accent hover:underline">
+            <a href="mailto:security@clearlinecrm.com" className="break-all text-accent hover:underline">
               security@clearlinecrm.com
             </a>
             . Need a signed copy of the DPA for your vendor review? Contact us with your workspace ID.

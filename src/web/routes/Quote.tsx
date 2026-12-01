@@ -313,21 +313,21 @@ export function QuotePage() {
         </div>
       </header>
 
-      <div className="grid gap-4 lg:grid-cols-[1fr_280px]">
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1fr)_280px]">
         <Card title="Items">
           {draft.lines.length === 0 && <p className="mb-3 text-sm text-muted">No items yet. Add one from your price book or as a custom line.</p>}
           <ul className="space-y-3">
             {draft.lines.map((l, i) => (
               <li key={l.key} className="rounded-md border border-border p-3">
                 {editable ? (
-                  <div className="grid gap-2 sm:grid-cols-[1fr_80px_110px_80px]">
-                    <Input aria-label={`Item ${i + 1} name`} value={l.name} onChange={(e) => updateLine(i, { name: e.target.value })} placeholder="Item" />
-                    <Input aria-label={`Item ${i + 1} quantity`} inputMode="decimal" type="number" min="0" step="any" value={l.qty} onChange={(e) => updateLine(i, { qty: e.target.value })} />
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-[1fr_80px_110px_80px]">
+                    <Input className="col-span-2 sm:col-span-1" aria-label={`Item ${i + 1} name`} value={l.name} onChange={(e) => updateLine(i, { name: e.target.value })} placeholder="Item name" />
+                    <Input aria-label={`Item ${i + 1} quantity`} inputMode="decimal" type="number" min="0" step="any" placeholder="Qty" value={l.qty} onChange={(e) => updateLine(i, { qty: e.target.value })} />
                     <MoneyInput aria-label={`Item ${i + 1} unit price`} currency={quote.currency} value={l.price} onValueChange={(price) => updateLine(i, { price })} />
-                    <Input aria-label={`Item ${i + 1} discount %`} inputMode="decimal" type="number" min="0" max="100" step="any" placeholder="0%" value={l.discount} onChange={(e) => updateLine(i, { discount: e.target.value })} />
+                    <Input className="col-span-2 sm:col-span-1" aria-label={`Item ${i + 1} discount %`} inputMode="decimal" type="number" min="0" max="100" step="any" placeholder="Discount %" value={l.discount} onChange={(e) => updateLine(i, { discount: e.target.value })} />
                     <Textarea
                       aria-label={`Item ${i + 1} description`}
-                      className="min-h-10 sm:col-span-4"
+                      className="col-span-2 min-h-10 sm:col-span-4"
                       rows={1}
                       placeholder="Description (optional)"
                       value={l.description}
@@ -376,7 +376,7 @@ export function QuotePage() {
           )}
         </Card>
 
-        <div className="space-y-4">
+        <div className="min-w-0 space-y-4">
           <Card title="Total">
             <dl className="space-y-1 text-sm">
               <Row label="Subtotal" value={m(totals.subtotal)} />
@@ -580,7 +580,7 @@ function QuoteSkeleton() {
         <Skeleton className="h-9 w-24" />
         <Skeleton className="h-9 w-32" />
       </div>
-      <div className="grid gap-4 lg:grid-cols-[1fr_280px]">
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1fr)_280px]">
         <SkeletonCard lines={4} />
         <div className="space-y-4">
           <SkeletonCard lines={3} />
@@ -636,7 +636,7 @@ function AddLine({
       {products.length > 0 && (
         <Select
           aria-label="Add from price book"
-          className="w-64"
+          className="w-full sm:w-64"
           value={pick}
           onChange={(e) => {
             const p = products.find((x) => x.id === e.target.value);

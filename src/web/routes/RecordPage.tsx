@@ -350,7 +350,7 @@ function LinkField({
   };
   return (
     <div className="py-1.5 text-sm">
-      <div className="grid grid-cols-[110px_1fr] items-start gap-2">
+      <div className="grid grid-cols-[100px_minmax(0,1fr)] items-start gap-2 sm:grid-cols-[110px_minmax(0,1fr)]">
         <span className="pt-[6px] text-muted">{label}</span>
         <div className="flex min-w-0 items-start gap-1">
           <span className={`min-h-8 min-w-0 flex-1 break-words border border-transparent px-2.5 py-[5px] ${saving ? "opacity-50" : ""}`}>
@@ -371,7 +371,7 @@ function LinkField({
         </div>
       </div>
       {open && canEdit && (
-        <div className="mt-2 pl-[118px]">
+        <div className="mt-2 sm:pl-[118px]">
           <RecordPicker wid={wid} type={type} value={id} onChange={change} />
         </div>
       )}

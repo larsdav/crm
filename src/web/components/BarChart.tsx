@@ -94,7 +94,7 @@ export function BarChart({
         </div>
       ) : (
         <div className="relative" onPointerLeave={() => setHover(null)}>
-          <div className="grid grid-cols-[auto_1fr] gap-2">
+          <div className="grid grid-cols-[auto_minmax(0,1fr)] gap-2">
             {/* y axis */}
             <div className="relative text-right text-[10px] tabular-nums text-muted" style={{ height }} aria-hidden>
               {ticks.map((t) => (
@@ -136,7 +136,7 @@ export function BarChart({
                 <div
                   role="tooltip"
                   className="pointer-events-none absolute z-10 -translate-x-1/2 rounded-md border border-border bg-bg px-2.5 py-1.5 text-xs shadow-lg"
-                  style={{ left: hover.x, top: 4 }}
+                  style={{ left: `clamp(64px, ${hover.x}px, calc(100% - 64px))`, top: 4 }}
                 >
                   <p className="mb-0.5 text-muted">{String(data[hover.i][xKey])}</p>
                   {series.map((s) => (

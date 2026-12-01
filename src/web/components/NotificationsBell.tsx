@@ -84,8 +84,8 @@ export function NotificationsBell({ wid, align = "left" }: { wid: string; align?
       {open && (
         <div
           className={cx(
-            "absolute top-full z-50 mt-1.5 w-80 max-w-[calc(100vw-2rem)] overflow-hidden rounded-xl border border-border bg-bg shadow-lg",
-            align === "right" ? "right-0" : "left-0",
+            "fixed inset-x-3 top-14 z-50 overflow-hidden rounded-xl border border-border bg-bg shadow-lg md:absolute md:inset-x-auto md:top-full md:mt-1.5 md:w-80 md:max-w-[calc(100vw-2rem)]",
+            align === "right" ? "md:right-0" : "md:left-0",
           )}
         >
           <div className="flex items-center justify-between border-b border-border px-3.5 py-2.5">

@@ -54,11 +54,11 @@ export function ListHeader({
         aria-label={`Search ${title.toLowerCase()}`}
         placeholder="Filter…"
         autoComplete="off"
-        className="max-w-xs"
+        className="w-full sm:max-w-xs"
         value={q}
         onChange={(e) => setQ(e.target.value)}
       />
-      <div className="ml-auto flex flex-wrap items-center gap-2">{children}</div>
+      <div className="flex flex-wrap items-center gap-2 sm:ml-auto">{children}</div>
     </header>
   );
 }
