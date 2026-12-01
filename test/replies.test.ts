@@ -74,13 +74,21 @@ beforeAll(async () => {
 
 describe("reply capture", () => {
   it("is off by default: replies go straight to the rep", async () => {
-    expect((await api(w("/email-settings"), { session: member })).json).toEqual({ capture_replies: false });
+    expect((await api(w("/email-settings"), { session: member })).json).toEqual({
+      capture_replies: false,
+      track_opens: false,
+      track_clicks: false,
+    });
     expect(await sendFromCrm(member)).toBe(member.email);
   });
 
   it("only admins can turn it on", async () => {
     expect((await api(w("/email-settings"), { method: "PUT", body: { capture_replies: true }, session: member })).status).toBe(403);
-    expect((await api(w("/email-settings"), { method: "PUT", body: { capture_replies: true }, session: owner })).json).toEqual({ capture_replies: true });
+    expect((await api(w("/email-settings"), { method: "PUT", body: { capture_replies: true }, session: owner })).json).toEqual({
+      capture_replies: true,
+      track_opens: false,
+      track_clicks: false,
+    });
   });
 
   it("logs a verified reply on the person, company and deal, and passes it to the rep", async () => {

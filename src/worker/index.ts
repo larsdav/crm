@@ -7,6 +7,8 @@ export { AutomationWorkflow } from "./workflows";
 export { ExportWorkflow, RestoreWorkflow, WorkspaceDeletionWorkflow } from "./jobs";
 // The entry module may only export handlers and classes (Workers runtime rule), so constants live elsewhere.
 import { DIGEST_CRON, dueDigests } from "./digest";
+import { runQuoteExpiryNudges } from "./lib/quote-nudges";
+import { runScheduledReports } from "./lib/report-scheduler";
 import { runScheduledSequences } from "./lib/sequence-runner";
 
 export default {
@@ -32,7 +34,13 @@ export default {
     if (controller.cron === DIGEST_CRON) {
       const due = await dueDigests(env, now);
       for (let i = 0; i < due.length; i += 100) await env.JOBS.sendBatch(due.slice(i, i + 100).map((d) => ({ body: { kind: "digest" as const, ...d } })));
-      ctx.waitUntil(runScheduledSequences(env, now));
+      ctx.waitUntil(
+        Promise.allSettled([
+          runScheduledSequences(env, now),
+          runQuoteExpiryNudges(env, now),
+          runScheduledReports(env, now),
+        ]),
+      );
       return;
     }
     ctx.waitUntil(purgeExpired(env, now));

@@ -11,10 +11,12 @@ import { invalidateConfig, invalidateRecords, useFields, useMe, useMembers, useO
 import { clearOfflineData } from "../lib/offline";
 import type { ObjectDef } from "../lib/api";
 import { ApiKeys, Automations, Duplicates, Webhooks } from "./Automation";
+import { LeadRoutingCard, ReassignMemberDialog, StagePlaybooksCard, VisibilitySettingsCard } from "./GrowthSettingsCards";
 import { SwitchCrm } from "./Importer";
 import { ProductsCard, QuoteSettingsCard } from "./QuoteSettings";
 import { AuditLogCard, CalendarFeedCard, EmailTemplatesCard, LeadFormsCard, SampleDataCard, SequencesCard } from "./ExtrasSettings";
 import { BookingLinksCard, ChatAlertsCard, PipelineEditorCard, TagsManagerCard } from "./WorkspaceSettingsCards";
+import type { Member } from "../lib/api";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -41,6 +43,7 @@ export function SettingsPage() {
       label: "People & access",
       cards: [
         { key: "members", show: true, el: () => <Members /> },
+        { key: "visibility", show: isAdmin, el: () => <VisibilitySettingsCard /> },
         { key: "audit", show: isAdmin, el: () => <AuditLogCard /> },
       ],
     },
@@ -62,6 +65,8 @@ export function SettingsPage() {
       label: "Customise",
       cards: [
         { key: "pipelines", show: isAdmin, el: () => <PipelineEditorCard /> },
+        { key: "playbooks", show: isAdmin, el: () => <StagePlaybooksCard /> },
+        { key: "lead-routing", show: isAdmin, el: () => <LeadRoutingCard /> },
         { key: "tags", show: canEdit, el: () => <TagsManagerCard /> },
         { key: "objects", show: isAdmin, el: () => <CustomObjects /> },
         { key: "fields", show: isAdmin, el: () => <CustomFields /> },
@@ -168,18 +173,26 @@ function EmailCapture() {
   const { inboundAddress, wid, isAdmin } = useWorkspace();
   const toast = useToast();
   const qc = useQueryClient();
-  const settings = useQuery({ queryKey: ["w", wid, "email-settings"], queryFn: () => api<{ capture_replies: boolean }>(`/w/${wid}/email-settings`) });
-  const toggle = useMutation({
-    mutationFn: (on: boolean) => api(`/w/${wid}/email-settings`, { method: "PUT", body: { capture_replies: on } }),
-    onSuccess: (_d, on) => {
+  const settings = useQuery({
+    queryKey: ["w", wid, "email-settings"],
+    queryFn: () => api<{ capture_replies: boolean; track_opens: boolean; track_clicks: boolean }>(`/w/${wid}/email-settings`),
+  });
+  const save = useMutation({
+    mutationFn: (patch: { capture_replies: boolean; track_opens: boolean; track_clicks: boolean }) =>
+      api(`/w/${wid}/email-settings`, { method: "PUT", body: patch }),
+    onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["w", wid, "email-settings"] });
-      toast({ message: on ? "Replies will be captured" : "Reply capture off", tone: "info" });
+      toast({ message: "Email settings updated", tone: "info" });
     },
     onError: (e) => toast({ message: e.message, tone: "error" }),
   });
+  const update = (partial: Partial<{ capture_replies: boolean; track_opens: boolean; track_clicks: boolean }>) => {
+    if (!settings.data) return;
+    save.mutate({ ...settings.data, ...partial });
+  };
   const copy = useCopy();
   return (
-    <Card title="Email capture">
+    <Card title="Email capture & tracking">
       <p className="mb-3 text-sm text-muted">
         BCC this address on emails you send, or forward emails you receive. They're logged to the right people, companies and open deals.
         New contacts are created automatically. Only emails sent from members' addresses are accepted.
@@ -188,24 +201,56 @@ function EmailCapture() {
         <Input readOnly value={inboundAddress} aria-label="Forwarding address" onFocus={(e) => e.target.select()} />
         <Button onClick={() => copy(inboundAddress, "Address copied")}>Copy</Button>
       </div>
-      <label className="mt-4 flex items-start gap-2 text-sm">
-        <input
-          type="checkbox"
-          className="mt-0.5"
-          checked={!!settings.data?.capture_replies}
-          disabled={!isAdmin || toggle.isPending || !settings.data}
-          onChange={(e) => toggle.mutate(e.target.checked)}
-        />
-        <span>
-          Capture replies to emails sent from the CRM
-          <span className="block text-xs text-muted">
-            Replies come back through the CRM, are logged on the person's timeline, and are passed on to the rep's inbox with attachments. Replying
-            to them goes straight to the customer. Only replies from verified senders are logged.{!isAdmin && " Only admins can change this."}
+      <div className="mt-4 space-y-3">
+        <label className="flex items-start gap-2 text-sm">
+          <input
+            type="checkbox"
+            className="mt-0.5"
+            checked={!!settings.data?.capture_replies}
+            disabled={!isAdmin || save.isPending || !settings.data}
+            onChange={(e) => update({ capture_replies: e.target.checked })}
+          />
+          <span>
+            Capture replies to emails sent from the CRM
+            <span className="block text-xs text-muted">
+              Replies come back through the CRM, are logged on the person's timeline, and are passed on to the rep's inbox with attachments. Replying
+              to them goes straight to the customer. Only replies from verified senders are logged.{!isAdmin && " Only admins can change this."}
+            </span>
           </span>
-        </span>
-      </label>
+        </label>
+        <label className="flex items-start gap-2 text-sm">
+          <input
+            type="checkbox"
+            className="mt-0.5"
+            checked={!!settings.data?.track_opens}
+            disabled={!isAdmin || save.isPending || !settings.data}
+            onChange={(e) => update({ track_opens: e.target.checked })}
+          />
+          <span>
+            Track outbound &amp; sequence email opens
+            <span className="block text-xs text-muted">
+              Privacy-optional: off by default. Adds a tiny transparent pixel to emails sent from Clearline and notifies the sender on the first open.
+            </span>
+          </span>
+        </label>
+        <label className="flex items-start gap-2 text-sm">
+          <input
+            type="checkbox"
+            className="mt-0.5"
+            checked={!!settings.data?.track_clicks}
+            disabled={!isAdmin || save.isPending || !settings.data}
+            onChange={(e) => update({ track_clicks: e.target.checked })}
+          />
+          <span>
+            Track link clicks in outbound &amp; sequence emails
+            <span className="block text-xs text-muted">
+              Wraps public links in safe redirects and notifies the sender when a prospect clicks through.
+            </span>
+          </span>
+        </label>
+      </div>
       {settings.error && (
-        <QueryError className="mt-3" error={settings.error} retry={() => settings.refetch()} title="Couldn't load the reply capture setting" />
+        <QueryError className="mt-3" error={settings.error} retry={() => settings.refetch()} title="Couldn't load email settings" />
       )}
     </Card>
   );
@@ -298,6 +343,7 @@ function Members() {
   const [emailError, setEmailError] = useState<string | null>(null);
   const [role, setRole] = useState("member");
   const [devLink, setDevLink] = useState<string | null>(null);
+  const [reassigning, setReassigning] = useState<Member | null>(null);
   const refresh = () => qc.invalidateQueries({ queryKey: ["w", wid, "members"] });
   const invite = useMutation({
     mutationFn: () => api<{ dev_link?: string }>(`/w/${wid}/invites`, { body: { email: email.trim(), role } }),
@@ -339,11 +385,16 @@ function Members() {
       {members.error && <QueryError error={members.error} retry={() => members.refetch()} title="Couldn't load members" />}
       <ul className="divide-y divide-border">
         {members.data?.members.map((m) => (
-          <li key={m.id} className="flex items-center gap-3 py-2 text-sm">
+          <li key={m.id} className="flex flex-wrap items-center gap-2 py-2 text-sm">
             <div className="min-w-0 flex-1">
               <p className="truncate font-medium">{m.name ?? m.email}</p>
               {m.name && <p className="truncate text-xs text-muted">{m.email}</p>}
             </div>
+            {isAdmin && (members.data?.members.length ?? 0) > 1 && (
+              <Button size="sm" variant="ghost" onClick={() => setReassigning(m)}>
+                Reassign
+              </Button>
+            )}
             {isAdmin && m.role !== "owner" && m.id !== userId ? (
               <>
                 <Select aria-label={`Role for ${m.email}`} className="w-32" value={m.role} disabled={changeRole.isPending} onChange={(e) => changeRole.mutate({ uid: m.id, role: e.target.value })}>
@@ -384,6 +435,7 @@ function Members() {
           </li>
         ))}
       </ul>
+      <ReassignMemberDialog member={reassigning} candidates={members.data?.members ?? []} onClose={() => setReassigning(null)} />
       {isAdmin && (
         <form
           className="mt-4 flex flex-wrap items-start gap-2"

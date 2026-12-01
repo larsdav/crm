@@ -619,4 +619,89 @@ export const TENANT_MIGRATIONS: string[] = [
     updated_at INTEGER NOT NULL
   );
   `,
+  /* 17: lead routing, stage playbooks & checklists, quote revisions/e-sign/nudges, scheduled reports, email open/click tracking */ `
+  CREATE TABLE lead_routing_rules (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    position INTEGER NOT NULL DEFAULT 0,
+    mode TEXT NOT NULL DEFAULT 'round_robin' CHECK (mode IN ('round_robin', 'direct')),
+    apply_to TEXT NOT NULL DEFAULT 'all' CHECK (apply_to IN ('all', 'forms', 'deals', 'people')),
+    match_field TEXT NOT NULL DEFAULT 'any',
+    match_op TEXT NOT NULL DEFAULT 'contains',
+    match_value TEXT NOT NULL DEFAULT '',
+    assignee_ids TEXT NOT NULL DEFAULT '[]',
+    cursor_index INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE INDEX lead_routing_pos ON lead_routing_rules(enabled, position);
+
+  CREATE TABLE stage_playbooks (
+    stage_id TEXT PRIMARY KEY REFERENCES stages(id) ON DELETE CASCADE,
+    guidance TEXT NOT NULL DEFAULT '',
+    items TEXT NOT NULL DEFAULT '[]',
+    updated_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE deal_checklist_progress (
+    deal_id TEXT NOT NULL REFERENCES deals(id) ON DELETE CASCADE,
+    stage_id TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    checked_by TEXT,
+    checked_at INTEGER NOT NULL,
+    PRIMARY KEY (deal_id, stage_id, item_id)
+  ) WITHOUT ROWID;
+
+  ALTER TABLE quotes ADD COLUMN revision_group_id TEXT;
+  ALTER TABLE quotes ADD COLUMN revision_number INTEGER NOT NULL DEFAULT 1;
+  ALTER TABLE quotes ADD COLUMN signature_type TEXT;
+  ALTER TABLE quotes ADD COLUMN signature_data TEXT;
+  ALTER TABLE quotes ADD COLUMN signature_hash TEXT;
+  ALTER TABLE quotes ADD COLUMN expiry_nudged_at INTEGER;
+  CREATE INDEX quotes_revision_group ON quotes(revision_group_id, revision_number);
+
+  CREATE TABLE report_schedules (
+    id TEXT PRIMARY KEY,
+    report_id TEXT NOT NULL REFERENCES reports(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    recipients TEXT NOT NULL DEFAULT '[]',
+    cadence TEXT NOT NULL DEFAULT 'weekly' CHECK (cadence IN ('daily', 'weekly', 'monthly')),
+    day_of_week INTEGER NOT NULL DEFAULT 1,
+    hour_utc INTEGER NOT NULL DEFAULT 8,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_sent_at INTEGER,
+    created_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE INDEX report_schedules_enabled ON report_schedules(enabled, cadence, hour_utc);
+
+  CREATE TABLE email_tracking (
+    id TEXT PRIMARY KEY,
+    token TEXT NOT NULL UNIQUE,
+    activity_id TEXT NOT NULL REFERENCES activities(id) ON DELETE CASCADE,
+    person_id TEXT NOT NULL,
+    sender_id TEXT NOT NULL,
+    subject TEXT NOT NULL DEFAULT '',
+    opens INTEGER NOT NULL DEFAULT 0,
+    first_opened_at INTEGER,
+    last_opened_at INTEGER,
+    clicks INTEGER NOT NULL DEFAULT 0,
+    first_clicked_at INTEGER,
+    last_clicked_at INTEGER,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX email_tracking_activity ON email_tracking(activity_id);
+
+  CREATE TABLE email_tracking_links (
+    id TEXT PRIMARY KEY,
+    tracking_id TEXT NOT NULL REFERENCES email_tracking(id) ON DELETE CASCADE,
+    token TEXT NOT NULL UNIQUE,
+    target_url TEXT NOT NULL,
+    clicks INTEGER NOT NULL DEFAULT 0,
+    last_clicked_at INTEGER
+  );
+  CREATE INDEX email_tracking_links_parent ON email_tracking_links(tracking_id);
+  `,
 ];

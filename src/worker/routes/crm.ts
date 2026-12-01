@@ -25,6 +25,10 @@ export const crm = new Hono<AppEnv>();
 
 const stub = (c: Ctx) => workspaceStub(c.env, c.get("membership").workspace_id);
 const actor = (c: Ctx) => ({ id: c.get("user").id });
+const viewer = (c: Ctx) => {
+  const r = c.get("membership").role;
+  return { userId: c.get("user").id, isAdmin: r === "owner" || r === "admin" };
+};
 const objectType = (c: Ctx): ObjectType => parse(objectTypeSchema, c.req.param("type"));
 const ID = /^[0-9A-HJKMNP-TV-Z]{26}$/;
 const recordId = (c: Ctx) => {
@@ -56,7 +60,7 @@ crm.get("/search", async (c) => {
   const q = (c.req.query("q") ?? "").slice(0, 200);
   const rl = await c.env.RL_SEARCH.limit({ key: `user:${c.get("user").id}` });
   if (!rl.success) throw new AppError("rate_limited", "Slow down a little");
-  return c.json({ items: await hybridSearch(c.env, c.get("membership").workspace_id, q) });
+  return c.json({ items: await hybridSearch(c.env, c.get("membership").workspace_id, q, 20, viewer(c)) });
 });
 
 crm.get("/today", async (c) => {
@@ -214,7 +218,7 @@ crm.post("/import/:type", async (c) => {
 crm.get("/:type", async (c) => {
   const type = objectType(c);
   const q = parse(listQuery, c.req.query());
-  return c.json(await stub(c).list(type, q));
+  return c.json(await stub(c).list(type, q, viewer(c)));
 });
 
 crm.post("/:type", async (c) => {
@@ -224,7 +228,7 @@ crm.post("/:type", async (c) => {
   return c.json(await stub(c).create(type, input, actor(c)), 201);
 });
 
-crm.get("/:type/:id", async (c) => c.json(await stub(c).get(objectType(c), recordId(c))));
+crm.get("/:type/:id", async (c) => c.json(await stub(c).get(objectType(c), recordId(c), viewer(c))));
 
 crm.patch("/:type/:id", async (c) => {
   requireRole(c, "member");
@@ -232,7 +236,7 @@ crm.patch("/:type/:id", async (c) => {
   const patch = parse(inputSchemas[type].partial(), await jsonBody(c));
   const id = recordId(c);
   // Optimistic concurrency: clients send If-Match: "<version>".
-  const updated = (await stub(c).update(type, id, patch, actor(c), parseIfMatch(c))) as unknown as Record<string, unknown>;
+  const updated = (await stub(c).update(type, id, patch, actor(c), parseIfMatch(c), viewer(c))) as unknown as Record<string, unknown>;
   if (type === "deals" && "stage_id" in patch && updated.stage_kind === "won") {
     const wid = c.get("membership").workspace_id;
     const amt =
@@ -256,7 +260,7 @@ crm.patch("/:type/:id", async (c) => {
 
 crm.delete("/:type/:id", async (c) => {
   requireRole(c, "member");
-  await stub(c).remove(objectType(c), recordId(c), actor(c));
+  await stub(c).remove(objectType(c), recordId(c), actor(c), viewer(c));
   return c.body(null, 204);
 });
 

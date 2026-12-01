@@ -161,6 +161,8 @@ export function DashboardPage() {
             </Card>
           </div>
 
+          <TeamLeaderboardCard wid={wid} pipelineId={pipeline || undefined} currency={cur} />
+
           <LostReasonsCard reasons={d.lost_reasons ?? []} currency={cur} />
 
           <Card title={<span className="flex items-center gap-2">Deals needing attention <Badge tone={attention.length ? "warning" : "neutral"}>{attention.length}</Badge></span>}>
@@ -407,6 +409,118 @@ function LostReasonsCard({ reasons, currency }: { reasons: { reason: string; cou
               </div>
             );
           })}
+        </div>
+      )}
+    </Card>
+  );
+}
+
+interface LeaderboardRep {
+  user_id: string;
+  name: string;
+  email: string;
+  role: string;
+  won_count: number;
+  won_minor: number;
+  lost_count: number;
+  win_rate: number | null;
+  open_count: number;
+  open_minor: number;
+  weighted_open_minor: number;
+  avg_cycle_days: number | null;
+  activities_count: number;
+  tasks_completed: number;
+  target_minor: number | null;
+  attainment_pct: number | null;
+}
+
+function TeamLeaderboardCard({ wid, pipelineId, currency }: { wid: string; pipelineId?: string; currency: string }) {
+  const [days, setDays] = useState(30);
+  const q = useQuery({
+    queryKey: ["w", wid, "leaderboard", days, pipelineId ?? "", currency],
+    queryFn: () => {
+      const sp = new URLSearchParams({ days: String(days) });
+      if (pipelineId) sp.set("pipeline_id", pipelineId);
+      if (currency) sp.set("currency", currency);
+      return api<{ currency: string; days: number; reps: LeaderboardRep[] }>(`/w/${wid}/leaderboard?${sp}`);
+    },
+    placeholderData: keepPreviousData,
+  });
+
+  const cur = q.data?.currency ?? currency;
+
+  return (
+    <Card
+      title="Team leaderboard"
+      actions={
+        <div className="flex items-center gap-1">
+          {[30, 90, 365].map((d) => (
+            <Button key={d} size="sm" variant={days === d ? "primary" : "ghost"} onClick={() => setDays(d)}>
+              {d === 365 ? "1y" : `${d}d`}
+            </Button>
+          ))}
+        </div>
+      }
+    >
+      {q.error ? (
+        <QueryError error={q.error} retry={() => q.refetch()} title="Couldn't load leaderboard" />
+      ) : !q.data?.reps.length ? (
+        <p className="text-sm text-muted">No team activity recorded yet.</p>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full border-collapse text-left text-sm">
+            <thead>
+              <tr className="border-b border-border text-xs uppercase tracking-wider text-muted">
+                <th className="py-2 pr-3">Rep</th>
+                <th className="px-2 py-2 text-right">Won</th>
+                <th className="px-2 py-2 text-right">Win rate</th>
+                <th className="px-2 py-2 text-right">Weighted pipe</th>
+                <th className="px-2 py-2 text-right">Avg cycle</th>
+                <th className="px-2 py-2 text-right">Activities</th>
+                <th className="py-2 pl-2 text-right">Quota</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-border/70">
+              {q.data.reps.map((rep, i) => (
+                <tr key={rep.user_id} className="hover:bg-surface-2/40">
+                  <td className="py-2.5 pr-3">
+                    <div className="flex items-center gap-2">
+                      <span className="inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-surface-2 text-[11px] font-semibold text-muted">
+                        {i + 1}
+                      </span>
+                      <div className="min-w-0">
+                        <div className="truncate font-medium">{rep.name}</div>
+                        <div className="text-xs text-muted">
+                          {rep.won_count} won · {rep.open_count} open
+                        </div>
+                      </div>
+                    </div>
+                  </td>
+                  <td className="px-2 py-2.5 text-right font-mono font-medium tabular-nums">{money(rep.won_minor, cur, true)}</td>
+                  <td className="px-2 py-2.5 text-right tabular-nums text-muted">
+                    {rep.win_rate == null ? "—" : `${Math.round(rep.win_rate * 100)}%`}
+                  </td>
+                  <td className="px-2 py-2.5 text-right font-mono tabular-nums text-muted">{money(rep.weighted_open_minor, cur, true)}</td>
+                  <td className="px-2 py-2.5 text-right tabular-nums text-muted">
+                    {rep.avg_cycle_days == null ? "—" : `${Math.max(1, Math.round(rep.avg_cycle_days))}d`}
+                  </td>
+                  <td className="px-2 py-2.5 text-right tabular-nums text-muted">
+                    {rep.activities_count}
+                    {rep.tasks_completed > 0 && <span className="ml-1 text-xs">({rep.tasks_completed} tasks)</span>}
+                  </td>
+                  <td className="py-2.5 pl-2 text-right">
+                    {rep.attainment_pct == null ? (
+                      <span className="text-xs text-muted">—</span>
+                    ) : (
+                      <Badge tone={rep.attainment_pct >= 100 ? "success" : rep.attainment_pct >= 70 ? "accent" : "warning"}>
+                        {rep.attainment_pct}%
+                      </Badge>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
       )}
     </Card>

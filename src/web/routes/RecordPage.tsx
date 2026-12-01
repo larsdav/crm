@@ -226,6 +226,7 @@ export function RecordPage() {
         {type === "companies" && <CompanyWebsite company={r} />}
         {type === "companies" && <PublicRecords company={r} />}
         {type === "people" && <PersonSequencesCard wid={wid} personId={id} hasEmail={Boolean(r.email)} canEdit={canEdit} />}
+        {type === "deals" && <DealPlaybookCard wid={wid} dealId={id} stageId={String(r.stage_id ?? "")} canEdit={canEdit} />}
         {type === "deals" && <DealContactsCard wid={wid} dealId={id} items={r.related.contacts ?? []} canEdit={canEdit} />}
         {type === "deals" && <DealQuotes wid={wid} deal={r} items={r.related.quotes ?? []} />}
         <AttachmentsCard wid={wid} type={type} id={id} items={r.related.attachments ?? []} canEdit={canEdit} />
@@ -433,6 +434,74 @@ function RelatedList({
                 {label(x)}
               </Link>
               <p className="truncate text-xs text-muted">{sub(x)}</p>
+            </li>
+          ))}
+        </ul>
+      )}
+    </Card>
+  );
+}
+
+interface DealPlaybookData {
+  deal_id: string;
+  stage_id: string;
+  stage_name: string;
+  guidance: string;
+  items: { id: string; label: string; required: boolean; checked: boolean }[];
+  completed: number;
+  total: number;
+}
+
+function DealPlaybookCard({ wid, dealId, stageId, canEdit }: { wid: string; dealId: string; stageId: string; canEdit: boolean }) {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const q = useQuery({
+    queryKey: ["w", wid, "deal-playbook", dealId, stageId],
+    queryFn: () => api<DealPlaybookData>(`/w/${wid}/deals/${dealId}/playbook`),
+    enabled: Boolean(stageId),
+  });
+  const toggle = useMutation({
+    mutationFn: ({ itemId, checked }: { itemId: string; checked: boolean }) =>
+      api<DealPlaybookData>(`/w/${wid}/deals/${dealId}/playbook/toggle`, {
+        body: { stage_id: q.data!.stage_id, item_id: itemId, checked },
+      }),
+    onSuccess: (updated) => qc.setQueryData(["w", wid, "deal-playbook", dealId, stageId], updated),
+    onError: (e) => toast({ message: e.message, tone: "error" }),
+  });
+
+  if (!q.data || (!q.data.guidance && q.data.items.length === 0)) return null;
+
+  return (
+    <Card
+      title={
+        <span className="flex items-center gap-2">
+          <span>Stage playbook</span>
+          {q.data.total > 0 && (
+            <Badge tone={q.data.completed === q.data.total ? "success" : "neutral"}>
+              {q.data.completed}/{q.data.total}
+            </Badge>
+          )}
+        </span>
+      }
+    >
+      {q.data.guidance && <p className="mb-3 whitespace-pre-line rounded-md bg-surface p-2.5 text-xs leading-relaxed text-muted">{q.data.guidance}</p>}
+      {q.data.items.length > 0 && (
+        <ul className="space-y-1.5">
+          {q.data.items.map((it) => (
+            <li key={it.id}>
+              <label className="flex cursor-pointer items-start gap-2 rounded px-1 py-0.5 text-sm hover:bg-surface-2">
+                <input
+                  type="checkbox"
+                  className="mt-0.5"
+                  checked={it.checked}
+                  disabled={!canEdit || toggle.isPending}
+                  onChange={(e) => toggle.mutate({ itemId: it.id, checked: e.target.checked })}
+                />
+                <span className={it.checked ? "text-muted line-through" : ""}>
+                  {it.label}
+                  {it.required && !it.checked && <span className="ml-1 text-xs font-medium text-danger">*</span>}
+                </span>
+              </label>
             </li>
           ))}
         </ul>

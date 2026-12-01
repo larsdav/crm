@@ -3,9 +3,11 @@ import { z } from "zod";
 import { publicBookingSubmitInput, publicQuoteDecisionInput } from "../../shared/extras";
 import { dispatchChatAlerts } from "../lib/chat-alerts";
 import { type AppEnv, type Ctx, clientIp, jsonBody, parse, workspaceStub } from "../lib/context";
+import { TRANSPARENT_GIF_BYTES } from "../lib/email-tracking";
 import { AppError } from "../lib/errors";
 import { buildIcsFeed, type CalendarEvent } from "../lib/ics";
 import { sendActionEmail } from "../lib/mail";
+import { isSafeOutboundUrl } from "../lib/net";
 import { sha256 } from "../lib/util";
 import { verifyTurnstile } from "./auth";
 
@@ -63,13 +65,15 @@ publicRoutes.post("/quotes/:wid/:token/:decision{accept|decline}", async (c) => 
   if (!rl.success) throw new AppError("rate_limited", "Too many attempts. Wait a minute and try again.");
 
   const decision = c.req.param("decision") === "accept" ? "accepted" : "declined";
-  const input = parse(publicQuoteDecisionInput, await jsonBody(c, 10_000));
+  const input = parse(publicQuoteDecisionInput, await jsonBody(c, 220_000));
   await verifyTurnstile(c.env, input.turnstile_token, ip);
   const result = (await workspaceStub(c.env, ws.id).decidePublicQuote(hash, decision, {
     name: input.name,
     email: input.email || null,
     note: input.note || null,
     ip,
+    signature_type: input.signature_type ?? null,
+    signature_data: input.signature_data ?? null,
   })) as unknown as { quote: Record<string, unknown>; notify_user_id: string | null };
 
   const q = result.quote;
@@ -331,3 +335,42 @@ publicRoutes.get("/cal/:wid/:tokenFile", async (c) => {
     },
   });
 });
+
+// ------------------------------------------------------------------ optional email open & click tracking
+
+publicRoutes.get("/t/o/:wid/:token", async (c) => {
+  const wid = c.req.param("wid");
+  const token = c.req.param("token");
+  if (wid && ID.test(wid) && token && TOKEN.test(token)) {
+    const ws = await c.env.DB.prepare(`SELECT id FROM workspaces WHERE id = ?`).bind(wid).first<{ id: string }>();
+    if (ws) {
+      await workspaceStub(c.env, ws.id).recordEmailOpen(token).catch(() => {});
+    }
+  }
+  return new Response(TRANSPARENT_GIF_BYTES, {
+    status: 200,
+    headers: {
+      "content-type": "image/gif",
+      "cache-control": "no-store, no-cache, must-revalidate, max-age=0",
+      pragma: "no-cache",
+    },
+  });
+});
+
+publicRoutes.get("/t/c/:wid/:token", async (c) => {
+  const ws = await resolveWorkspace(c, c.req.param("wid"));
+  const token = validToken(c.req.param("token"));
+  const res = await workspaceStub(c.env, ws.id).recordEmailClick(token);
+  if (!res || !isSafeOutboundUrl(res.target_url)) {
+    return await throttleMiss(c);
+  }
+  return new Response(null, {
+    status: 302,
+    headers: {
+      location: res.target_url,
+      "cache-control": "no-store",
+      "referrer-policy": "no-referrer",
+    },
+  });
+});
+

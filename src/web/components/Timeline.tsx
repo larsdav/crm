@@ -93,6 +93,20 @@ function ActivityItem({ a, who }: { a: Activity; who: string }) {
     <article className="rounded-[var(--radius-card)] border border-border bg-bg p-3">
       <header className="mb-1 flex flex-wrap items-center gap-2 text-xs text-muted">
         <Badge tone={a.type === "email" ? "accent" : "neutral"}>{label}</Badge>
+        {a.type === "email" && a.direction === "outbound" && a.tracking && (
+          <>
+            <span title={a.tracking.last_opened_at ? `Last opened ${dateTime(a.tracking.last_opened_at)}` : "Tracking enabled"}>
+              <Badge tone={a.tracking.opens > 0 ? "success" : "neutral"}>
+                {a.tracking.opens > 0 ? `Opened ${a.tracking.opens}×` : "Unopened"}
+              </Badge>
+            </span>
+            {a.tracking.clicks > 0 && (
+              <span title={a.tracking.last_clicked_at ? `Last clicked ${dateTime(a.tracking.last_clicked_at)}` : undefined}>
+                <Badge tone="accent">Clicked {a.tracking.clicks}×</Badge>
+              </span>
+            )}
+          </>
+        )}
         {a.type === "email" && a.metadata.from && <span>from {a.metadata.from.name || a.metadata.from.email}</span>}
         <span>logged by {who}</span>
         <time className="ml-auto" dateTime={new Date(a.occurred_at).toISOString()} title={dateTime(a.occurred_at)}>

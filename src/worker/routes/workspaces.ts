@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { reassignMemberInput } from "../../shared/extras";
 import { inviteInput, roleInput, tokenInput, workspaceInput } from "../../shared/schema";
 import { type AppEnv, exposeDevLinks, jsonBody, parse, requireRole, workspaceStub } from "../lib/context";
 import { AppError } from "../lib/errors";
@@ -177,3 +178,39 @@ workspaceAdmin.delete("/members/:uid", async (c) => {
   await workspaceStub(c.env, wid).logSecurityEvent("member_removed", "members", uid, c.get("user").id, { self });
   return c.body(null, 204);
 });
+
+workspaceAdmin.post("/members/:uid/reassign", async (c) => {
+  requireRole(c, "admin");
+  const uid = c.req.param("uid");
+  const wid = c.get("membership").workspace_id;
+  const input = parse(reassignMemberInput, await jsonBody(c, 5_000));
+  if (input.to_user_id === uid) throw new AppError("validation", "Choose a different teammate to receive the reassigned records.");
+
+  const [fromMem, toMem] = await Promise.all([
+    c.env.DB.prepare(`SELECT role FROM memberships WHERE workspace_id = ? AND user_id = ?`).bind(wid, uid).first<{ role: string }>(),
+    c.env.DB.prepare(`SELECT role FROM memberships WHERE workspace_id = ? AND user_id = ?`).bind(wid, input.to_user_id).first<{ role: string }>(),
+  ]);
+  if (!toMem) throw new AppError("not_found", "Target teammate is not a member of this workspace.");
+  if (input.remove_member && fromMem?.role === "owner") {
+    throw new AppError("forbidden", "Workspace owners cannot be removed. Reassign records without removing the owner.");
+  }
+
+  const doStub = workspaceStub(c.env, wid);
+  const counts = await doStub.reassignOwner(uid, input.to_user_id, { id: c.get("user").id });
+
+  let removed = false;
+  if (input.remove_member && fromMem) {
+    const res = await c.env.DB.prepare(`DELETE FROM memberships WHERE workspace_id = ? AND user_id = ? AND role <> 'owner'`).bind(wid, uid).run();
+    if (res.meta.changes) {
+      removed = true;
+      await c.env.DB.batch([
+        c.env.DB.prepare(`UPDATE api_keys SET revoked_at = ? WHERE workspace_id = ? AND created_by = ? AND revoked_at IS NULL`).bind(Date.now(), wid, uid),
+        c.env.DB.prepare(`DELETE FROM invites WHERE workspace_id = ? AND invited_by = ? AND accepted_at IS NULL`).bind(wid, uid),
+      ]);
+      await doStub.disconnectUser(uid);
+      await doStub.logSecurityEvent("member_removed", "members", uid, c.get("user").id, { offboarded_to: input.to_user_id });
+    }
+  }
+  return c.json({ ok: true, reassigned: counts, removed });
+});
+

@@ -1,5 +1,6 @@
 import { renderEmailTemplate } from "../../shared/extras";
 import { workspaceStub } from "./context";
+import { prepareTrackedEmail } from "./email-tracking";
 import { replyAddress } from "./mail";
 
 /** Check if `now` falls inside a sequence's configured local send window. */
@@ -73,6 +74,14 @@ export async function runWorkspaceSequences(env: Env, wid: string, now = Date.no
       };
       const subject = renderEmailTemplate(prep.step.subject, vars);
       const body = renderEmailTemplate(prep.step.body, vars);
+      const emailCfg = await stub.emailSettings();
+      const track = emailCfg.track_opens || emailCfg.track_clicks;
+      const prepared = track
+        ? prepareTrackedEmail(env.APP_URL, ws.id, body, {
+            trackOpens: emailCfg.track_opens,
+            trackClicks: emailCfg.track_clicks,
+          })
+        : null;
       const replyTo = await replyAddress(env, ws.id, ws.inbound_alias, prep.person.id, sender);
       const sent = await env.EMAIL.send({
         from: { email: env.MAIL_FROM, name: sender.name ?? ws.name },
@@ -80,9 +89,10 @@ export async function runWorkspaceSequences(env: Env, wid: string, now = Date.no
         to: prep.person.email,
         subject,
         text: body,
+        ...(prepared ? { html: prepared.html } : {}),
       });
       const messageId = (sent as { messageId?: string } | void)?.messageId ?? null;
-      await stub.logOutboundEmail(
+      const activity = (await stub.logOutboundEmail(
         {
           person_id: prep.person.id,
           subject,
@@ -93,7 +103,17 @@ export async function runWorkspaceSequences(env: Env, wid: string, now = Date.no
           reply_to: typeof replyTo === "string" ? replyTo : replyTo.email,
         },
         { id: sender.id },
-      );
+      )) as unknown as Record<string, unknown>;
+      if (prepared && typeof activity.id === "string") {
+        await stub.createEmailTracking({
+          open_token: prepared.openToken,
+          activity_id: activity.id,
+          person_id: prep.person.id,
+          sender_id: sender.id,
+          subject,
+          links: prepared.links.map((l) => ({ token: l.token, target_url: l.targetUrl })),
+        });
+      }
       await stub.advanceEnrollmentStep(item.enrollment_id);
       sentCount++;
     } catch (err) {

@@ -27,6 +27,10 @@ interface PublicQuoteData {
     decided_at: number | null;
     accepted_by_name: string | null;
     accepted_note: string | null;
+    signature_type?: "typed" | "drawn" | null;
+    signature_data?: string | null;
+    signature_hash?: string | null;
+    revision_number?: number;
     deal_name: string;
     bill_to: { company_name?: string | null; person_name?: string | null; person_title?: string | null };
     seller: { name?: string; address?: string; email?: string; tax_id?: string };
@@ -49,6 +53,8 @@ export function PublicQuotePage() {
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [note, setNote] = useState("");
+  const [sigMode, setSigMode] = useState<"typed" | "drawn">("drawn");
+  const [sigData, setSigData] = useState<string | null>(null);
   const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
 
@@ -65,6 +71,12 @@ export function PublicQuotePage() {
           name: name.trim(),
           email: email.trim() || undefined,
           note: note.trim() || undefined,
+          ...(action === "accept"
+            ? {
+                signature_type: sigMode,
+                signature_data: sigMode === "drawn" ? sigData || undefined : name.trim(),
+              }
+            : {}),
           turnstile_token: turnstileToken || undefined,
         },
       }),
@@ -141,6 +153,23 @@ export function PublicQuotePage() {
               {quote.decided_at ? ` on ${new Date(quote.decided_at).toLocaleDateString()}` : ""}
             </div>
             {quote.accepted_note && <p className="mt-1 text-xs text-muted">Note: &ldquo;{quote.accepted_note}&rdquo;</p>}
+            {quote.status === "accepted" && (quote.signature_data || quote.signature_hash) && (
+              <div className="mt-3 flex flex-wrap items-end justify-between gap-3 border-t border-border/50 pt-3">
+                <div>
+                  <div className="text-[11px] uppercase tracking-wider text-muted">Electronic signature</div>
+                  {quote.signature_type === "drawn" && quote.signature_data?.startsWith("data:image/png;base64,") ? (
+                    <img src={quote.signature_data} alt={`Signature of ${quote.accepted_by_name ?? "signer"}`} className="mt-1 h-14 max-w-[260px] rounded border border-border bg-white p-1" />
+                  ) : (
+                    <div className="mt-1 font-serif text-xl italic tracking-wide text-fg">{quote.signature_data || quote.accepted_by_name}</div>
+                  )}
+                </div>
+                {quote.signature_hash && (
+                  <div className="font-mono text-[11px] text-muted" title={quote.signature_hash}>
+                    SHA-256: {quote.signature_hash.slice(0, 16)}…
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
 
@@ -282,6 +311,31 @@ export function PublicQuotePage() {
           <Field label={modal === "accept" ? "PO number or note (optional)" : "Reason or note (optional)"}>
             {(p) => <Textarea {...p} rows={3} value={note} onChange={(e) => setNote(e.target.value)} placeholder={modal === "accept" ? "PO-2026-041" : ""} />}
           </Field>
+          {modal === "accept" && (
+            <div className="space-y-2 rounded-lg border border-border bg-surface p-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold uppercase tracking-wider text-muted">Electronic signature</span>
+                <div className="flex gap-1">
+                  <Button type="button" size="sm" variant={sigMode === "drawn" ? "primary" : "ghost"} onClick={() => setSigMode("drawn")}>
+                    Draw
+                  </Button>
+                  <Button type="button" size="sm" variant={sigMode === "typed" ? "primary" : "ghost"} onClick={() => setSigMode("typed")}>
+                    Type
+                  </Button>
+                </div>
+              </div>
+              {sigMode === "drawn" ? (
+                <SignaturePad onChange={setSigData} />
+              ) : (
+                <div className="flex h-20 items-center justify-center rounded border border-dashed border-border bg-bg px-3 font-serif text-2xl italic text-fg">
+                  {name.trim() || "Your signature"}
+                </div>
+              )}
+              <p className="text-[11px] text-muted">
+                Signing records your name, timestamp, and a tamper-evident SHA-256 verification fingerprint.
+              </p>
+            </div>
+          )}
           {q.data.turnstile_site_key && (
             <QuoteTurnstile siteKey={q.data.turnstile_site_key} onToken={setTurnstileToken} resetKey={attempt} />
           )}
@@ -294,13 +348,94 @@ export function PublicQuotePage() {
             <Button type="button" onClick={() => setModal(null)}>
               Cancel
             </Button>
-            <Button type="submit" variant={modal === "accept" ? "primary" : "danger"} loading={decide.isPending} disabled={!name.trim()}>
-              {modal === "accept" ? "Confirm acceptance" : "Decline quote"}
+            <Button
+              type="submit"
+              variant={modal === "accept" ? "primary" : "danger"}
+              loading={decide.isPending}
+              disabled={!name.trim() || (modal === "accept" && sigMode === "drawn" && !sigData)}
+            >
+              {modal === "accept" ? "Sign & accept quote" : "Decline quote"}
             </Button>
           </div>
         </form>
       </Dialog>
     </main>
+  );
+}
+
+function SignaturePad({ onChange }: { onChange: (dataUrl: string | null) => void }) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const drawing = useRef(false);
+  const [hasInk, setHasInk] = useState(false);
+
+  const getPoint = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const c = canvasRef.current!;
+    const rect = c.getBoundingClientRect();
+    return {
+      x: ((e.clientX - rect.left) / rect.width) * c.width,
+      y: ((e.clientY - rect.top) / rect.height) * c.height,
+    };
+  };
+
+  const clear = () => {
+    const c = canvasRef.current;
+    if (!c) return;
+    const ctx = c.getContext("2d");
+    ctx?.clearRect(0, 0, c.width, c.height);
+    setHasInk(false);
+    onChange(null);
+  };
+
+  return (
+    <div className="space-y-1.5">
+      <canvas
+        ref={canvasRef}
+        width={480}
+        height={120}
+        onPointerDown={(e) => {
+          const c = canvasRef.current;
+          const ctx = c?.getContext("2d");
+          if (!c || !ctx) return;
+          c.setPointerCapture(e.pointerId);
+          drawing.current = true;
+          const pt = getPoint(e);
+          ctx.lineWidth = 2.5;
+          ctx.lineCap = "round";
+          ctx.lineJoin = "round";
+          ctx.strokeStyle = "#111827";
+          ctx.beginPath();
+          ctx.moveTo(pt.x, pt.y);
+        }}
+        onPointerMove={(e) => {
+          if (!drawing.current) return;
+          const ctx = canvasRef.current?.getContext("2d");
+          if (!ctx) return;
+          const pt = getPoint(e);
+          ctx.lineTo(pt.x, pt.y);
+          ctx.stroke();
+          if (!hasInk) setHasInk(true);
+        }}
+        onPointerUp={() => {
+          if (!drawing.current) return;
+          drawing.current = false;
+          const c = canvasRef.current;
+          if (c && hasInk) onChange(c.toDataURL("image/png"));
+        }}
+        onPointerCancel={() => {
+          drawing.current = false;
+        }}
+        className="h-28 w-full touch-none rounded border border-border bg-white cursor-crosshair"
+        aria-label="Draw your signature"
+      />
+      <div className="flex items-center justify-between text-[11px] text-muted">
+        <span>{hasInk ? "Signature captured" : "Draw your signature above with mouse or finger"}</span>
+        {hasInk && (
+          <button type="button" onClick={clear} className="text-accent hover:underline">
+            Clear
+          </button>
+        )}
+      </div>
+    </div>
   );
 }
 

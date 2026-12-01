@@ -53,6 +53,12 @@ interface QuoteFull {
   accepted_by_name?: string | null;
   accepted_by_email?: string | null;
   accepted_note?: string | null;
+  signature_type?: "typed" | "drawn" | null;
+  signature_data?: string | null;
+  signature_hash?: string | null;
+  revision_group_id?: string | null;
+  revision_number?: number;
+  expiry_nudged_at?: number | null;
   version: number;
   lines: (Line & { id: string; total_minor: number })[];
 }
@@ -118,6 +124,13 @@ export function QuotePage() {
   const navigate = useNavigate();
   const key = ["w", wid, "quote", qid];
   const q = useQuery({ queryKey: key, queryFn: () => api<QuoteFull>(`/w/${wid}/quotes/${qid}`) });
+  const revisions = useQuery({
+    queryKey: ["w", wid, "quote-revisions", qid],
+    queryFn: () =>
+      api<{ items: { id: string; number: number; revision_number: number; status: QuoteFull["status"]; currency: string; total_minor: number; created_at: number }[] }>(
+        `/w/${wid}/quotes/${qid}/revisions`,
+      ).then((r) => r.items),
+  });
   const products = useQuery({ queryKey: ["w", wid, "products"], queryFn: () => api<{ items: Product[] }>(`/w/${wid}/products`).then((r) => r.items) });
   const [draft, setDraft] = useState<Draft | null>(null);
   const [dirty, setDirty] = useState(false);
@@ -184,6 +197,16 @@ export function QuotePage() {
     mutationFn: () => api<QuoteFull>(`/w/${wid}/quotes/${qid}/duplicate`, { method: "POST" }),
     onSuccess: (data) => {
       invalidateRecords(qc, wid);
+      navigate({ to: "/w/$wid/quotes/$qid", params: { wid, qid: data.id } });
+    },
+    onError: (e) => toast({ message: e.message, tone: "error" }),
+  });
+  const revise = useMutation({
+    mutationFn: () => api<QuoteFull>(`/w/${wid}/quotes/${qid}/revise`, { method: "POST" }),
+    onSuccess: (data) => {
+      invalidateRecords(qc, wid);
+      qc.invalidateQueries({ queryKey: ["w", wid, "quote-revisions"] });
+      toast({ message: `Created revision v${data.revision_number ?? 2}`, tone: "info" });
       navigate({ to: "/w/$wid/quotes/$qid", params: { wid, qid: data.id } });
     },
     onError: (e) => toast({ message: e.message, tone: "error" }),
@@ -256,12 +279,14 @@ export function QuotePage() {
           </p>
           <h1 className="flex flex-wrap items-center gap-2 text-xl font-semibold">
             Q-{quote.number}
+            {(quote.revision_number ?? 1) > 1 && <Badge tone="neutral">v{quote.revision_number}</Badge>}
             <Badge tone={STATUS_TONE[quote.status]}>{STATUS_LABEL[quote.status]}</Badge>
           </h1>
           {quote.sent_at && (
             <p className="text-xs text-muted">
               Sent {date(quote.sent_at)}
               {quote.sent_to && ` to ${quote.sent_to}`}
+              {quote.expiry_nudged_at && ` · Expiry reminder sent ${date(quote.expiry_nudged_at)}`}
             </p>
           )}
         </div>
@@ -389,10 +414,24 @@ export function QuotePage() {
                 {quote.accepted_by_email && <div className="text-muted">{quote.accepted_by_email}</div>}
                 {quote.decided_at && <div className="text-muted">{date(quote.decided_at)}</div>}
                 {quote.accepted_note && <p className="mt-1 italic text-muted">&ldquo;{quote.accepted_note}&rdquo;</p>}
+                {quote.status === "accepted" && quote.signature_data && (
+                  <div className="mt-2 border-t border-border/60 pt-2">
+                    {quote.signature_type === "drawn" && quote.signature_data.startsWith("data:image/png;base64,") ? (
+                      <img src={quote.signature_data} alt={`Signature of ${quote.accepted_by_name}`} className="h-12 max-w-full rounded border border-border bg-white p-1" />
+                    ) : (
+                      <div className="font-serif text-base italic text-fg">{quote.signature_data}</div>
+                    )}
+                    {quote.signature_hash && (
+                      <div className="mt-1 font-mono text-[10px] text-muted" title={quote.signature_hash}>
+                        Verified SHA-256: {quote.signature_hash.slice(0, 14)}…
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             )}
             <p className="mb-2.5 text-xs text-muted">
-              Share a live link so your buyer can view and accept or decline this quote online.
+              Share a live link so your buyer can view, sign, and accept or decline this quote online.
             </p>
             {shareUrl && (
               <div className="mb-2.5 space-y-1.5">
@@ -425,6 +464,27 @@ export function QuotePage() {
               </div>
             )}
           </Card>
+          {(revisions.data?.length ?? 0) > 1 && (
+            <Card title="Revisions">
+              <ul className="divide-y divide-border text-xs">
+                {revisions.data!.map((rev) => (
+                  <li key={rev.id} className="flex items-center justify-between gap-2 py-1.5">
+                    <Link
+                      to="/w/$wid/quotes/$qid"
+                      params={{ wid, qid: rev.id }}
+                      className={rev.id === quote.id ? "font-semibold text-accent" : "hover:underline"}
+                    >
+                      v{rev.revision_number} · Q-{rev.number}
+                    </Link>
+                    <span className="flex items-center gap-1.5">
+                      <span className="font-mono text-muted">{money(rev.total_minor, rev.currency, true)}</span>
+                      <Badge tone={STATUS_TONE[rev.status]}>{STATUS_LABEL[rev.status]}</Badge>
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </Card>
+          )}
         </div>
       </div>
 
@@ -480,6 +540,9 @@ export function QuotePage() {
                 </Button>
               </>
             )}
+            <Button variant="ghost" onClick={() => revise.mutate()} loading={revise.isPending} disabled={dirty}>
+              New revision
+            </Button>
             <Button variant="ghost" onClick={() => duplicate.mutate()} loading={duplicate.isPending} disabled={dirty}>
               Duplicate
             </Button>

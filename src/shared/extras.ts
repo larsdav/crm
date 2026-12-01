@@ -112,12 +112,25 @@ export const leadFormInput = z.object({
 
 export const leadFormPatch = leadFormInput.partial();
 
-export const publicQuoteDecisionInput = z.object({
-  name: text(120).min(1, "Please enter your name"),
-  email: z.string().trim().email("Enter a valid email").max(254).optional().or(z.literal("")),
-  note: text(2000).optional(),
-  turnstile_token: z.string().max(4096).optional(),
-});
+export const publicQuoteDecisionInput = z
+  .object({
+    name: text(120).min(1, "Please enter your name"),
+    email: z.string().trim().email("Enter a valid email").max(254).optional().or(z.literal("")),
+    note: text(2000).optional(),
+    signature_type: z.enum(["typed", "drawn"]).optional(),
+    signature_data: z.string().max(150_000).optional(),
+    turnstile_token: z.string().max(4096).optional(),
+  })
+  .superRefine((val, ctx) => {
+    if (val.signature_type === "drawn" && val.signature_data) {
+      if (!/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(val.signature_data)) {
+        ctx.addIssue({ code: "custom", path: ["signature_data"], message: "Invalid drawn signature image" });
+      }
+    }
+    if (val.signature_type === "typed" && val.signature_data && val.signature_data.length > 200) {
+      ctx.addIssue({ code: "custom", path: ["signature_data"], message: "Typed signature is too long" });
+    }
+  });
 
 export const sequenceStepSchema = z.object({
   delay_days: z.number().int().min(0).max(90).default(0),
@@ -225,6 +238,70 @@ export const RECURRENCE_LABELS: Record<string, string> = {
   biweekly: "Every 2 weeks",
   monthly: "Monthly",
 };
+
+// ------------------------------------------------------------------ Automated lead routing
+export const ROUTING_MATCH_FIELDS = ["any", "email", "domain", "company", "industry", "state", "city", "title", "source", "name"] as const;
+export const ROUTING_MATCH_OPS = ["contains", "eq", "starts_with"] as const;
+
+export const leadRoutingRuleInput = z.object({
+  name: text(100).min(1, "Rule name is required"),
+  enabled: z.boolean().default(true),
+  position: z.number().int().min(0).max(1000).optional(),
+  mode: z.enum(["round_robin", "direct"]).default("round_robin"),
+  apply_to: z.enum(["all", "forms", "deals", "people"]).default("all"),
+  match_field: z.enum(ROUTING_MATCH_FIELDS).default("any"),
+  match_op: z.enum(ROUTING_MATCH_OPS).default("contains"),
+  match_value: text(200).default(""),
+  assignee_ids: z.array(id).min(1, "Choose at least one rep").max(50),
+});
+export const leadRoutingRulePatch = leadRoutingRuleInput.partial();
+
+// ------------------------------------------------------------------ Stage checklists & call playbooks
+export const playbookItemSchema = z.object({
+  id: z.string().trim().min(1).max(40),
+  label: text(160).min(1, "Checklist item label is required"),
+  required: z.boolean().default(false),
+});
+export type PlaybookItem = z.infer<typeof playbookItemSchema>;
+
+export const stagePlaybookInput = z.object({
+  guidance: text(4000).default(""),
+  items: z.array(playbookItemSchema).max(25).default([]),
+});
+
+export const dealChecklistToggleInput = z.object({
+  stage_id: id,
+  item_id: z.string().trim().min(1).max(40),
+  checked: z.boolean(),
+});
+
+// ------------------------------------------------------------------ Scheduled report emails
+export const reportScheduleInput = z.object({
+  report_id: id,
+  name: text(100).min(1, "Schedule name is required"),
+  recipients: z.array(z.string().trim().email("Enter valid recipient emails").max(254)).min(1, "Add at least one recipient").max(25),
+  cadence: z.enum(["daily", "weekly", "monthly"]).default("weekly"),
+  day_of_week: z.number().int().min(0).max(6).default(1),
+  hour_utc: z.number().int().min(0).max(23).default(8),
+  enabled: z.boolean().default(true),
+});
+export const reportSchedulePatch = reportScheduleInput.omit({ report_id: true }).partial();
+
+// ------------------------------------------------------------------ Email tracking & visibility & offboarding
+export const emailSettingsInput = z.object({
+  capture_replies: z.boolean(),
+  track_opens: z.boolean().optional(),
+  track_clicks: z.boolean().optional(),
+});
+
+export const visibilitySettingsInput = z.object({
+  visibility_mode: z.enum(["workspace", "owner_only"]),
+});
+
+export const reassignMemberInput = z.object({
+  to_user_id: id,
+  remove_member: z.boolean().default(false),
+});
 
 /** Substitute {{variable}} tokens safely in email templates. */
 export function renderEmailTemplate(template: string, vars: Record<string, string | null | undefined>): string {

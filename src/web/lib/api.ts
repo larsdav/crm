@@ -91,6 +91,14 @@ export interface Activity {
   occurred_at: number;
   actor_id: string | null;
   metadata: { from?: { email: string; name?: string }; to?: { email: string }[] };
+  tracking?: {
+    opens: number;
+    first_opened_at: number | null;
+    last_opened_at: number | null;
+    clicks: number;
+    first_clicked_at: number | null;
+    last_clicked_at: number | null;
+  } | null;
 }
 export interface Member {
   id: string;

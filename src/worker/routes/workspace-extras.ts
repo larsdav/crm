@@ -6,28 +6,37 @@ import {
   bulkActionInput,
   chatAlertInput,
   chatAlertPatch,
+  dealChecklistToggleInput,
   dealContactInput,
   emailTemplateInput,
   leadFormInput,
   leadFormPatch,
+  leadRoutingRuleInput,
+  leadRoutingRulePatch,
   pipelineUpdateInput,
   recordTagsInput,
   renderEmailTemplate,
+  reportScheduleInput,
+  reportSchedulePatch,
   revenueGoalInput,
   savedViewInput,
   savedViewPatch,
   sequenceEnrollInput,
   sequenceInput,
   sequencePatch,
+  stagePlaybookInput,
   tagInput,
+  visibilitySettingsInput,
 } from "../../shared/extras";
 import { listQuery, type ObjectType } from "../../shared/schema";
 import { aiEnabled, draftFollowUp } from "../ai";
 import { postChatAlert } from "../lib/chat-alerts";
 import { type AppEnv, type Ctx, hasRole, jsonBody, parse, requireRole, workspaceStub } from "../lib/context";
+import { prepareTrackedEmail } from "../lib/email-tracking";
 import { AppError } from "../lib/errors";
 import { replyAddress } from "../lib/mail";
 import { isSafeOutboundUrl } from "../lib/net";
+import { deliverReportSchedule, type ReportScheduleRow } from "../lib/report-scheduler";
 import { ulid } from "../lib/util";
 
 /**
@@ -462,6 +471,14 @@ workspaceExtras.post("/sequences/enrollments/:id/send-next", async (c) => {
   };
   const subject = renderEmailTemplate(prep.step.subject, vars);
   const body = renderEmailTemplate(prep.step.body, vars);
+  const emailCfg = await doStub.emailSettings();
+  const track = emailCfg.track_opens || emailCfg.track_clicks;
+  const prepared = track
+    ? prepareTrackedEmail(c.env.APP_URL, m.workspace_id, body, {
+        trackOpens: emailCfg.track_opens,
+        trackClicks: emailCfg.track_clicks,
+      })
+    : null;
   const replyTo = await replyAddress(c.env, m.workspace_id, m.inbound_alias, prep.person.id, user);
   let messageId: string | null = null;
   try {
@@ -471,13 +488,14 @@ workspaceExtras.post("/sequences/enrollments/:id/send-next", async (c) => {
       to: prep.person.email,
       subject,
       text: body,
+      ...(prepared ? { html: prepared.html } : {}),
     });
     messageId = (sent as { messageId?: string } | void)?.messageId ?? null;
   } catch (err) {
     console.error("sequence email send failed", err);
     throw new AppError("unavailable", "Could not send email right now. Please try again.");
   }
-  await doStub.logOutboundEmail(
+  const activity = (await doStub.logOutboundEmail(
     {
       person_id: prep.person.id,
       subject,
@@ -488,7 +506,17 @@ workspaceExtras.post("/sequences/enrollments/:id/send-next", async (c) => {
       reply_to: typeof replyTo === "string" ? replyTo : replyTo.email,
     },
     actor(c),
-  );
+  )) as unknown as Record<string, unknown>;
+  if (prepared && typeof activity.id === "string") {
+    await doStub.createEmailTracking({
+      open_token: prepared.openToken,
+      activity_id: activity.id,
+      person_id: prep.person.id,
+      sender_id: user.id,
+      subject,
+      links: prepared.links.map((l) => ({ token: l.token, target_url: l.targetUrl })),
+    });
+  }
   const updated = await doStub.advanceEnrollmentStep(eid);
   return c.json({ ok: true, subject, ...updated });
 });
@@ -655,6 +683,151 @@ workspaceExtras.get("/onboarding-status", async (c) => {
 
 workspaceExtras.post("/onboarding-status/dismiss", async (c) => {
   return c.json(await stub(c).dismissOnboarding());
+});
+
+// ------------------------------------------------------------------ automated lead routing
+
+workspaceExtras.get("/lead-routing", async (c) => {
+  return c.json({ items: await stub(c).listRoutingRules() });
+});
+
+workspaceExtras.post("/lead-routing", async (c) => {
+  requireRole(c, "admin");
+  const input = parse(leadRoutingRuleInput, await jsonBody(c, 20_000));
+  return c.json(await stub(c).createRoutingRule(input, actor(c)), 201);
+});
+
+workspaceExtras.patch("/lead-routing/:id", async (c) => {
+  requireRole(c, "admin");
+  const input = parse(leadRoutingRulePatch, await jsonBody(c, 20_000));
+  return c.json(await stub(c).updateRoutingRule(idParam(c, "id", "Routing rule"), input));
+});
+
+workspaceExtras.delete("/lead-routing/:id", async (c) => {
+  requireRole(c, "admin");
+  await stub(c).deleteRoutingRule(idParam(c, "id", "Routing rule"));
+  return c.body(null, 204);
+});
+
+// ------------------------------------------------------------------ stage checklists & call playbooks
+
+workspaceExtras.get("/stage-playbooks", async (c) => {
+  return c.json({ items: await stub(c).listStagePlaybooks() });
+});
+
+workspaceExtras.put("/stages/:id/playbook", async (c) => {
+  requireRole(c, "admin");
+  const input = parse(stagePlaybookInput, await jsonBody(c, 50_000));
+  return c.json(await stub(c).upsertStagePlaybook(idParam(c, "id", "Stage"), input, actor(c)));
+});
+
+workspaceExtras.get("/deals/:id/playbook", async (c) => {
+  return c.json(await stub(c).getDealPlaybook(idParam(c, "id", "Deal")));
+});
+
+workspaceExtras.post("/deals/:id/playbook/toggle", async (c) => {
+  requireRole(c, "member");
+  const input = parse(dealChecklistToggleInput, await jsonBody(c, 5_000));
+  return c.json(await stub(c).toggleDealChecklistItem(idParam(c, "id", "Deal"), input.stage_id, input.item_id, input.checked, actor(c)));
+});
+
+// ------------------------------------------------------------------ team leaderboard & rep performance
+
+workspaceExtras.get("/leaderboard", async (c) => {
+  const days = Number(c.req.query("days") ?? 30);
+  const currency = c.req.query("currency") || undefined;
+  const pipelineId = c.req.query("pipeline_id") || undefined;
+  if (pipelineId && !ID.test(pipelineId)) throw new AppError("validation", "Invalid pipeline_id");
+  const wid = c.get("membership").workspace_id;
+  const [board, membersRes] = await Promise.all([
+    stub(c).teamLeaderboard({ days: Number.isFinite(days) ? days : 30, currency, pipeline_id: pipelineId }) as unknown as Promise<{
+      currency: string;
+      days: number;
+      stats: Record<string, Record<string, unknown>>;
+    }>,
+    c.env.DB.prepare(
+      `SELECT u.id, u.email, u.name, m.role
+       FROM memberships m JOIN users u ON u.id = m.user_id
+       WHERE m.workspace_id = ?
+       ORDER BY m.created_at ASC`,
+    )
+      .bind(wid)
+      .all<{ id: string; email: string; name: string | null; role: string }>(),
+  ]);
+
+  const rows: Record<string, unknown>[] = membersRes.results.map((m) => {
+    const s = board.stats[m.id] ?? {
+      owner_id: m.id,
+      won_count: 0,
+      won_minor: 0,
+      lost_count: 0,
+      win_rate: null,
+      open_count: 0,
+      open_minor: 0,
+      weighted_open_minor: 0,
+      avg_cycle_days: null,
+      activities_count: 0,
+      tasks_completed: 0,
+      target_minor: null,
+      attainment_pct: null,
+    };
+    return {
+      user_id: m.id,
+      name: m.name ?? m.email,
+      email: m.email,
+      role: m.role,
+      ...s,
+    };
+  });
+  rows.sort((a, b) => Number(b.won_minor ?? 0) - Number(a.won_minor ?? 0) || Number(b.weighted_open_minor ?? 0) - Number(a.weighted_open_minor ?? 0));
+  return c.json({ currency: board.currency, days: board.days, reps: rows });
+});
+
+// ------------------------------------------------------------------ scheduled report emails
+
+workspaceExtras.get("/report-schedules", async (c) => {
+  return c.json({ items: await stub(c).listReportSchedules() });
+});
+
+workspaceExtras.post("/report-schedules", async (c) => {
+  requireRole(c, "member");
+  const input = parse(reportScheduleInput, await jsonBody(c, 20_000));
+  return c.json(await stub(c).createReportSchedule(input, actor(c)), 201);
+});
+
+workspaceExtras.patch("/report-schedules/:id", async (c) => {
+  requireRole(c, "member");
+  const input = parse(reportSchedulePatch, await jsonBody(c, 20_000));
+  return c.json(await stub(c).updateReportSchedule(idParam(c, "id", "Report schedule"), input));
+});
+
+workspaceExtras.delete("/report-schedules/:id", async (c) => {
+  requireRole(c, "member");
+  await stub(c).deleteReportSchedule(idParam(c, "id", "Report schedule"));
+  return c.body(null, 204);
+});
+
+workspaceExtras.post("/report-schedules/:id/send-now", async (c) => {
+  requireRole(c, "member");
+  const id = idParam(c, "id", "Report schedule");
+  const m = c.get("membership");
+  const all = (await stub(c).listReportSchedules()) as unknown as ReportScheduleRow[];
+  const sched = all.find((s) => s.id === id);
+  if (!sched) throw new AppError("not_found", "Report schedule not found");
+  const sent = await deliverReportSchedule(c.env, m.workspace_id, m.workspace_name, sched);
+  return c.json({ ok: true, sent });
+});
+
+// ------------------------------------------------------------------ owner-only visibility settings
+
+workspaceExtras.get("/visibility-settings", async (c) => {
+  return c.json(await stub(c).visibilityMode());
+});
+
+workspaceExtras.put("/visibility-settings", async (c) => {
+  requireRole(c, "admin");
+  const input = parse(visibilitySettingsInput, await jsonBody(c, 2_000));
+  return c.json(await stub(c).setVisibilityMode(input.visibility_mode, actor(c)));
 });
 
 // ------------------------------------------------------------------ helpers

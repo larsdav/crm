@@ -19,10 +19,16 @@ const MIN_SEMANTIC_SCORE = 0.6;
  * combined with reciprocal rank fusion. Semantic search is skipped when AI
  * isn't configured or the query is too short to carry meaning.
  */
-export async function hybridSearch(env: Env, workspaceId: string, q: string, limit = 20): Promise<Hit[]> {
+export async function hybridSearch(
+  env: Env,
+  workspaceId: string,
+  q: string,
+  limit = 20,
+  viewer?: { userId: string; isAdmin: boolean },
+): Promise<Hit[]> {
   const stub = env.WORKSPACE.getByName(workspaceId);
-  const keywordPromise = stub.search(q, limit).then((rows) => rows.map((h) => ({ ...(h as unknown as Omit<Hit, "match">), match: "keyword" as const })));
-  if (!vectorsEnabled(env) || q.trim().length < 4) return keywordPromise;
+  const keywordPromise = stub.search(q, limit, viewer).then((rows) => rows.map((h) => ({ ...(h as unknown as Omit<Hit, "match">), match: "keyword" as const })));
+  if (!vectorsEnabled(env) || q.trim().length < 4 || (viewer && !viewer.isAdmin)) return keywordPromise;
 
   const semanticPromise = (async (): Promise<Hit[]> => {
     try {

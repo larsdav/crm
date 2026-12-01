@@ -19,7 +19,9 @@ import {
   WEBHOOK_EVENTS,
   webhookInput,
 } from "../../shared/schema";
+import { emailSettingsInput } from "../../shared/extras";
 import { type AppEnv, type Ctx, jsonBody, parse, requireRole, workspaceStub } from "../lib/context";
+import { prepareTrackedEmail } from "../lib/email-tracking";
 import { AppError } from "../lib/errors";
 import { isSafeOutboundUrl } from "../lib/net";
 import { takeUserDaily } from "../lib/usage";
@@ -148,7 +150,7 @@ phase2.post("/:type{people|companies}/:id/merge", async (c) => {
 phase2.get("/email-settings", async (c) => c.json(await stub(c).emailSettings()));
 phase2.put("/email-settings", async (c) => {
   requireRole(c, "admin");
-  const input = parse(z.object({ capture_replies: z.boolean() }), await jsonBody(c, 1000));
+  const input = parse(emailSettingsInput, await jsonBody(c, 1000));
   return c.json(await stub(c).saveEmailSettings(input));
 });
 
@@ -170,6 +172,15 @@ phase2.post("/emails", async (c) => {
   const m = c.get("membership");
   const fromAddress = `${m.inbound_alias}@${c.env.INBOUND_DOMAIN}`;
   const fromName = user.name ?? user.email;
+  const emailCfg = await stub(c).emailSettings();
+  const track = emailCfg.track_opens || emailCfg.track_clicks;
+  const prepared = track
+    ? prepareTrackedEmail(c.env.APP_URL, m.workspace_id, input.body, {
+        trackOpens: emailCfg.track_opens,
+        trackClicks: emailCfg.track_clicks,
+      })
+    : null;
+
   // Replies go to the rep's own inbox, or (with reply capture on) through the CRM, which logs them and passes them on.
   const replyTo = await replyAddress(c.env, m.workspace_id, m.inbound_alias, input.person_id, user);
   const sent = await c.env.EMAIL.send({
@@ -178,12 +189,24 @@ phase2.post("/emails", async (c) => {
     to: person.email,
     subject: input.subject,
     text: input.body,
+    ...(prepared ? { html: prepared.html } : {}),
   });
   const messageId = (sent as { messageId?: string } | undefined)?.messageId?.replace(/^<|>$/g, "") ?? null;
-  const activity = await stub(c).logOutboundEmail(
+  const activity = (await stub(c).logOutboundEmail(
     { person_id: input.person_id, subject: input.subject, body: input.body, message_id: messageId, from: { email: fromAddress, name: fromName }, to: person.email, reply_to: typeof replyTo === "string" ? replyTo : replyTo.email },
     actor(c),
-  );
+  )) as unknown as Record<string, unknown>;
+  if (prepared && typeof activity.id === "string") {
+    await stub(c).createEmailTracking({
+      open_token: prepared.openToken,
+      activity_id: activity.id,
+      person_id: input.person_id,
+      sender_id: user.id,
+      subject: input.subject,
+      links: prepared.links.map((l) => ({ token: l.token, target_url: l.targetUrl })),
+    });
+    return c.json({ ...activity, tracking_token: prepared.openToken, tracking_links: prepared.links }, 201);
+  }
   return c.json(activity, 201);
 });
 
