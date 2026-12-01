@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, Navigate, useNavigate, useSearch } from "@tanstack/react-router";
 import { type FormEvent, useEffect, useRef, useState } from "react";
+import { LegalLinks } from "../components/LegalFooter";
 import { Button, Field, Input } from "../components/ui";
 import { api, ApiError } from "../lib/api";
 import { useMe } from "../lib/hooks";
@@ -34,19 +35,9 @@ function AuthLayout({ title, children }: { title: string; children: React.ReactN
         <h1 className="mb-4 text-lg font-semibold">{title}</h1>
         {children}
       </div>
-      <p className="mt-4 flex flex-wrap items-center justify-center gap-2 text-xs text-muted">
-        <Link to="/legal/$doc" params={{ doc: "privacy" }} className="hover:text-fg hover:underline">
-          Privacy Policy
-        </Link>
-        <span>·</span>
-        <Link to="/legal/$doc" params={{ doc: "terms" }} className="hover:text-fg hover:underline">
-          Terms of Service
-        </Link>
-        <span>·</span>
-        <Link to="/legal/$doc" params={{ doc: "security" }} className="hover:text-fg hover:underline">
-          Security
-        </Link>
-      </p>
+      <footer className="mt-6 max-w-md text-center text-xs text-muted">
+        <LegalLinks compact className="justify-center" />
+      </footer>
     </main>
   );
 }

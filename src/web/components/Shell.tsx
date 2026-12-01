@@ -6,6 +6,7 @@ import { api, ApiError } from "../lib/api";
 import { invalidateRecords, useFeatures, useHotkey, useLiveUpdates, useMe, useObjects } from "../lib/hooks";
 import { clearOfflineData, useOnline } from "../lib/offline";
 import { LoadingOrOffline } from "../routes/Home";
+import { LegalLinks } from "./LegalFooter";
 import { NotificationsBell } from "./NotificationsBell";
 import { CreateDialog, type CreateType } from "./RecordForms";
 import { Button, cx, FullPageSpinner, QueryError, useToast } from "./ui";
@@ -328,6 +329,10 @@ export function Shell() {
               <Outlet />
             </Suspense>
           </main>
+          <footer className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 border-t border-border bg-bg px-4 py-2 text-[11px] text-muted print:hidden">
+            <span>© {new Date().getFullYear()} Clearline</span>
+            <LegalLinks compact />
+          </footer>
         </div>
       </div>
 

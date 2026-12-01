@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useParams } from "@tanstack/react-router";
+import { useParams } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
+import { PoweredByLegalFooter } from "../components/LegalFooter";
 import { Button, Dialog, Field, Input, Spinner, Textarea } from "../components/ui";
 import { api, ApiError } from "../lib/api";
 import { money } from "../lib/format";
@@ -276,17 +277,7 @@ export function PublicQuotePage() {
           )}
         </article>
 
-        <p className="mt-6 flex items-center justify-center gap-2 text-center text-xs text-muted print:hidden">
-          <span>Powered by Clearline</span>
-          <span>·</span>
-          <Link to="/legal/$doc" params={{ doc: "privacy" }} className="hover:text-fg hover:underline">
-            Privacy
-          </Link>
-          <span>·</span>
-          <Link to="/legal/$doc" params={{ doc: "terms" }} className="hover:text-fg hover:underline">
-            Terms
-          </Link>
-        </p>
+        <PoweredByLegalFooter className="mt-6 print:hidden" />
       </div>
 
       <Dialog open={modal !== null} onClose={() => setModal(null)} title={modal === "accept" ? `Accept Quote Q-${quote.number}` : `Decline Quote Q-${quote.number}`}>

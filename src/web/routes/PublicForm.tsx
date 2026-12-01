@@ -1,7 +1,8 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { Link, useParams } from "@tanstack/react-router";
+import { useParams } from "@tanstack/react-router";
 import { type FormEvent, useEffect, useRef, useState } from "react";
 import type { LeadFormField } from "../../shared/extras";
+import { PoweredByLegalFooter } from "../components/LegalFooter";
 import { Button, Field, Input, Select, Spinner, Textarea } from "../components/ui";
 import { api, ApiError } from "../lib/api";
 
@@ -173,16 +174,7 @@ export function PublicFormPage() {
             </Button>
           </form>
         )}
-        <p className="mt-5 flex items-center justify-center gap-3 text-[11px] text-muted">
-          <span>Powered by Clearline</span>
-          <span aria-hidden>·</span>
-          <Link to="/legal/$doc" params={{ doc: "privacy" }} className="hover:text-fg hover:underline">
-            Privacy
-          </Link>
-          <Link to="/legal/$doc" params={{ doc: "terms" }} className="hover:text-fg hover:underline">
-            Terms
-          </Link>
-        </p>
+        <PoweredByLegalFooter className="mt-5" />
       </div>
     </main>
   );

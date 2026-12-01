@@ -1,4 +1,5 @@
 import { Link, useParams } from "@tanstack/react-router";
+import { LegalLinks } from "../components/LegalFooter";
 import { cx } from "../components/ui";
 
 export type LegalSlug = "privacy" | "terms" | "security" | "cookies" | "dpa" | "subprocessors";
@@ -447,13 +448,7 @@ export function LegalPage({ forcedSlug }: { forcedSlug?: LegalSlug }) {
       <footer className="border-t border-border py-8 text-xs text-muted print:hidden">
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4 px-4 sm:px-6">
           <span>© {new Date().getFullYear()} Clearline — The fast CRM built for closing, not data entry.</span>
-          <div className="flex flex-wrap items-center gap-4">
-            {LEGAL_LIST.map((item) => (
-              <Link key={item.slug} to="/legal/$doc" params={{ doc: item.slug }} className="hover:text-fg">
-                {item.shortTitle}
-              </Link>
-            ))}
-          </div>
+          <LegalLinks />
         </div>
       </footer>
     </div>

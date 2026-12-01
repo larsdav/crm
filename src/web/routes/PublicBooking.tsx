@@ -1,6 +1,7 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { Link, useParams } from "@tanstack/react-router";
+import { useParams } from "@tanstack/react-router";
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { PoweredByLegalFooter } from "../components/LegalFooter";
 import { Button, Card, cx, Field, Input, Spinner, Textarea } from "../components/ui";
 import { api } from "../lib/api";
 
@@ -311,17 +312,7 @@ export function PublicBookingPage() {
           )}
         </Card>
 
-        <footer className="mt-4 flex items-center justify-center gap-3 text-xs text-muted">
-          <span>Powered by Clearline</span>
-          <span>·</span>
-          <Link to="/privacy" className="hover:underline">
-            Privacy
-          </Link>
-          <span>·</span>
-          <Link to="/terms" className="hover:underline">
-            Terms
-          </Link>
-        </footer>
+        <PoweredByLegalFooter className="mt-4" />
       </div>
     </div>
   );

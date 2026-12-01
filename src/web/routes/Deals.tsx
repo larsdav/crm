@@ -1,6 +1,7 @@
 import {
   DndContext,
   type DragEndEvent,
+  DragOverlay,
   type DragStartEvent,
   type KeyboardCoordinateGetter,
   KeyboardSensor,
@@ -16,6 +17,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { defaultRangeExtractor, type Range, useVirtualizer } from "@tanstack/react-virtual";
 import { memo, useCallback, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { type Column, RecordTable } from "../components/RecordTable";
 import { BulkBar, FilterBar, type FilterFieldOption, type SavedView, SavedViewsBar } from "../components/ListControls";
 import { useWorkspace } from "../components/Shell";
@@ -334,13 +336,17 @@ function Board({ wid, pipelineId, stages, q }: { wid: string; pipelineId: string
   }, [deals.data, stages]);
 
   // The card being dragged stays rendered even if its column scrolls it out of view.
-  const [activeId, setActiveId] = useState<string | null>(null);
+  const [activeDeal, setActiveDeal] = useState<Rec | null>(null);
+  const activeId = activeDeal?.id ?? null;
   const [lostPrompt, setLostPrompt] = useState<{ deal: Rec; stageId: string } | null>(null);
   const [lostReason, setLostReason] = useState("");
   const pickedUp = useRef(false);
-  const onDragStart = (e: DragStartEvent) => setActiveId(String(e.active.id));
+  const onDragStart = (e: DragStartEvent) => {
+    const deal = (e.active.data.current?.deal as Rec | undefined) ?? deals.data?.items.find((d) => d.id === String(e.active.id)) ?? null;
+    setActiveDeal(deal);
+  };
   const onDragEnd = (e: DragEndEvent) => {
-    setActiveId(null);
+    setActiveDeal(null);
     const deal = e.active.data.current?.deal as Rec | undefined;
     const stageId = e.over?.id as string | undefined;
     if (!deal || !stageId || stageId === deal.stage_id) return;
@@ -363,7 +369,7 @@ function Board({ wid, pipelineId, stages, q }: { wid: string; pipelineId: string
       sensors={sensors}
       onDragStart={onDragStart}
       onDragEnd={onDragEnd}
-      onDragCancel={() => setActiveId(null)}
+      onDragCancel={() => setActiveDeal(null)}
       // Columns move when the board scrolls mid-drag; keep their positions fresh.
       measuring={{ droppable: { strategy: MeasuringStrategy.Always } }}
       accessibility={{
@@ -444,6 +450,17 @@ function Board({ wid, pipelineId, stages, q }: { wid: string; pipelineId: string
           </div>
         </form>
       </Dialog>
+      {typeof document !== "undefined" &&
+        createPortal(
+          <DragOverlay dropAnimation={null} zIndex={50}>
+            {activeDeal ? (
+              <div className="pointer-events-none select-none rounded-md border border-accent/60 bg-bg p-2.5 text-sm shadow-xl ring-2 ring-accent/20">
+                <DealCardBody deal={activeDeal} wid={wid} />
+              </div>
+            ) : null}
+          </DragOverlay>,
+          document.body,
+        )}
     </DndContext>
   );
 }
@@ -574,7 +591,7 @@ function StageColumn({
  * re-renders when its own deal changes.
  */
 const DealCard = memo(function DealCard({ deal, wid, canEdit }: { deal: Rec; wid: string; canEdit: boolean }) {
-  const { attributes, listeners, setNodeRef, transform, isDragging } = useDraggable({ id: deal.id, data: { deal }, disabled: !canEdit });
+  const { attributes, listeners, setNodeRef, isDragging } = useDraggable({ id: deal.id, data: { deal }, disabled: !canEdit });
   return (
     // The <li> around this stays a list item; the draggable (role="button") is the card inside it.
     <div
@@ -582,11 +599,10 @@ const DealCard = memo(function DealCard({ deal, wid, canEdit }: { deal: Rec; wid
       {...attributes}
       {...listeners}
       aria-roledescription="draggable deal"
-      style={transform ? { transform: `translate(${transform.x}px, ${transform.y}px)` } : undefined}
       className={cx(
         "relative select-none rounded-md border border-border bg-bg p-2.5 text-sm shadow-sm",
         canEdit && "cursor-grab",
-        isDragging && "z-10 opacity-80 shadow-lg",
+        isDragging && "border-dashed opacity-35 shadow-none",
       )}
     >
       <DealCardBody deal={deal} wid={wid} />

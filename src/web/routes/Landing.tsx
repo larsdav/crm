@@ -1,5 +1,6 @@
 import { Link } from "@tanstack/react-router";
 import { useState } from "react";
+import { LegalLinks } from "../components/LegalFooter";
 
 type PreviewTab = "pipeline" | "today" | "quote" | "ai";
 
@@ -371,26 +372,7 @@ export function LandingPage({ signedIn = false }: { signedIn?: boolean }) {
           </div>
           <div className="mt-6 flex flex-col justify-between gap-3 border-t border-border/70 pt-6 sm:flex-row sm:items-center">
             <span>© {new Date().getFullYear()} Clearline. All rights reserved.</span>
-            <nav aria-label="Legal" className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
-              <Link to="/legal/$doc" params={{ doc: "privacy" }} className="hover:text-fg">
-                Privacy Policy
-              </Link>
-              <Link to="/legal/$doc" params={{ doc: "terms" }} className="hover:text-fg">
-                Terms of Service
-              </Link>
-              <Link to="/legal/$doc" params={{ doc: "security" }} className="hover:text-fg">
-                Security
-              </Link>
-              <Link to="/legal/$doc" params={{ doc: "cookies" }} className="hover:text-fg">
-                Cookies
-              </Link>
-              <Link to="/legal/$doc" params={{ doc: "dpa" }} className="hover:text-fg">
-                DPA
-              </Link>
-              <Link to="/legal/$doc" params={{ doc: "subprocessors" }} className="hover:text-fg">
-                Sub-processors
-              </Link>
-            </nav>
+            <LegalLinks />
           </div>
         </div>
       </footer>
