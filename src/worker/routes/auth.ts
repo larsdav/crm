@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { z } from "zod";
 import { validTimeZone } from "../digest";
-import { magicLinkInput, profileInput, tokenInput, verifyCodeInput } from "../../shared/schema";
+import { magicLinkInput, notifyPrefsPatchSchema, parseNotifyPrefs, profileInput, tokenInput, verifyCodeInput } from "../../shared/schema";
 import { type AppEnv, type Ctx, exposeDevLinks, clientIp, jsonBody, parse } from "../lib/context";
 import { AppError } from "../lib/errors";
 import { sendActionEmail } from "../lib/mail";
@@ -149,9 +149,16 @@ async function loadUserProfile(c: Ctx) {
   )
     .bind(user.id)
     .all<{ id: string; name: string; inbound_alias: string; role: string }>();
-  const prefs = await c.env.DB.prepare(`SELECT timezone, digest FROM users WHERE id = ?`).bind(user.id).first<{ timezone: string | null; digest: number }>();
+  const prefs = await c.env.DB.prepare(`SELECT timezone, digest, notify_prefs FROM users WHERE id = ?`)
+    .bind(user.id)
+    .first<{ timezone: string | null; digest: number; notify_prefs: string | null }>();
   return {
-    user: { ...user, timezone: prefs?.timezone ?? null, digest: !!prefs?.digest },
+    user: {
+      ...user,
+      timezone: prefs?.timezone ?? null,
+      digest: !!prefs?.digest,
+      notify_prefs: parseNotifyPrefs(prefs?.notify_prefs),
+    },
     workspaces: results.map((w) => ({
       id: w.id,
       name: w.name,
@@ -175,12 +182,25 @@ auth.patch("/me", async (c) => {
   return c.json({ ok: true });
 });
 
-/** Timezone (set automatically from the browser) and the daily summary email on/off. */
+/** Timezone (set automatically from the browser), daily summary, and per-event email notifications. */
 auth.patch("/me/preferences", async (c) => {
-  const input = parse(z.object({ timezone: z.string().max(64).optional(), digest: z.boolean().optional() }), await jsonBody(c, 2_000));
+  const input = parse(
+    z.object({
+      timezone: z.string().max(64).optional(),
+      digest: z.boolean().optional(),
+      notify_prefs: notifyPrefsPatchSchema.optional(),
+    }),
+    await jsonBody(c, 4_000),
+  );
+  const uid = c.get("user").id;
   if (input.timezone !== undefined && !validTimeZone(input.timezone)) throw new AppError("validation", "Unknown timezone");
-  if (input.timezone !== undefined) await c.env.DB.prepare(`UPDATE users SET timezone = ? WHERE id = ?`).bind(input.timezone, c.get("user").id).run();
-  if (input.digest !== undefined) await c.env.DB.prepare(`UPDATE users SET digest = ? WHERE id = ?`).bind(+input.digest, c.get("user").id).run();
+  if (input.timezone !== undefined) await c.env.DB.prepare(`UPDATE users SET timezone = ? WHERE id = ?`).bind(input.timezone, uid).run();
+  if (input.digest !== undefined) await c.env.DB.prepare(`UPDATE users SET digest = ? WHERE id = ?`).bind(+input.digest, uid).run();
+  if (input.notify_prefs !== undefined) {
+    const existing = await c.env.DB.prepare(`SELECT notify_prefs FROM users WHERE id = ?`).bind(uid).first<{ notify_prefs: string | null }>();
+    const merged = { ...parseNotifyPrefs(existing?.notify_prefs), ...input.notify_prefs };
+    await c.env.DB.prepare(`UPDATE users SET notify_prefs = ? WHERE id = ?`).bind(JSON.stringify(merged), uid).run();
+  }
   return c.json({ ok: true });
 });
 

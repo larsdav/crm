@@ -3,10 +3,10 @@ import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { type FormEvent, Fragment, type KeyboardEvent, type ReactNode, useEffect, useRef, useState } from "react";
 import { useWorkspace } from "../components/Shell";
 import { Badge, Button, Card, cx, Field, FieldAction, Input, QueryError, Select, SkeletonList, Spinner, TypeToConfirm, useConfirm, useCopy, useToast } from "../components/ui";
-import { api, ApiError, type FieldDef } from "../lib/api";
+import { api, ApiError, type FieldDef, type NotifyPrefs, type TrashItem } from "../lib/api";
 import { guessField, IMPORT_FIELDS } from "../lib/csv";
 import { parseCsvFile } from "../lib/parseCsvFile";
-import { TYPE_LABEL } from "../lib/format";
+import { relative, TYPE_LABEL } from "../lib/format";
 import { invalidateConfig, invalidateRecords, useFields, useMe, useMembers, useObjects } from "../lib/hooks";
 import { clearOfflineData } from "../lib/offline";
 import type { ObjectDef } from "../lib/api";
@@ -54,6 +54,7 @@ export function SettingsPage() {
         { key: "import", show: canEdit, el: () => <Import /> },
         { key: "switch", show: canEdit, el: () => <SwitchCrm /> },
         { key: "duplicates", show: canEdit, el: () => <Duplicates /> },
+        { key: "trash", show: canEdit, el: () => <TrashCard /> },
         { key: "sample-data", show: isAdmin, el: () => <SampleDataCard /> },
         { key: "export", show: isAdmin, el: () => <Export /> },
         { key: "backups", show: owner, el: () => <Backups /> },
@@ -1217,6 +1218,104 @@ function Passkeys() {
   );
 }
 
+const TRASH_TYPE_LABEL: Record<TrashItem["type"], string> = {
+  people: "Person",
+  companies: "Company",
+  deals: "Deal",
+  tasks: "Task",
+  records: "Custom record",
+};
+
+function TrashCard() {
+  const { wid } = useWorkspace();
+  const qc = useQueryClient();
+  const toast = useToast();
+  const [filter, setFilter] = useState<"all" | TrashItem["type"]>("all");
+  const key = ["w", wid, "trash"];
+  const trash = useQuery({
+    queryKey: key,
+    queryFn: () => api<{ items: TrashItem[] }>(`/w/${wid}/trash`).then((r) => r.items),
+  });
+  const restore = useMutation({
+    mutationFn: (item: TrashItem) => api(`/w/${wid}/${item.type}/${item.id}/restore`, { method: "POST" }),
+    onSuccess: (_d, item) => {
+      qc.invalidateQueries({ queryKey: key });
+      invalidateRecords(qc, wid);
+      if (item.type === "records") invalidateConfig(qc, wid, "objects");
+      toast({ message: `Restored "${item.title}"`, tone: "info" });
+    },
+    onError: (e) => toast({ message: e.message, tone: "error" }),
+  });
+
+  const allItems = trash.data ?? [];
+  const presentTypes = [...new Set(allItems.map((i) => i.type))];
+  const visible = filter === "all" ? allItems : allItems.filter((i) => i.type === filter);
+
+  return (
+    <Card title="Recently deleted (Trash)">
+      <p className="mb-3 text-sm text-muted">
+        Soft-deleted people, companies, deals, tasks, and custom records stay here so you can recover them in one click.
+      </p>
+      {presentTypes.length > 1 && (
+        <div className="mb-3 flex flex-wrap gap-1.5">
+          <button
+            type="button"
+            onClick={() => setFilter("all")}
+            className={cx(
+              "h-7 rounded-full px-2.5 text-xs font-medium",
+              filter === "all" ? "bg-accent-soft text-accent" : "border border-border bg-bg text-muted hover:text-fg",
+            )}
+          >
+            All ({allItems.length})
+          </button>
+          {presentTypes.map((t) => (
+            <button
+              key={t}
+              type="button"
+              onClick={() => setFilter(t)}
+              className={cx(
+                "h-7 rounded-full px-2.5 text-xs font-medium",
+                filter === t ? "bg-accent-soft text-accent" : "border border-border bg-bg text-muted hover:text-fg",
+              )}
+            >
+              {TRASH_TYPE_LABEL[t]} ({allItems.filter((x) => x.type === t).length})
+            </button>
+          ))}
+        </div>
+      )}
+      {trash.isLoading && <SkeletonList rows={3} />}
+      {trash.error && <QueryError error={trash.error} retry={() => trash.refetch()} title="Couldn't load deleted records" />}
+      {!trash.isLoading && !trash.error && visible.length === 0 && (
+        <p className="text-sm text-muted">Trash is empty.</p>
+      )}
+      {visible.length > 0 && (
+        <ul className="divide-y divide-border rounded-md border border-border">
+          {visible.map((item) => (
+            <li key={`${item.type}:${item.id}`} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 text-sm">
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge>{TRASH_TYPE_LABEL[item.type]}</Badge>
+                  <span className="truncate font-medium">{item.title}</span>
+                </div>
+                <p className="mt-0.5 truncate text-xs text-muted">
+                  {[item.subtitle, `Deleted ${relative(item.deleted_at)}`].filter(Boolean).join(" · ")}
+                </p>
+              </div>
+              <Button
+                size="sm"
+                loading={restore.isPending && restore.variables?.id === item.id}
+                onClick={() => restore.mutate(item)}
+              >
+                Restore
+              </Button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </Card>
+  );
+}
+
 function Account() {
   const me = useMe();
   const qc = useQueryClient();
@@ -1246,6 +1345,15 @@ function Account() {
     onSuccess: (_d, on) => {
       qc.invalidateQueries({ queryKey: ["me"] });
       toast({ message: on ? "Daily summary on" : "Daily summary off", tone: "info" });
+    },
+    onError: (e) => toast({ message: e.message, tone: "error" }),
+  });
+  const notifyPrefs = me.data?.user.notify_prefs ?? { mention_email: true, task_email: true, quote_email: true };
+  const saveNotifyPref = useMutation({
+    mutationFn: (patch: Partial<NotifyPrefs>) => api("/me/preferences", { method: "PATCH", body: { notify_prefs: patch } }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["me"] });
+      toast({ message: "Notification preferences updated", tone: "info" });
     },
     onError: (e) => toast({ message: e.message, tone: "error" }),
   });
@@ -1279,20 +1387,62 @@ function Account() {
           <Button type="submit" loading={save.isPending} disabled={!name.trim() || name.trim() === current}>Save</Button>
         </FieldAction>
       </form>
-      <label className="mt-4 flex items-start gap-2 text-sm">
-        <input
-          type="checkbox"
-          className="mt-0.5"
-          checked={!!me.data?.user.digest}
-          onChange={(e) => digest.mutate(e.target.checked)}
-          disabled={digest.isPending}
-        />
-        <span>
-          Email me a daily summary at 7am
-          {me.data?.user.timezone && <span className="text-muted"> ({me.data.user.timezone.replace(/_/g, " ")})</span>}
-          <span className="block text-xs text-muted">Overdue and due tasks, deals closing soon and deals gone quiet. Only sent when there's something to do.</span>
-        </span>
-      </label>
+      <div className="mt-4 space-y-3 border-t border-border pt-4">
+        <p className="text-xs font-semibold uppercase tracking-wide text-muted">Email notifications</p>
+        <label className="flex items-start gap-2 text-sm">
+          <input
+            type="checkbox"
+            className="mt-0.5"
+            checked={!!me.data?.user.digest}
+            onChange={(e) => digest.mutate(e.target.checked)}
+            disabled={digest.isPending}
+          />
+          <span>
+            Email me a daily summary at 7am
+            {me.data?.user.timezone && <span className="text-muted"> ({me.data.user.timezone.replace(/_/g, " ")})</span>}
+            <span className="block text-xs text-muted">Overdue and due tasks, deals closing soon and deals gone quiet. Only sent when there's something to do.</span>
+          </span>
+        </label>
+        <label className="flex items-start gap-2 text-sm">
+          <input
+            type="checkbox"
+            className="mt-0.5"
+            checked={notifyPrefs.mention_email}
+            onChange={(e) => saveNotifyPref.mutate({ mention_email: e.target.checked })}
+            disabled={saveNotifyPref.isPending}
+          />
+          <span>
+            Email me when someone @mentions me
+            <span className="block text-xs text-muted">In-app bell notifications always stay on.</span>
+          </span>
+        </label>
+        <label className="flex items-start gap-2 text-sm">
+          <input
+            type="checkbox"
+            className="mt-0.5"
+            checked={notifyPrefs.task_email}
+            onChange={(e) => saveNotifyPref.mutate({ task_email: e.target.checked })}
+            disabled={saveNotifyPref.isPending}
+          />
+          <span>
+            Email me when a teammate assigns me a task
+            <span className="block text-xs text-muted">Sent when someone else creates or reassigns a task to you.</span>
+          </span>
+        </label>
+        <label className="flex items-start gap-2 text-sm">
+          <input
+            type="checkbox"
+            className="mt-0.5"
+            checked={notifyPrefs.quote_email}
+            onChange={(e) => saveNotifyPref.mutate({ quote_email: e.target.checked })}
+            disabled={saveNotifyPref.isPending}
+          />
+          <span>
+            Email me when a customer accepts or declines a quote
+            <span className="block text-xs text-muted">Instant alert for quotes you created or deals you own.</span>
+          </span>
+        </label>
+      </div>
       <div className="mt-4 flex flex-wrap gap-2">
         <Button variant="ghost" onClick={() => logoutAll.mutate()} loading={logoutAll.isPending}>
           Sign out of all devices

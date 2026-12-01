@@ -104,17 +104,48 @@ export function LoginPage() {
   const [token, setToken] = useState<string | null>(null);
   const [invalid, setInvalid] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
+  const [sentEmail, setSentEmail] = useState<string | null>(null);
+  const [devAuth, setDevAuth] = useState<{ dev_link?: string; dev_code?: string } | null>(null);
+  const [cooldown, setCooldown] = useState(0);
+  const [resentNote, setResentNote] = useState(false);
+  const [needResendTurnstile, setNeedResendTurnstile] = useState(false);
   const config = useQuery({
     queryKey: ["config"],
     queryFn: () => api<{ turnstile_site_key: string; passkeys: boolean; sso: { id: string; name: string }[] }>("/config"),
     staleTime: Infinity,
   });
   const send = useMutation({
-    mutationFn: () => api<{ dev_link?: string; dev_code?: string }>("/auth/magic-link", { body: { email: email.trim(), turnstile_token: token ?? undefined } }),
-    onError: () => setAttempt((n) => n + 1),
+    mutationFn: (overrideToken?: string | null) =>
+      api<{ dev_link?: string; dev_code?: string }>("/auth/magic-link", {
+        body: { email: email.trim(), turnstile_token: (overrideToken ?? token) || undefined },
+      }),
+    onSuccess: (data) => {
+      const wasResend = sentEmail !== null;
+      setSentEmail(email.trim());
+      setDevAuth(data);
+      setCooldown(30);
+      setResentNote(wasResend);
+      setNeedResendTurnstile(false);
+      setToken(null);
+      setAttempt((n) => n + 1);
+      if (wasResend) {
+        setCode("");
+        setCodeInvalid(null);
+        verifyCode.reset();
+      }
+    },
+    onError: () => {
+      setToken(null);
+      setAttempt((n) => n + 1);
+    },
   });
+  useEffect(() => {
+    if (cooldown <= 0) return;
+    const t = window.setTimeout(() => setCooldown((c) => Math.max(0, c - 1)), 1000);
+    return () => window.clearTimeout(t);
+  }, [cooldown]);
   const verifyCode = useMutation({
-    mutationFn: (digits: string) => api("/auth/verify-code", { body: { email: email.trim(), code: digits } }),
+    mutationFn: (digits: string) => api("/auth/verify-code", { body: { email: (sentEmail ?? email).trim(), code: digits } }),
     onSuccess: async () => {
       qc.clear();
       await clearOfflineData();
@@ -152,7 +183,16 @@ export function LoginPage() {
     setCode("");
     setCodeInvalid(null);
     verifyCode.reset();
-    send.mutate();
+    send.mutate(undefined);
+  };
+
+  const handleResend = () => {
+    if (send.isPending || cooldown > 0) return;
+    if (config.data?.turnstile_site_key && !token) {
+      setNeedResendTurnstile(true);
+      return;
+    }
+    send.mutate(token);
   };
 
   const codeDigits = code.replace(/\D+/g, "");
@@ -169,13 +209,18 @@ export function LoginPage() {
     return digits.length > 3 ? `${digits.slice(0, 3)} ${digits.slice(3)}` : digits;
   };
 
-  if (send.isSuccess) {
-    const devCode = send.data?.dev_code;
+  if (sentEmail) {
+    const devCode = devAuth?.dev_code;
     return (
       <AuthLayout title="Check your email">
         <p className="text-sm text-muted">
-          We sent a sign-in link and 6-digit code to <strong className="break-all text-fg">{email.trim()}</strong>. Open the link on any device, or enter the code below to sign in here. Both expire in 15 minutes.
+          We sent a sign-in link and 6-digit code to <strong className="break-all text-fg">{sentEmail}</strong>. Open the link on any device, or enter the code below to sign in here. Both expire in 15 minutes.
         </p>
+        {resentNote && (
+          <p role="status" className="mt-2 rounded-md border border-border bg-surface px-3 py-2 text-xs text-fg">
+            Fresh sign-in link and 6-digit code sent.
+          </p>
+        )}
         <form onSubmit={submitCode} className="mt-4 space-y-3" noValidate>
           <Field label="6-digit sign-in code" error={codeInvalid ?? (verifyCode.error ? errorText(verifyCode.error) : undefined)}>
             {(p) => (
@@ -203,10 +248,10 @@ export function LoginPage() {
             Sign in with code
           </Button>
         </form>
-        {(send.data?.dev_link || devCode) && (
+        {(devAuth?.dev_link || devCode) && (
           <div className="mt-4 space-y-1.5 rounded-md border border-border bg-surface p-3 text-xs">
-            {send.data?.dev_link && (
-              <a className="block text-accent underline" href={send.data.dev_link}>
+            {devAuth?.dev_link && (
+              <a className="block text-accent underline" href={devAuth.dev_link}>
                 Development: open sign-in link
               </a>
             )}
@@ -229,18 +274,51 @@ export function LoginPage() {
             )}
           </div>
         )}
-        <Button
-          className="mt-4 w-full"
-          variant="ghost"
-          onClick={() => {
-            setCode("");
-            setCodeInvalid(null);
-            verifyCode.reset();
-            send.reset();
-          }}
-        >
-          Use a different email
-        </Button>
+        {needResendTurnstile && config.data?.turnstile_site_key && (
+          <div className="mt-3 space-y-2">
+            <p className="text-xs text-muted">Complete the quick check below to send a fresh email:</p>
+            <Turnstile
+              siteKey={config.data.turnstile_site_key}
+              onToken={(t) => {
+                setToken(t);
+                if (t && !send.isPending) send.mutate(t);
+              }}
+              resetKey={attempt}
+            />
+          </div>
+        )}
+        {send.error && (
+          <p role="alert" className="mt-3 text-xs text-danger">
+            {errorText(send.error)}
+          </p>
+        )}
+        <div className="mt-4 flex flex-col gap-2">
+          <Button
+            className="w-full"
+            loading={send.isPending}
+            disabled={cooldown > 0}
+            onClick={handleResend}
+          >
+            {cooldown > 0 ? `Resend link & code (${cooldown}s)` : "Resend link & code"}
+          </Button>
+          <Button
+            className="w-full"
+            variant="ghost"
+            onClick={() => {
+              setSentEmail(null);
+              setDevAuth(null);
+              setResentNote(false);
+              setNeedResendTurnstile(false);
+              setCooldown(0);
+              setCode("");
+              setCodeInvalid(null);
+              verifyCode.reset();
+              send.reset();
+            }}
+          >
+            Use a different email
+          </Button>
+        </div>
       </AuthLayout>
     );
   }

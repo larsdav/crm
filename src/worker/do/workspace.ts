@@ -143,6 +143,7 @@ const SELECT: Record<ObjectType, string> = {
               (SELECT count(*) FROM deals d WHERE d.company_id = t.id AND d.deleted_at IS NULL) AS deals_count FROM companies t`,
   deals: `SELECT t.*, s.name AS stage_name, s.kind AS stage_kind, s.probability AS stage_probability, s.rotting_days AS stage_rotting_days,
           c.name AS company_name, p.first_name || coalesce(' ' || p.last_name, '') AS person_name,
+          p.email AS person_email, p.first_name AS person_first_name, p.last_name AS person_last_name,
           (SELECT count(*) FROM tasks k WHERE k.related_type = 'deals' AND k.related_id = t.id AND k.done_at IS NULL AND k.deleted_at IS NULL) AS open_tasks,
           (SELECT count(*) FROM (SELECT t.person_id AS pid WHERE t.person_id IS NOT NULL
              UNION SELECT dp.person_id FROM deal_people dp WHERE dp.deal_id = t.id
@@ -370,8 +371,28 @@ export class WorkspaceDO extends DurableObject<Env> {
     return { ...record, related };
   }
 
-  async timeline(type: ObjectType, id: string, cursor?: string, limit = 50): Promise<Page<Values>> {
-    const args: SqlStorageValue[] = [type, id];
+  async timeline(
+    type: ObjectType,
+    id: string,
+    cursor?: string,
+    limit = 50,
+    filterType?: string,
+    viewer?: ViewerScope,
+  ): Promise<Page<Values> & { pinned_items?: Values[] }> {
+    if (viewer && this.isOwnerOnly(viewer)) {
+      const target = this.sql.exec(`SELECT * FROM ${type} WHERE id = ?`, id).toArray()[0];
+      if (!target) throw new AppError("not_found", "Record not found");
+      this.assertVisibleTo(type, target, viewer);
+    }
+    const baseArgs: SqlStorageValue[] = [type, id];
+    let typeClause = "";
+    if (filterType === "calls_meetings") {
+      typeClause = "AND a.type IN ('call', 'meeting')";
+    } else if (filterType && ["note", "email", "call", "meeting", "system"].includes(filterType)) {
+      typeClause = "AND a.type = ?";
+      baseArgs.push(filterType);
+    }
+    const args: SqlStorageValue[] = [...baseArgs];
     let extra = "";
     if (cursor) {
       const [at, aid] = decodeCursor(cursor);
@@ -381,7 +402,7 @@ export class WorkspaceDO extends DurableObject<Env> {
     const rows = this.sql
       .exec(
         `SELECT a.* FROM activity_links l JOIN activities a ON a.id = l.activity_id
-         WHERE l.object_type = ? AND l.object_id = ? AND a.deleted_at IS NULL ${extra}
+         WHERE l.object_type = ? AND l.object_id = ? AND a.deleted_at IS NULL ${typeClause} ${extra}
          ORDER BY l.occurred_at DESC, l.activity_id DESC LIMIT ?`,
         ...args,
         limit + 1,
@@ -389,7 +410,20 @@ export class WorkspaceDO extends DurableObject<Env> {
       .toArray()
       .map(parseRow);
     const items = rows.slice(0, limit);
-    const emailIds = items.filter((a) => a.type === "email").map((a) => a.id as string);
+    const pinned_items = !cursor
+      ? this.sql
+          .exec(
+            `SELECT a.* FROM activity_links l JOIN activities a ON a.id = l.activity_id
+             WHERE l.object_type = ? AND l.object_id = ? AND a.deleted_at IS NULL AND a.pinned = 1 ${typeClause}
+             ORDER BY l.occurred_at DESC, l.activity_id DESC LIMIT 20`,
+            ...baseArgs,
+          )
+          .toArray()
+          .map(parseRow)
+      : undefined;
+
+    const allItems = pinned_items ? [...items, ...pinned_items] : items;
+    const emailIds = [...new Set(allItems.filter((a) => a.type === "email").map((a) => a.id as string))];
     if (emailIds.length) {
       const ph = emailIds.map(() => "?").join(",");
       const stats = this.rows(
@@ -397,7 +431,7 @@ export class WorkspaceDO extends DurableObject<Env> {
         ...emailIds,
       );
       const map = new Map(stats.map((s) => [s.activity_id as string, s]));
-      for (const item of items) {
+      for (const item of allItems) {
         const st = map.get(item.id as string);
         if (st) {
           item.tracking = {
@@ -415,6 +449,7 @@ export class WorkspaceDO extends DurableObject<Env> {
     return {
       items,
       next_cursor: rows.length > limit && last ? encodeCursor([last.occurred_at as number, last.id as string]) : null,
+      ...(pinned_items ? { pinned_items } : {}),
     };
   }
 
@@ -1008,17 +1043,86 @@ export class WorkspaceDO extends DurableObject<Env> {
     this.broadcast({ type: "change", object_type: type, id, op: "delete", actor_id: actor.id });
   }
 
-  async restore(type: ObjectType, id: string, actor: Actor): Promise<Values> {
+  async restore(type: ObjectType, id: string, actor: Actor, viewer?: ViewerScope): Promise<Values> {
     this.ctx.storage.transactionSync(() => {
       const row = this.sql.exec(`SELECT * FROM ${type} WHERE id = ? AND deleted_at IS NOT NULL`, id).toArray()[0];
       if (!row) throw new AppError("not_found", "Nothing to restore");
+      this.assertVisibleTo(type, row, viewer);
       this.assertUnique(type, row, id);
       this.sql.exec(`UPDATE ${type} SET deleted_at = NULL, updated_at = ?, version = version + 1 WHERE id = ?`, Date.now(), id);
       this.event("restored", type, id, actor.id);
       this.index(type, id);
     });
     this.broadcast({ type: "change", object_type: type, id, op: "restore", actor_id: actor.id });
-    return this.get(type, id);
+    return this.get(type, id, viewer);
+  }
+
+  async listDeleted(
+    viewer?: ViewerScope,
+    limit = 100,
+  ): Promise<{ type: ObjectType; id: string; title: string; subtitle: string | null; deleted_at: number }[]> {
+    const ownerOnly = this.isOwnerOnly(viewer);
+    const ownerFilter = ownerOnly ? "AND owner_id = ?" : "";
+    const taskOwnerFilter = ownerOnly ? "AND assignee_id = ?" : "";
+    const ownerArgs: SqlStorageValue[] = ownerOnly ? [viewer!.userId] : [];
+    const perTable = Math.min(limit, 100);
+    const items: { type: ObjectType; id: string; title: string; subtitle: string | null; deleted_at: number }[] = [];
+
+    for (const r of this.sql
+      .exec(
+        `SELECT id, first_name, last_name, email, deleted_at FROM people WHERE deleted_at IS NOT NULL ${ownerFilter} ORDER BY deleted_at DESC LIMIT ?`,
+        ...ownerArgs,
+        perTable,
+      )
+      .toArray()) {
+      const name = [r.first_name, r.last_name].filter(Boolean).join(" ").trim() || "Unnamed person";
+      items.push({ type: "people", id: r.id as string, title: name, subtitle: (r.email as string | null) ?? null, deleted_at: Number(r.deleted_at) });
+    }
+    for (const r of this.sql
+      .exec(
+        `SELECT id, name, domain, deleted_at FROM companies WHERE deleted_at IS NOT NULL ${ownerFilter} ORDER BY deleted_at DESC LIMIT ?`,
+        ...ownerArgs,
+        perTable,
+      )
+      .toArray()) {
+      items.push({ type: "companies", id: r.id as string, title: String(r.name), subtitle: (r.domain as string | null) ?? null, deleted_at: Number(r.deleted_at) });
+    }
+    for (const r of this.sql
+      .exec(
+        `SELECT d.id, d.name, s.name AS stage_name, d.deleted_at FROM deals d LEFT JOIN stages s ON s.id = d.stage_id WHERE d.deleted_at IS NOT NULL ${ownerOnly ? "AND d.owner_id = ?" : ""} ORDER BY d.deleted_at DESC LIMIT ?`,
+        ...ownerArgs,
+        perTable,
+      )
+      .toArray()) {
+      items.push({ type: "deals", id: r.id as string, title: String(r.name), subtitle: (r.stage_name as string | null) ?? null, deleted_at: Number(r.deleted_at) });
+    }
+    for (const r of this.sql
+      .exec(
+        `SELECT id, title, notes, deleted_at FROM tasks WHERE deleted_at IS NOT NULL ${taskOwnerFilter} ORDER BY deleted_at DESC LIMIT ?`,
+        ...ownerArgs,
+        perTable,
+      )
+      .toArray()) {
+      items.push({ type: "tasks", id: r.id as string, title: String(r.title), subtitle: (r.notes as string | null) ?? null, deleted_at: Number(r.deleted_at) });
+    }
+    for (const r of this.sql
+      .exec(
+        `SELECT r.id, r.name, o.singular AS object_singular, r.deleted_at FROM records r JOIN object_defs o ON o.id = r.object_id WHERE r.deleted_at IS NOT NULL AND o.deleted_at IS NULL ${ownerOnly ? "AND r.owner_id = ?" : ""} ORDER BY r.deleted_at DESC LIMIT ?`,
+        ...ownerArgs,
+        perTable,
+      )
+      .toArray()) {
+      items.push({
+        type: "records",
+        id: r.id as string,
+        title: String(r.name),
+        subtitle: (r.object_singular as string | null) ?? null,
+        deleted_at: Number(r.deleted_at),
+      });
+    }
+
+    items.sort((a, b) => b.deleted_at - a.deleted_at);
+    return items.slice(0, limit);
   }
 
   async addNote(
@@ -1036,6 +1140,54 @@ export class WorkspaceDO extends DurableObject<Env> {
       return this.insertActivity({ type: input.type, body: input.body, actor_id: actor.id }, links);
     });
     this.broadcast({ type: "change", object_type: "activities", id, op: "create", actor_id: actor.id });
+    return parseRow(this.sql.exec(`SELECT * FROM activities WHERE id = ?`, id).one());
+  }
+
+  async updateActivity(id: string, patch: { body?: string; pinned?: boolean }, actor: Actor, viewer?: ViewerScope): Promise<Values> {
+    this.ctx.storage.transactionSync(() => {
+      const current = this.sql.exec(`SELECT * FROM activities WHERE id = ? AND deleted_at IS NULL`, id).toArray()[0];
+      if (!current) throw new AppError("not_found", "Activity not found");
+      if (this.isOwnerOnly(viewer) && current.actor_id !== viewer!.userId) {
+        const links = this.sql.exec(`SELECT object_type, object_id FROM activity_links WHERE activity_id = ?`, id).toArray();
+        let canSee = false;
+        for (const l of links) {
+          const ot = l.object_type as ObjectType;
+          if (!WRITABLE[ot]) continue;
+          const col = ot === "tasks" ? "assignee_id" : "owner_id";
+          const owned = this.sql
+            .exec(`SELECT 1 FROM ${ot} WHERE id = ? AND ${col} = ? AND deleted_at IS NULL`, l.object_id, viewer!.userId)
+            .toArray()[0];
+          if (owned) {
+            canSee = true;
+            break;
+          }
+        }
+        if (!canSee) throw new AppError("forbidden", "You only have access to records assigned to you.");
+      }
+      if (current.type === "system") throw new AppError("validation", "System events cannot be modified");
+      if (patch.body !== undefined && current.type === "email") {
+        throw new AppError("validation", "Logged emails cannot be edited");
+      }
+      const sets: string[] = [];
+      const args: SqlStorageValue[] = [];
+      if (patch.body !== undefined) {
+        sets.push("body = ?", "updated_at = ?");
+        args.push(patch.body, Date.now());
+      }
+      if (patch.pinned !== undefined) {
+        sets.push("pinned = ?");
+        args.push(patch.pinned ? 1 : 0);
+      }
+      if (sets.length === 0) return;
+      args.push(id);
+      this.sql.exec(`UPDATE activities SET ${sets.join(", ")} WHERE id = ?`, ...args);
+      if (patch.body !== undefined) this.index("activities", id);
+      this.event("updated", "activities", id, actor.id, {
+        ...(patch.body !== undefined ? { edited: true } : {}),
+        ...(patch.pinned !== undefined ? { pinned: patch.pinned } : {}),
+      });
+    });
+    this.broadcast({ type: "change", object_type: "activities", id, op: "update", actor_id: actor.id });
     return parseRow(this.sql.exec(`SELECT * FROM activities WHERE id = ?`, id).one());
   }
 
@@ -1923,18 +2075,49 @@ export class WorkspaceDO extends DurableObject<Env> {
   }
 
   async logOutboundEmail(
-    input: { person_id: string; subject: string; body: string; message_id: string | null; from: { email: string; name: string | null }; to: string; reply_to?: string },
+    input: {
+      person_id: string;
+      deal_id?: string | null;
+      subject: string;
+      body: string;
+      message_id: string | null;
+      from: { email: string; name: string | null };
+      to: string;
+      reply_to?: string;
+    },
     actor: Actor,
   ): Promise<Values> {
     const id = this.ctx.storage.transactionSync(() => {
       const person = this.sql.exec(`SELECT id, company_id FROM people WHERE id = ? AND deleted_at IS NULL`, input.person_id).toArray()[0];
       if (!person) throw new AppError("not_found", "Person not found");
-      const links: [string, string][] = [["people", input.person_id]];
-      if (person.company_id) links.push(["companies", person.company_id as string]);
+      const seen = new Set<string>();
+      const links: [string, string][] = [];
+      const addLink = (t: string, oid: string) => {
+        const key = `${t}:${oid}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          links.push([t, oid]);
+        }
+      };
+      addLink("people", input.person_id);
+      if (person.company_id) addLink("companies", person.company_id as string);
+      if (input.deal_id) {
+        const deal = this.sql.exec(`SELECT id, company_id FROM deals WHERE id = ? AND deleted_at IS NULL`, input.deal_id).toArray()[0];
+        if (deal) {
+          addLink("deals", deal.id as string);
+          if (deal.company_id) addLink("companies", deal.company_id as string);
+        }
+      }
       for (const d of this.sql
-        .exec(`SELECT d.id FROM deals d JOIN stages s ON s.id = d.stage_id WHERE d.person_id = ? AND d.deleted_at IS NULL AND s.kind = 'open'`, input.person_id)
+        .exec(
+          `SELECT d.id FROM deals d JOIN stages s ON s.id = d.stage_id
+           WHERE (d.person_id = ? OR EXISTS (SELECT 1 FROM deal_people dp WHERE dp.deal_id = d.id AND dp.person_id = ?))
+             AND d.deleted_at IS NULL AND s.kind = 'open'`,
+          input.person_id,
+          input.person_id,
+        )
         .toArray()) {
-        links.push(["deals", d.id as string]);
+        addLink("deals", d.id as string);
       }
       return this.insertActivity(
         {

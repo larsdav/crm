@@ -21,11 +21,11 @@ import { createPortal } from "react-dom";
 import { type Column, RecordTable } from "../components/RecordTable";
 import { BulkBar, FilterBar, type FilterFieldOption, type SavedView, SavedViewsBar } from "../components/ListControls";
 import { useWorkspace } from "../components/Shell";
-import { TagBadge, TagFilterBar } from "../components/TagBadge";
+import { TagBadge, TagFilterBar, useTags } from "../components/TagBadge";
 import { Badge, Button, cx, Dialog, EmptyState, Field, Input, QueryError, Select, Skeleton, useToast } from "../components/ui";
 import { api, type Page, type Rec, type Stage } from "../lib/api";
 import { date, money, relative } from "../lib/format";
-import { invalidateRecords, useFields, usePipelines } from "../lib/hooks";
+import { invalidateRecords, useFields, useMembers, usePipelines } from "../lib/hooks";
 import { BOARD_LIMIT, boardQuery } from "../lib/queries";
 import type { ListFilter } from "../../shared/extras";
 import { dealSignals } from "../../shared/health";
@@ -52,12 +52,17 @@ const columnKeyboardCoordinates: KeyboardCoordinateGetter = (event, { currentCoo
 };
 
 export function DealsPage() {
-  const { wid, openCreate, canEdit } = useWorkspace();
+  const { wid, openCreate, canEdit, userId } = useWorkspace();
   const search = useSearch({ from: "/w/$wid/deals" });
   const navigate = useNavigate({ from: "/w/$wid/deals" });
   const pipelines = usePipelines(wid);
+  const members = useMembers(wid);
+  const tags = useTags(wid);
   const pipeline = pipelines.data?.find((p) => p.id === search.pipeline) ?? pipelines.data?.[0];
   const [q, dq, setQ] = useDebouncedState();
+  const [ownerId, setOwnerId] = useState("");
+  const [tagId, setTagId] = useState("");
+  const hasFilters = Boolean(ownerId || tagId);
 
   return (
     <div className="flex h-full flex-col">
@@ -75,6 +80,36 @@ export function DealsPage() {
               </option>
             ))}
           </Select>
+        )}
+        <Select aria-label="Owner" className="w-36" value={ownerId} onChange={(e) => setOwnerId(e.target.value)}>
+          <option value="">All owners</option>
+          {members.data?.members.map((m) => (
+            <option key={m.id} value={m.id}>
+              {m.id === userId ? "Me" : (m.name ?? m.email)}
+            </option>
+          ))}
+        </Select>
+        {(tags.data?.length ?? 0) > 0 && (
+          <Select aria-label="Tag" className="w-36" value={tagId} onChange={(e) => setTagId(e.target.value)}>
+            <option value="">All tags</option>
+            {tags.data!.map((t) => (
+              <option key={t.id} value={t.id}>
+                {t.name}
+              </option>
+            ))}
+          </Select>
+        )}
+        {hasFilters && (
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => {
+              setOwnerId("");
+              setTagId("");
+            }}
+          >
+            Clear
+          </Button>
         )}
         <div role="group" aria-label="View" className="flex h-9 items-stretch rounded-md border border-border p-0.5">
           {(["board", "table"] as const).map((v) => (
@@ -101,9 +136,9 @@ export function DealsPage() {
         ) : !pipeline ? (
           search.view === "board" ? <BoardSkeleton /> : <Skeleton className="m-4 h-64" />
         ) : search.view === "board" ? (
-          <Board wid={wid} pipelineId={pipeline.id} stages={pipeline.stages} q={dq} />
+          <Board wid={wid} pipelineId={pipeline.id} stages={pipeline.stages} q={dq} ownerId={ownerId} tagId={tagId} />
         ) : (
-          <DealsTable wid={wid} pipelineId={pipeline.id} q={dq} />
+          <DealsTable wid={wid} pipelineId={pipeline.id} q={dq} ownerId={ownerId} tagId={tagId || undefined} onTagChange={(t) => setTagId(t ?? "")} />
         )}
       </div>
     </div>
@@ -118,11 +153,24 @@ const DEAL_FILTER_FIELDS: FilterFieldOption[] = [
   { key: "close_date", label: "Close date", kind: "date" },
 ];
 
-function DealsTable({ wid, pipelineId, q }: { wid: string; pipelineId: string; q: string }) {
+function DealsTable({
+  wid,
+  pipelineId,
+  q,
+  ownerId,
+  tagId,
+  onTagChange,
+}: {
+  wid: string;
+  pipelineId: string;
+  q: string;
+  ownerId: string;
+  tagId: string | undefined;
+  onTagChange: (tagId: string | undefined) => void;
+}) {
   const { canEdit } = useWorkspace();
   const fields = useFields(wid);
   const [sort, setSort] = useState("updated_desc");
-  const [tagId, setTagId] = useState<string | undefined>(undefined);
   const [filters, setFilters] = useState<ListFilter[]>([]);
   const [activeView, setActiveView] = useState<string | null>(null);
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
@@ -159,7 +207,7 @@ function DealsTable({ wid, pipelineId, q }: { wid: string; pipelineId: string; q
   const resetView = () => {
     setActiveView(null);
     setSort("updated_desc");
-    setTagId(undefined);
+    onTagChange(undefined);
     setFilters([]);
     setSelected(new Set());
   };
@@ -169,6 +217,7 @@ function DealsTable({ wid, pipelineId, q }: { wid: string; pipelineId: string; q
     qs.set("pipeline_id", pipelineId);
     if (q) qs.set("q", q);
     if (sort) qs.set("sort", sort);
+    if (ownerId) qs.set("owner_id", ownerId);
     if (tagId) qs.set("tag_id", tagId);
     if (filters.length) qs.set("filters", JSON.stringify(filters));
     window.location.assign(`/api/w/${wid}/export/deals.csv?${qs.toString()}`);
@@ -213,7 +262,7 @@ function DealsTable({ wid, pipelineId, q }: { wid: string; pipelineId: string; q
         onReset={resetView}
       />
       <FilterBar fields={filterFields} filters={filters} onChange={setFilters} />
-      <TagFilterBar wid={wid} activeTagId={tagId} onChange={setTagId} />
+      <TagFilterBar wid={wid} activeTagId={tagId} onChange={onTagChange} />
       {canEdit && <BulkBar wid={wid} type="deals" selected={selected} onClear={() => setSelected(new Set())} />}
       <div className="min-h-0 flex-1">
         <RecordTable
@@ -223,6 +272,7 @@ function DealsTable({ wid, pipelineId, q }: { wid: string; pipelineId: string; q
             pipeline_id: pipelineId,
             q: q || undefined,
             sort,
+            owner_id: ownerId || undefined,
             tag_id: tagId,
             filters: filters.length ? JSON.stringify(filters) : undefined,
           }}
@@ -233,7 +283,7 @@ function DealsTable({ wid, pipelineId, q }: { wid: string; pipelineId: string; q
           onToggleAll={toggleAll}
           onRows={onRows}
           linkTo={(r) => ({ type: "deals", id: r.id })}
-          empty={<EmptyState title={q || filters.length ? "No matches" : "No deals in this pipeline"} />}
+          empty={<EmptyState title={q || ownerId || tagId || filters.length ? "No matches" : "No deals in this pipeline"} />}
         />
       </div>
     </div>
@@ -269,11 +319,25 @@ function BoardSkeleton({ columns = 5 }: { columns?: number }) {
   );
 }
 
-function Board({ wid, pipelineId, stages, q }: { wid: string; pipelineId: string; stages: Stage[]; q: string }) {
+function Board({
+  wid,
+  pipelineId,
+  stages,
+  q,
+  ownerId,
+  tagId,
+}: {
+  wid: string;
+  pipelineId: string;
+  stages: Stage[];
+  q: string;
+  ownerId: string;
+  tagId: string;
+}) {
   const qc = useQueryClient();
   const toast = useToast();
   const { canEdit } = useWorkspace();
-  const board = boardQuery(wid, pipelineId, q);
+  const board = boardQuery(wid, pipelineId, q, ownerId, tagId);
   const key = board.queryKey;
   const deals = useQuery({ ...board, placeholderData: (p) => p });
   const sensors = useSensors(

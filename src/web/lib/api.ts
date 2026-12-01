@@ -31,8 +31,20 @@ export async function api<T = unknown>(
   return data as T;
 }
 
+export interface NotifyPrefs {
+  mention_email: boolean;
+  task_email: boolean;
+  quote_email: boolean;
+}
 export interface Me {
-  user: { id: string; email: string; name: string | null; timezone: string | null; digest: boolean };
+  user: {
+    id: string;
+    email: string;
+    name: string | null;
+    timezone: string | null;
+    digest: boolean;
+    notify_prefs?: NotifyPrefs;
+  };
   workspaces: { id: string; name: string; role: Role; inbound_address: string }[];
 }
 export type Role = "owner" | "admin" | "member" | "viewer";
@@ -89,6 +101,8 @@ export interface Activity {
   body: string | null;
   direction: "inbound" | "outbound" | null;
   occurred_at: number;
+  updated_at?: number | null;
+  pinned?: number | boolean;
   actor_id: string | null;
   metadata: { from?: { email: string; name?: string }; to?: { email: string }[] };
   tracking?: {
@@ -99,6 +113,16 @@ export interface Activity {
     first_clicked_at: number | null;
     last_clicked_at: number | null;
   } | null;
+}
+export interface TimelinePage extends Page<Activity> {
+  pinned_items?: Activity[];
+}
+export interface TrashItem {
+  type: "people" | "companies" | "deals" | "tasks" | "records";
+  id: string;
+  title: string;
+  subtitle: string | null;
+  deleted_at: number;
 }
 export interface Member {
   id: string;

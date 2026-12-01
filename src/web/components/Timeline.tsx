@@ -1,16 +1,26 @@
 import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { type Activity, api, type Page } from "../lib/api";
+import { type Activity, api, type TimelinePage } from "../lib/api";
 import { dateTime, initials, relative } from "../lib/format";
 import { invalidateRecords, useMembers } from "../lib/hooks";
 import { useWorkspace } from "./Shell";
-import { Badge, Button, cx, QueryError, Skeleton, Textarea, useToast } from "./ui";
+import { Badge, Button, cx, Input, QueryError, Skeleton, Textarea, useConfirm, useToast } from "./ui";
 
 const ICON: Record<Activity["type"], string> = { note: "📝", email: "✉", call: "📞", meeting: "👥", system: "•" };
+type TimelineFilter = "" | "note" | "email" | "calls_meetings" | "system";
+const FILTERS: { value: TimelineFilter; label: string }[] = [
+  { value: "", label: "All" },
+  { value: "note", label: "Notes" },
+  { value: "email", label: "Emails" },
+  { value: "calls_meetings", label: "Calls & meetings" },
+  { value: "system", label: "System" },
+];
 
 export function Timeline({ type, id }: { type: "people" | "companies" | "deals" | "records"; id: string }) {
   const { wid, canEdit } = useWorkspace();
   const members = useMembers(wid);
+  const [filter, setFilter] = useState<TimelineFilter>("");
+  const [searchText, setSearchText] = useState("");
   const memberName = (uid: string | null) => {
     if (uid?.startsWith("automation:")) return "an automation";
     if (uid?.startsWith("apikey:")) return "the API";
@@ -18,16 +28,62 @@ export function Timeline({ type, id }: { type: "people" | "companies" | "deals" 
     return m ? (m.name ?? m.email) : "Someone";
   };
   const q = useInfiniteQuery({
-    queryKey: ["w", wid, "timeline", type, id],
-    queryFn: ({ pageParam, signal }) => api<Page<Activity>>(`/w/${wid}/${type}/${id}/timeline${pageParam ? `?cursor=${encodeURIComponent(pageParam)}` : ""}`, { signal }),
+    queryKey: ["w", wid, "timeline", type, id, filter],
+    queryFn: ({ pageParam, signal }) => {
+      const qs = new URLSearchParams();
+      if (filter) qs.set("type", filter);
+      if (pageParam) qs.set("cursor", pageParam);
+      const query = qs.toString();
+      return api<TimelinePage>(`/w/${wid}/${type}/${id}/timeline${query ? `?${query}` : ""}`, { signal });
+    },
     initialPageParam: "",
     getNextPageParam: (l) => l.next_cursor ?? undefined,
   });
-  const items = q.data?.pages.flatMap((p) => p.items) ?? [];
+
+  const rawItems = q.data?.pages.flatMap((p) => p.items) ?? [];
+  const rawPinned = q.data?.pages[0]?.pinned_items ?? [];
+  const needle = searchText.trim().toLowerCase();
+  const matchesSearch = (a: Activity) => {
+    if (!needle) return true;
+    const hay = [a.subject, a.body, a.metadata?.from?.name, a.metadata?.from?.email, memberName(a.actor_id)]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+    return hay.includes(needle);
+  };
+  const pinnedItems = rawPinned.filter(matchesSearch);
+  const pinnedIds = new Set(pinnedItems.map((a) => a.id));
+  const items = rawItems.filter((a) => !pinnedIds.has(a.id) && matchesSearch(a));
 
   return (
     <section aria-label="Activity" className="space-y-4">
       {canEdit && <Composer type={type} id={id} />}
+      <div className="flex flex-wrap items-center gap-2">
+        <div role="group" aria-label="Filter activity" className="flex flex-wrap items-center gap-1">
+          {FILTERS.map((f) => (
+            <button
+              key={f.value || "all"}
+              type="button"
+              aria-pressed={filter === f.value}
+              onClick={() => setFilter(f.value)}
+              className={cx(
+                "h-8 rounded-full px-3 text-xs font-medium transition-colors",
+                filter === f.value ? "bg-accent-soft text-accent" : "border border-border bg-bg text-muted hover:bg-surface hover:text-fg",
+              )}
+            >
+              {f.label}
+            </button>
+          ))}
+        </div>
+        <Input
+          type="search"
+          aria-label="Search activity"
+          placeholder="Search timeline…"
+          value={searchText}
+          onChange={(e) => setSearchText(e.target.value)}
+          className="h-8 w-full text-xs sm:ml-auto sm:w-48"
+        />
+      </div>
       {q.isLoading && (
         // Same rail and cards as real entries.
         <div aria-hidden data-skeleton className="space-y-4 border-l border-border pl-5">
@@ -41,26 +97,42 @@ export function Timeline({ type, id }: { type: "people" | "companies" | "deals" 
         </div>
       )}
       {q.error && <QueryError error={q.error} retry={() => q.refetch()} title="Couldn't load activity" />}
-      {!q.isLoading && !q.error && items.length === 0 && (
-        <p className="text-sm text-muted">No activity yet. Log a note, or forward an email to your workspace address.</p>
+      {!q.isLoading && !q.error && pinnedItems.length > 0 && (
+        <div className="space-y-2">
+          <p className="text-xs font-semibold uppercase tracking-wide text-muted">Pinned</p>
+          <ul className="space-y-2">
+            {pinnedItems.map((a) => (
+              <li key={a.id}>
+                <ActivityItem wid={wid} a={a} who={memberName(a.actor_id)} canEdit={canEdit} pinnedSection />
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {!q.isLoading && !q.error && items.length === 0 && pinnedItems.length === 0 && (
+        <p className="text-sm text-muted">
+          {filter || needle
+            ? "No matching activity found."
+            : "No activity yet. Log a note, or forward an email to your workspace address."}
+        </p>
       )}
       {items.length > 0 && (
-      <ol className="relative space-y-4 border-l border-border pl-5">
-        {items.map((a) => (
-          <li key={a.id} className="relative">
-            <span aria-hidden className="absolute -left-[29px] flex size-5 items-center justify-center rounded-full border border-border bg-bg text-[10px]">
-              {ICON[a.type]}
-            </span>
-            {a.type === "system" ? (
-              <p className="text-xs text-muted">
-                {a.subject} · {memberName(a.actor_id)} · <time dateTime={new Date(a.occurred_at).toISOString()}>{relative(a.occurred_at)}</time>
-              </p>
-            ) : (
-              <ActivityItem a={a} who={memberName(a.actor_id)} />
-            )}
-          </li>
-        ))}
-      </ol>
+        <ol className="relative space-y-4 border-l border-border pl-5">
+          {items.map((a) => (
+            <li key={a.id} className="relative">
+              <span aria-hidden className="absolute -left-[29px] flex size-5 items-center justify-center rounded-full border border-border bg-bg text-[10px]">
+                {ICON[a.type]}
+              </span>
+              {a.type === "system" ? (
+                <p className="text-xs text-muted">
+                  {a.subject} · {memberName(a.actor_id)} · <time dateTime={new Date(a.occurred_at).toISOString()}>{relative(a.occurred_at)}</time>
+                </p>
+              ) : (
+                <ActivityItem wid={wid} a={a} who={memberName(a.actor_id)} canEdit={canEdit} />
+              )}
+            </li>
+          ))}
+        </ol>
       )}
       {q.hasNextPage && (
         <Button size="sm" onClick={() => q.fetchNextPage()} loading={q.isFetchingNextPage}>
@@ -85,14 +157,63 @@ function renderWithMentions(text: string) {
   );
 }
 
-function ActivityItem({ a, who }: { a: Activity; who: string }) {
+function ActivityItem({
+  wid,
+  a,
+  who,
+  canEdit,
+  pinnedSection,
+}: {
+  wid: string;
+  a: Activity;
+  who: string;
+  canEdit: boolean;
+  pinnedSection?: boolean;
+}) {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const confirm = useConfirm();
   const [expanded, setExpanded] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(a.body ?? "");
+  const isPinned = Boolean(a.pinned);
+  const canEditBody = canEdit && (a.type === "note" || a.type === "call" || a.type === "meeting");
   const long = (a.body?.length ?? 0) > 400;
   const label = a.type === "email" ? (a.direction === "outbound" ? "Email sent" : "Email received") : a.type[0].toUpperCase() + a.type.slice(1);
+
+  const patch = useMutation({
+    mutationFn: (body: { body?: string; pinned?: boolean }) => api(`/w/${wid}/activities/${a.id}`, { method: "PATCH", body }),
+    onSuccess: (_d, vars) => {
+      invalidateRecords(qc, wid);
+      if (vars.body !== undefined) {
+        setEditing(false);
+        toast({ message: "Activity updated", tone: "info" });
+      } else if (vars.pinned !== undefined) {
+        toast({ message: vars.pinned ? "Pinned to top" : "Unpinned", tone: "info" });
+      }
+    },
+    onError: (e) => toast({ message: e.message, tone: "error" }),
+  });
+
+  const remove = useMutation({
+    mutationFn: () => api(`/w/${wid}/activities/${a.id}`, { method: "DELETE" }),
+    onSuccess: () => {
+      invalidateRecords(qc, wid);
+      toast({ message: "Activity deleted", tone: "info" });
+    },
+    onError: (e) => toast({ message: e.message, tone: "error" }),
+  });
+
   return (
-    <article className="rounded-[var(--radius-card)] border border-border bg-bg p-3">
-      <header className="mb-1 flex flex-wrap items-center gap-2 text-xs text-muted">
+    <article
+      className={cx(
+        "rounded-[var(--radius-card)] border bg-bg p-3",
+        pinnedSection || isPinned ? "border-accent/40 bg-accent-soft/15" : "border-border",
+      )}
+    >
+      <header className="mb-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted">
         <Badge tone={a.type === "email" ? "accent" : "neutral"}>{label}</Badge>
+        {isPinned && <Badge tone="accent">Pinned</Badge>}
         {a.type === "email" && a.direction === "outbound" && a.tracking && (
           <>
             <span title={a.tracking.last_opened_at ? `Last opened ${dateTime(a.tracking.last_opened_at)}` : "Tracking enabled"}>
@@ -109,23 +230,93 @@ function ActivityItem({ a, who }: { a: Activity; who: string }) {
         )}
         {a.type === "email" && a.metadata.from && <span>from {a.metadata.from.name || a.metadata.from.email}</span>}
         <span>logged by {who}</span>
-        <time className="ml-auto" dateTime={new Date(a.occurred_at).toISOString()} title={dateTime(a.occurred_at)}>
-          {relative(a.occurred_at)}
-        </time>
+        {Boolean(a.updated_at) && <span title={`Edited ${dateTime(a.updated_at!)}`}>(edited)</span>}
+        <div className="ml-auto flex items-center gap-2">
+          {canEdit && (
+            <>
+              <button
+                type="button"
+                className="text-xs text-muted hover:text-accent"
+                disabled={patch.isPending}
+                onClick={() => patch.mutate({ pinned: !isPinned })}
+              >
+                {isPinned ? "Unpin" : "Pin"}
+              </button>
+              {canEditBody && !editing && (
+                <button
+                  type="button"
+                  className="text-xs text-muted hover:text-accent"
+                  onClick={() => {
+                    setDraft(a.body ?? "");
+                    setEditing(true);
+                  }}
+                >
+                  Edit
+                </button>
+              )}
+              <button
+                type="button"
+                className="text-xs text-muted hover:text-danger"
+                disabled={remove.isPending}
+                onClick={async () => {
+                  if (await confirm({ title: `Delete this ${a.type}?`, body: "This removes it from the timeline.", action: "Delete", danger: true })) {
+                    remove.mutate();
+                  }
+                }}
+              >
+                Delete
+              </button>
+            </>
+          )}
+          <time dateTime={new Date(a.occurred_at).toISOString()} title={dateTime(a.occurred_at)}>
+            {relative(a.occurred_at)}
+          </time>
+        </div>
       </header>
       {a.subject && <p className="text-sm font-medium">{a.subject}</p>}
-      {a.body && (
-        <>
-          {/* Rendered as text, never HTML: email content is untrusted. */}
-          <p className={cx("whitespace-pre-wrap break-words text-sm", !expanded && long && "line-clamp-6")}>
-            {a.type === "email" ? a.body : renderWithMentions(a.body)}
-          </p>
-          {long && (
-            <button type="button" className="mt-1 text-xs text-accent hover:underline" onClick={() => setExpanded((e) => !e)}>
-              {expanded ? "Show less" : "Show more"}
-            </button>
-          )}
-        </>
+      {editing ? (
+        <form
+          className="mt-2 space-y-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (draft.trim() && !patch.isPending) patch.mutate({ body: draft.trim() });
+          }}
+        >
+          <Textarea
+            aria-label={`Edit ${a.type}`}
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            autoFocus
+            onKeyDown={(e) => {
+              if (e.key === "Escape") setEditing(false);
+              if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && draft.trim() && !patch.isPending) {
+                patch.mutate({ body: draft.trim() });
+              }
+            }}
+          />
+          <div className="flex justify-end gap-2">
+            <Button size="sm" variant="ghost" onClick={() => setEditing(false)}>
+              Cancel
+            </Button>
+            <Button size="sm" variant="primary" type="submit" loading={patch.isPending} disabled={!draft.trim()}>
+              Save
+            </Button>
+          </div>
+        </form>
+      ) : (
+        a.body && (
+          <>
+            {/* Rendered as text, never HTML: email content is untrusted. */}
+            <p className={cx("whitespace-pre-wrap break-words text-sm", !expanded && long && "line-clamp-6")}>
+              {a.type === "email" ? a.body : renderWithMentions(a.body)}
+            </p>
+            {long && (
+              <button type="button" className="mt-1 text-xs text-accent hover:underline" onClick={() => setExpanded((e) => !e)}>
+                {expanded ? "Show less" : "Show more"}
+              </button>
+            )}
+          </>
+        )
       )}
     </article>
   );

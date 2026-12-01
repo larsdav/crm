@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { z } from "zod";
 import { publicBookingSubmitInput, publicQuoteDecisionInput } from "../../shared/extras";
+import { parseNotifyPrefs } from "../../shared/schema";
 import { dispatchChatAlerts } from "../lib/chat-alerts";
 import { type AppEnv, type Ctx, clientIp, jsonBody, parse, workspaceStub } from "../lib/context";
 import { TRANSPARENT_GIF_BYTES } from "../lib/email-tracking";
@@ -86,8 +87,10 @@ publicRoutes.post("/quotes/:wid/:token/:decision{accept|decline}", async (c) => 
       body: `${input.name}${input.note ? ` — "${input.note}"` : ""}`,
       link: `/w/${ws.id}/quotes/${q.id}`,
     });
-    const owner = await c.env.DB.prepare(`SELECT email FROM users WHERE id = ?`).bind(result.notify_user_id).first<{ email: string }>();
-    if (owner?.email) {
+    const owner = await c.env.DB.prepare(`SELECT email, notify_prefs FROM users WHERE id = ?`)
+      .bind(result.notify_user_id)
+      .first<{ email: string; notify_prefs: string | null }>();
+    if (owner?.email && parseNotifyPrefs(owner.notify_prefs).quote_email) {
       const qUrl = `${c.env.APP_URL}/w/${ws.id}/quotes/${q.id}`;
       c.executionCtx.waitUntil(
         sendActionEmail(c.env, {

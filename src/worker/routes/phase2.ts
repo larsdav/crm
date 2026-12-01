@@ -193,7 +193,7 @@ phase2.post("/emails", async (c) => {
   });
   const messageId = (sent as { messageId?: string } | undefined)?.messageId?.replace(/^<|>$/g, "") ?? null;
   const activity = (await stub(c).logOutboundEmail(
-    { person_id: input.person_id, subject: input.subject, body: input.body, message_id: messageId, from: { email: fromAddress, name: fromName }, to: person.email, reply_to: typeof replyTo === "string" ? replyTo : replyTo.email },
+    { person_id: input.person_id, deal_id: input.deal_id ?? null, subject: input.subject, body: input.body, message_id: messageId, from: { email: fromAddress, name: fromName }, to: person.email, reply_to: typeof replyTo === "string" ? replyTo : replyTo.email },
     actor(c),
   )) as unknown as Record<string, unknown>;
   if (prepared && typeof activity.id === "string") {

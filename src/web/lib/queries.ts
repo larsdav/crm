@@ -55,12 +55,16 @@ export const listQuery = (wid: string, type: string, params: Record<string, stri
 
 /** The board shows at most this many deals (most recently updated first). */
 export const BOARD_LIMIT = 200;
-export const boardQuery = (wid: string, pipelineId: string, q: string) =>
-  queryOptions({
-    queryKey: ["w", wid, "deals", "board", pipelineId, q],
-    queryFn: ({ signal }) =>
-      api<Page<Rec>>(`/w/${wid}/deals?pipeline_id=${pipelineId}&limit=${BOARD_LIMIT}&sort=updated_desc${q ? `&q=${encodeURIComponent(q)}` : ""}`, { signal }),
+export const boardQuery = (wid: string, pipelineId: string, q: string, ownerId = "", tagId = "") => {
+  const qs = new URLSearchParams({ pipeline_id: pipelineId, limit: String(BOARD_LIMIT), sort: "updated_desc" });
+  if (q) qs.set("q", q);
+  if (ownerId) qs.set("owner_id", ownerId);
+  if (tagId) qs.set("tag_id", tagId);
+  return queryOptions({
+    queryKey: ["w", wid, "deals", "board", pipelineId, q, ownerId, tagId],
+    queryFn: ({ signal }) => api<Page<Rec>>(`/w/${wid}/deals?${qs.toString()}`, { signal }),
   });
+};
 
 /** The Tasks page's list for one status and assignee ("" = everyone). */
 export const tasksQuery = (wid: string, status: "open" | "done", owner: string) => {

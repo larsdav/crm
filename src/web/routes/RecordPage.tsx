@@ -137,13 +137,50 @@ export function RecordPage() {
           <SendEmail
             key={id}
             wid={wid}
-            personId={id}
-            to={String(r.email)}
-            firstName={r.first_name ? String(r.first_name) : ""}
-            lastName={r.last_name ? String(r.last_name) : ""}
-            companyName={r.company_name ? String(r.company_name) : ""}
+            recipients={[
+              {
+                id,
+                email: String(r.email),
+                name: personName(r),
+                firstName: r.first_name ? String(r.first_name) : "",
+                lastName: r.last_name ? String(r.last_name) : "",
+                companyName: r.company_name ? String(r.company_name) : "",
+              },
+            ]}
           />
         )}
+        {type === "deals" && canEdit && (() => {
+          const seen = new Set<string>();
+          const recipients: EmailRecipient[] = [];
+          if (r.person_id && r.person_email) {
+            const pid = String(r.person_id);
+            seen.add(pid);
+            recipients.push({
+              id: pid,
+              email: String(r.person_email),
+              name: String(r.person_name ?? r.person_email),
+              firstName: r.person_first_name ? String(r.person_first_name) : "",
+              lastName: r.person_last_name ? String(r.person_last_name) : "",
+              companyName: r.company_name ? String(r.company_name) : "",
+              role: "Primary contact",
+            });
+          }
+          for (const c of r.related.contacts ?? []) {
+            if (!c.email || seen.has(c.id)) continue;
+            seen.add(c.id);
+            recipients.push({
+              id: c.id,
+              email: String(c.email),
+              name: personName(c),
+              firstName: c.first_name ? String(c.first_name) : "",
+              lastName: c.last_name ? String(c.last_name) : "",
+              companyName: c.company_name ? String(c.company_name) : (r.company_name ? String(r.company_name) : ""),
+              role: c.role ? String(c.role) : undefined,
+            });
+          }
+          if (recipients.length === 0) return null;
+          return <SendEmail key={id} wid={wid} dealId={id} recipients={recipients} />;
+        })()}
 
         {type === "deals" && <DealHealth deal={r} />}
         <Card title="Details">
@@ -832,26 +869,39 @@ function AttachmentsCard({ wid, type, id, items, canEdit }: { wid: string; type:
   );
 }
 
-function SendEmail({
-  wid,
-  personId,
-  to,
-  firstName,
-  lastName,
-  companyName,
-}: {
-  wid: string;
-  personId: string;
-  to: string;
+interface EmailRecipient {
+  id: string;
+  email: string;
+  name: string;
   firstName: string;
   lastName: string;
   companyName: string;
+  role?: string;
+}
+
+/** Compose an email to a contact (from a Person or Deal page) and log it automatically. */
+function SendEmail({
+  wid,
+  dealId,
+  recipients,
+}: {
+  wid: string;
+  dealId?: string;
+  recipients: EmailRecipient[];
 }) {
   const qc = useQueryClient();
   const toast = useToast();
   const me = useMe();
   const features = useFeatures(wid);
   const [open, setOpen] = useState(false);
+  const [selectedRecipientId, setSelectedRecipientId] = useState(recipients[0]?.id ?? "");
+  const recipient = recipients.find((x) => x.id === selectedRecipientId) ?? recipients[0];
+  const personId = recipient.id;
+  const to = recipient.email;
+  const firstName = recipient.firstName;
+  const lastName = recipient.lastName;
+  const companyName = recipient.companyName;
+
   const [subject, setSubject] = useState("");
   const greeting = `Hi${firstName ? ` ${firstName}` : ""},\n\n`;
   const [body, setBody] = useState(greeting);
@@ -883,7 +933,10 @@ function SendEmail({
     onError: (e) => toast({ message: e.message, tone: "error" }),
   });
   const send = useMutation({
-    mutationFn: () => api(`/w/${wid}/emails`, { body: { person_id: personId, subject, body } }),
+    mutationFn: () =>
+      api(`/w/${wid}/emails`, {
+        body: { person_id: personId, ...(dealId ? { deal_id: dealId } : {}), subject, body },
+      }),
     onSuccess: () => {
       setOpen(false);
       setSubject("");
@@ -916,7 +969,7 @@ function SendEmail({
       <Button variant="primary" onClick={() => setOpen(true)}>
         ✉ Send email
       </Button>
-      <Dialog open={open} onClose={() => setOpen(false)} title={`Email ${to}`}>
+      <Dialog open={open} onClose={() => setOpen(false)} title={recipients.length > 1 ? "Send email" : `Email ${to}`}>
         <form
           className="space-y-3"
           onSubmit={(e) => {
@@ -924,6 +977,23 @@ function SendEmail({
             if (!send.isPending && subject.trim() && body.trim()) send.mutate();
           }}
         >
+          {recipients.length > 1 && (
+            <Field label="To">
+              {(p) => (
+                <Select
+                  {...p}
+                  value={personId}
+                  onChange={(e) => setSelectedRecipientId(e.target.value)}
+                >
+                  {recipients.map((rec) => (
+                    <option key={rec.id} value={rec.id}>
+                      {rec.name} ({rec.email}){rec.role ? ` · ${rec.role}` : ""}
+                    </option>
+                  ))}
+                </Select>
+              )}
+            </Field>
+          )}
           <div className="flex flex-wrap items-center gap-2">
             {(templates.data?.length ?? 0) > 0 && (
               <Select

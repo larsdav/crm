@@ -704,4 +704,9 @@ export const TENANT_MIGRATIONS: string[] = [
   );
   CREATE INDEX email_tracking_links_parent ON email_tracking_links(tracking_id);
   `,
+  /* 18: editable and pinnable timeline activities */ `
+  ALTER TABLE activities ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE activities ADD COLUMN updated_at INTEGER;
+  CREATE INDEX activities_pinned ON activities(pinned) WHERE pinned = 1 AND deleted_at IS NULL;
+  `,
 ];

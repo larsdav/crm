@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import {
+  activityPatchInput,
   fieldDefInput,
   importInput,
   inputSchemas,
@@ -9,10 +10,12 @@ import {
   objectDefPatch,
   objectTypeSchema,
   type ObjectType,
+  parseNotifyPrefs,
   pipelineInput,
   personInput,
   companyInput,
   recordInput,
+  timelineFilterSchema,
 } from "../../shared/schema";
 import { type AppEnv, type Ctx, jsonBody, parse, parseIfMatch, requireRole, workspaceStub } from "../lib/context";
 import { dispatchChatAlerts } from "../lib/chat-alerts";
@@ -106,6 +109,11 @@ crm.delete("/objects/:id", async (c) => {
   return c.json(await stub(c).deleteObjectDef(recordId(c), actor(c)));
 });
 
+crm.get("/trash", async (c) => {
+  requireRole(c, "member");
+  return c.json({ items: await stub(c).listDeleted(viewer(c)) });
+});
+
 crm.post("/notes", async (c) => {
   requireRole(c, "member");
   const input = parse(noteInput, await jsonBody(c));
@@ -115,11 +123,11 @@ crm.post("/notes", async (c) => {
     const wid = c.get("membership").workspace_id;
     const me = c.get("user");
     const { results: members } = await c.env.DB.prepare(
-      `SELECT u.id, u.email, u.name FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.workspace_id = ?`,
+      `SELECT u.id, u.email, u.name, u.notify_prefs FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.workspace_id = ?`,
     )
       .bind(wid)
-      .all<{ id: string; email: string; name: string | null }>();
-    const targets = new Map<string, { email: string; name: string | null }>();
+      .all<{ id: string; email: string; name: string | null; notify_prefs: string | null }>();
+    const targets = new Map<string, { email: string; name: string | null; sendEmail: boolean }>();
     for (const token of rawMentions) {
       for (const m of members) {
         if (m.id === me.id) continue;
@@ -128,7 +136,7 @@ crm.post("/notes", async (c) => {
         const firstName = (m.name ?? "").trim().split(/\s+/)[0]?.toLowerCase() ?? "";
         const handle = (m.name ?? "").trim().toLowerCase().replace(/\s+/g, "");
         if (token === emailLower || token === localPart || (firstName && token === firstName) || (handle && token === handle)) {
-          targets.set(m.id, { email: m.email, name: m.name });
+          targets.set(m.id, { email: m.email, name: m.name, sendEmail: parseNotifyPrefs(m.notify_prefs).mention_email });
         }
       }
     }
@@ -147,23 +155,33 @@ crm.post("/notes", async (c) => {
           link: linkPath,
         });
       }
-      c.executionCtx.waitUntil(
-        Promise.allSettled(
-          [...targets.values()].map((t) =>
-            sendActionEmail(c.env, {
-              to: t.email,
-              subject: `${who} mentioned you in Clearline`,
-              intro: `${who} mentioned you in a ${input.type}: "${snippet}"`,
-              cta: "Open record",
-              url,
-            }),
+      const emailTargets = [...targets.values()].filter((t) => t.sendEmail);
+      if (emailTargets.length > 0) {
+        c.executionCtx.waitUntil(
+          Promise.allSettled(
+            emailTargets.map((t) =>
+              sendActionEmail(c.env, {
+                to: t.email,
+                subject: `${who} mentioned you in Clearline`,
+                intro: `${who} mentioned you in a ${input.type}: "${snippet}"`,
+                cta: "Open record",
+                url,
+              }),
+            ),
           ),
-        ),
-      );
+        );
+      }
     }
   }
   return c.json(note, 201);
 });
+
+crm.patch("/activities/:id", async (c) => {
+  requireRole(c, "member");
+  const patch = parse(activityPatchInput, await jsonBody(c, 50_000));
+  return c.json(await stub(c).updateActivity(recordId(c), patch, actor(c), viewer(c)));
+});
+
 crm.delete("/activities/:id", async (c) => {
   requireRole(c, "member");
   await stub(c).deleteActivity(recordId(c), actor(c));
@@ -221,11 +239,43 @@ crm.get("/:type", async (c) => {
   return c.json(await stub(c).list(type, q, viewer(c)));
 });
 
+async function maybeEmailTaskAssignee(
+  c: Ctx,
+  task: Record<string, unknown>,
+  assigneeId: string,
+) {
+  const me = c.get("user");
+  if (!assigneeId || assigneeId === me.id) return;
+  const wid = c.get("membership").workspace_id;
+  const row = await c.env.DB.prepare(
+    `SELECT u.email, u.notify_prefs FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.workspace_id = ? AND u.id = ?`,
+  )
+    .bind(wid, assigneeId)
+    .first<{ email: string; notify_prefs: string | null }>();
+  if (!row?.email || !parseNotifyPrefs(row.notify_prefs).task_email) return;
+  const who = me.name ?? me.email;
+  const title = String(task.title ?? "a task");
+  const taskUrl = `${c.env.APP_URL}/w/${wid}/tasks?status=open&owner=&task=${encodeURIComponent(String(task.id ?? ""))}`;
+  c.executionCtx.waitUntil(
+    sendActionEmail(c.env, {
+      to: row.email,
+      subject: `${who} assigned you a task: ${title}`,
+      intro: `${who} assigned you the task "${title}"${task.notes ? ` — ${String(task.notes).slice(0, 200)}` : ""}.`,
+      cta: "View task",
+      url: taskUrl,
+    }).catch((err) => console.error("task assignment email failed", err)),
+  );
+}
+
 crm.post("/:type", async (c) => {
   requireRole(c, "member");
   const type = objectType(c);
   const input = parse(inputSchemas[type], await jsonBody(c));
-  return c.json(await stub(c).create(type, input, actor(c)), 201);
+  const created = (await stub(c).create(type, input, actor(c))) as unknown as Record<string, unknown>;
+  if (type === "tasks" && typeof created.assignee_id === "string") {
+    await maybeEmailTaskAssignee(c, created, created.assignee_id);
+  }
+  return c.json(created, 201);
 });
 
 crm.get("/:type/:id", async (c) => c.json(await stub(c).get(objectType(c), recordId(c), viewer(c))));
@@ -235,8 +285,25 @@ crm.patch("/:type/:id", async (c) => {
   const type = objectType(c);
   const patch = parse(inputSchemas[type].partial(), await jsonBody(c));
   const id = recordId(c);
+  let prevAssignee: string | null = null;
+  if (type === "tasks" && "assignee_id" in patch && typeof patch.assignee_id === "string" && patch.assignee_id !== c.get("user").id) {
+    try {
+      const existing = (await stub(c).get("tasks", id, viewer(c))) as unknown as Record<string, unknown> | null;
+      prevAssignee = typeof existing?.assignee_id === "string" ? existing.assignee_id : null;
+    } catch {
+      prevAssignee = null;
+    }
+  }
   // Optimistic concurrency: clients send If-Match: "<version>".
   const updated = (await stub(c).update(type, id, patch, actor(c), parseIfMatch(c), viewer(c))) as unknown as Record<string, unknown>;
+  if (
+    type === "tasks" &&
+    "assignee_id" in patch &&
+    typeof updated.assignee_id === "string" &&
+    updated.assignee_id !== prevAssignee
+  ) {
+    await maybeEmailTaskAssignee(c, updated, updated.assignee_id);
+  }
   if (type === "deals" && "stage_id" in patch && updated.stage_kind === "won") {
     const wid = c.get("membership").workspace_id;
     const amt =
@@ -266,10 +333,12 @@ crm.delete("/:type/:id", async (c) => {
 
 crm.post("/:type/:id/restore", async (c) => {
   requireRole(c, "member");
-  return c.json(await stub(c).restore(objectType(c), recordId(c), actor(c)));
+  return c.json(await stub(c).restore(objectType(c), recordId(c), actor(c), viewer(c)));
 });
 
 crm.get("/:type/:id/timeline", async (c) => {
   const type = objectType(c);
-  return c.json(await stub(c).timeline(type, recordId(c), c.req.query("cursor")));
+  const rawFilter = c.req.query("type");
+  const filterType = rawFilter ? parse(timelineFilterSchema, rawFilter) : undefined;
+  return c.json(await stub(c).timeline(type, recordId(c), c.req.query("cursor"), 50, filterType, viewer(c)));
 });

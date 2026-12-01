@@ -158,6 +158,49 @@ export const noteInput = z.object({
   type: z.enum(["note", "call", "meeting"]).default("note"),
 });
 
+export const activityPatchInput = z
+  .object({
+    body: trimmed(20000).min(1, "Note can't be empty").optional(),
+    pinned: z.boolean().optional(),
+  })
+  .refine((v) => v.body !== undefined || v.pinned !== undefined, "Nothing to update");
+
+export const TIMELINE_FILTER_TYPES = ["note", "email", "call", "meeting", "system", "calls_meetings"] as const;
+export type TimelineFilterType = (typeof TIMELINE_FILTER_TYPES)[number];
+export const timelineFilterSchema = z.enum(TIMELINE_FILTER_TYPES);
+
+export interface NotifyPrefs {
+  mention_email: boolean;
+  task_email: boolean;
+  quote_email: boolean;
+}
+
+export const DEFAULT_NOTIFY_PREFS: NotifyPrefs = {
+  mention_email: true,
+  task_email: true,
+  quote_email: true,
+};
+
+export const notifyPrefsPatchSchema = z.object({
+  mention_email: z.boolean().optional(),
+  task_email: z.boolean().optional(),
+  quote_email: z.boolean().optional(),
+});
+
+export function parseNotifyPrefs(raw: string | null | undefined): NotifyPrefs {
+  if (!raw) return { ...DEFAULT_NOTIFY_PREFS };
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    return {
+      mention_email: typeof parsed.mention_email === "boolean" ? parsed.mention_email : true,
+      task_email: typeof parsed.task_email === "boolean" ? parsed.task_email : true,
+      quote_email: typeof parsed.quote_email === "boolean" ? parsed.quote_email : true,
+    };
+  } catch {
+    return { ...DEFAULT_NOTIFY_PREFS };
+  }
+}
+
 export const listFilter = z.object({
   field: z.string().regex(/^(?:[a-z][a-z0-9_]{0,40}|custom\.[a-z][a-z0-9_]{0,40})$/),
   op: z.enum(["eq", "neq", "contains", "empty", "not_empty", "gte", "lte"]),
@@ -306,6 +349,7 @@ export const mergeInput = z.object({ duplicate_id: id });
 
 export const sendEmailInput = z.object({
   person_id: id,
+  deal_id: optionalId,
   subject: trimmed(300).min(1, "Subject is required"),
   body: trimmed(20000).min(1, "Message can't be empty"),
 });

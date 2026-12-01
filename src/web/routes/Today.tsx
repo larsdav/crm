@@ -1,11 +1,13 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
+import { useState } from "react";
 import { useWorkspace } from "../components/Shell";
 import { Badge, Button, Card, cx, EmptyState, openRowLink, QueryError, ROW_LINK, SkeletonCard, useToast } from "../components/ui";
 import { api, type Rec } from "../lib/api";
 import { date, money, relative } from "../lib/format";
 import { invalidateRecords } from "../lib/hooks";
 import { todayQuery } from "../lib/queries";
+import { EditTaskDialog, snoozeDueAt } from "./Tasks";
 
 
 export function Today() {
@@ -71,11 +73,20 @@ function TaskCard({ title, tasks, wid, tone }: { title: string; tasks: Rec[]; wi
   const qc = useQueryClient();
   const { canEdit } = useWorkspace();
   const toast = useToast();
+  const [editingTask, setEditingTask] = useState<Rec | null>(null);
   const done = useMutation({
     mutationFn: ({ t, done }: { t: Rec; done: boolean }) => api(`/w/${wid}/tasks/${t.id}`, { method: "PATCH", body: { done } }),
     onSuccess: (_r, { t, done: nowDone }) => {
       invalidateRecords(qc, wid);
       if (nowDone) toast({ message: "Task completed", tone: "info", action: { label: "Undo", onClick: () => done.mutate({ t, done: false }) } });
+    },
+    onError: (e) => toast({ message: e.message, tone: "error" }),
+  });
+  const snooze = useMutation({
+    mutationFn: (t: Rec) => api(`/w/${wid}/tasks/${t.id}`, { method: "PATCH", body: { due_at: snoozeDueAt(t.due_at as number | null | undefined, 1) } }),
+    onSuccess: () => {
+      invalidateRecords(qc, wid);
+      toast({ message: "Snoozed by 1 day", tone: "info" });
     },
     onError: (e) => toast({ message: e.message, tone: "error" }),
   });
@@ -98,12 +109,44 @@ function TaskCard({ title, tasks, wid, tone }: { title: string; tasks: Rec[]; wi
               />
               <div className="min-w-0 flex-1">
                 <p className="truncate">{String(t.title)}</p>
-                <p className="text-xs text-muted">due {relative(t.due_at as number)}</p>
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-muted">
+                  <span>due {relative(t.due_at as number)}</span>
+                  {Boolean(t.related_type && t.related_id) && (
+                    <Link
+                      to="/w/$wid/$type/$id"
+                      params={{ wid, type: String(t.related_type), id: String(t.related_id) }}
+                      className="text-accent hover:underline"
+                    >
+                      Open record
+                    </Link>
+                  )}
+                  {canEdit && (
+                    <>
+                      <button
+                        type="button"
+                        className="hover:text-accent"
+                        disabled={snooze.isPending}
+                        onClick={() => snooze.mutate(t)}
+                        title="Snooze 1 day"
+                      >
+                        +1d
+                      </button>
+                      <button
+                        type="button"
+                        className="hover:text-accent"
+                        onClick={() => setEditingTask(t)}
+                      >
+                        Edit
+                      </button>
+                    </>
+                  )}
+                </div>
               </div>
             </li>
           ))}
         </ul>
       )}
+      {editingTask && <EditTaskDialog open={!!editingTask} onClose={() => setEditingTask(null)} wid={wid} task={editingTask} />}
     </Card>
   );
 }
