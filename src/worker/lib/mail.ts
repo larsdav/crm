@@ -11,7 +11,7 @@ export async function sendActionEmail(
 <p style="color:#555;font-size:13px">${escapeHtml(opts.outro ?? "If you didn't request this, you can ignore this email.")}</p>
 </body></html>`;
   const text = `${opts.intro}\n\n${opts.cta}: ${opts.url}\n\n${opts.outro ?? "If you didn't request this, you can ignore this email."}`;
-  await env.EMAIL.send({ from: { email: env.MAIL_FROM, name: "CRM" }, to: opts.to, subject: opts.subject, html, text });
+  await env.EMAIL.send({ from: { email: env.MAIL_FROM, name: "Clearline" }, to: opts.to, subject: opts.subject, html, text });
 }
 
 /**

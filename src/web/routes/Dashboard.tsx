@@ -1,13 +1,23 @@
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useState } from "react";
+import { type FormEvent, useState } from "react";
 import { dealSignals } from "../../shared/health";
 import { BarChart } from "../components/BarChart";
 import { useWorkspace } from "../components/Shell";
-import { Badge, Card, cx, EmptyState, openRowLink, QueryError, ROW_LINK, Select, Skeleton, SkeletonCard } from "../components/ui";
+import { Badge, Button, Card, cx, Dialog, EmptyState, Field, Input, openRowLink, QueryError, ROW_LINK, Select, Skeleton, SkeletonCard, useToast } from "../components/ui";
 import { api, type Rec } from "../lib/api";
 import { money } from "../lib/format";
 import { useMembers, usePipelines } from "../lib/hooks";
+
+interface GoalProgress {
+  id: string;
+  period: string;
+  owner_id: string | null;
+  currency: string;
+  target_minor: number;
+  won_minor: number;
+  weighted_open_minor: number;
+}
 
 interface DashboardData {
   currency: string;
@@ -18,6 +28,8 @@ interface DashboardData {
   win_rate: { won: number; lost: number; rate: number | null; avg_won: number | null; avg_cycle_days: number | null };
   activity: { day: string; type: string; count: number }[];
   open_deals: Rec[];
+  lost_reasons?: { reason: string; count: number; amount: number }[];
+  goals?: GoalProgress[];
 }
 
 const monthLabel = (m: string) => new Date(`${m}-01T00:00:00Z`).toLocaleDateString(undefined, { month: "short", timeZone: "UTC" });
@@ -105,6 +117,8 @@ export function DashboardPage() {
             />
           </section>
 
+          <RevenueGoalsCard wid={wid} currency={cur} goals={d.goals ?? []} members={members.data?.members ?? []} />
+
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
             <Card>
               <BarChart
@@ -146,6 +160,8 @@ export function DashboardPage() {
               />
             </Card>
           </div>
+
+          <LostReasonsCard reasons={d.lost_reasons ?? []} currency={cur} />
 
           <Card title={<span className="flex items-center gap-2">Deals needing attention <Badge tone={attention.length ? "warning" : "neutral"}>{attention.length}</Badge></span>}>
             {attention.length === 0 ? (
@@ -210,5 +226,189 @@ function Stat({ label, value, sub }: { label: string; value: string; sub: string
       <p className="mt-1 text-2xl font-semibold tabular-nums">{value}</p>
       <p className="text-xs text-muted">{sub}</p>
     </div>
+  );
+}
+
+function RevenueGoalsCard({
+  wid,
+  currency,
+  goals,
+  members,
+}: {
+  wid: string;
+  currency: string;
+  goals: GoalProgress[];
+  members: { id: string; name: string | null; email: string }[];
+}) {
+  const { isAdmin } = useWorkspace();
+  const qc = useQueryClient();
+  const toast = useToast();
+  const [open, setOpen] = useState(false);
+
+  const now = new Date();
+  const curMonth = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
+  const curQuarter = `${now.getUTCFullYear()}-Q${Math.floor(now.getUTCMonth() / 3) + 1}`;
+  const [period, setPeriod] = useState(curMonth);
+  const [ownerId, setOwnerId] = useState("");
+  const [targetMajor, setTargetMajor] = useState("50000");
+
+  const save = useMutation({
+    mutationFn: () =>
+      api(`/w/${wid}/goals`, {
+        body: {
+          period,
+          owner_id: ownerId || null,
+          currency,
+          target_minor: Math.round((Number(targetMajor) || 0) * 100),
+        },
+      }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["w", wid, "dashboard"] });
+      setOpen(false);
+      toast({ message: "Revenue target saved", tone: "info" });
+    },
+    onError: (e) => toast({ message: e.message, tone: "error" }),
+  });
+
+  const remove = useMutation({
+    mutationFn: (id: string) => api(`/w/${wid}/goals/${id}`, { method: "DELETE" }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["w", wid, "dashboard"] });
+      toast({ message: "Target removed", tone: "info" });
+    },
+    onError: (e) => toast({ message: e.message, tone: "error" }),
+  });
+
+  if (!goals.length && !isAdmin) return null;
+
+  const memberName = (id: string | null) => {
+    if (!id) return "Whole workspace";
+    const m = members.find((x) => x.id === id);
+    return m ? (m.name ?? m.email) : "Rep";
+  };
+
+  return (
+    <Card
+      title="Revenue targets"
+      actions={
+        isAdmin && (
+          <Button size="sm" onClick={() => setOpen(true)}>
+            Set target
+          </Button>
+        )
+      }
+    >
+      {!goals.length ? (
+        <p className="text-sm text-muted">
+          Set a monthly ({curMonth}) or quarterly ({curQuarter}) revenue target to track attainment against won deals and weighted pipeline.
+        </p>
+      ) : (
+        <div className="space-y-4">
+          {goals.map((g) => {
+            const wonPct = g.target_minor > 0 ? Math.min(100, Math.round((g.won_minor / g.target_minor) * 100)) : 0;
+            const projPct = g.target_minor > 0 ? Math.min(100, Math.round(((g.won_minor + g.weighted_open_minor) / g.target_minor) * 100)) : 0;
+            return (
+              <div key={g.id} className="space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+                  <div className="flex items-center gap-2">
+                    <span className="font-medium">{g.period}</span>
+                    <span className="text-xs text-muted">{memberName(g.owner_id)}</span>
+                    <Badge tone={wonPct >= 100 ? "success" : wonPct >= 60 ? "accent" : "neutral"}>{wonPct}% won</Badge>
+                  </div>
+                  <div className="flex items-center gap-2 text-xs tabular-nums">
+                    <span className="font-medium text-fg">{money(g.won_minor, g.currency, true)}</span>
+                    <span className="text-muted">/ {money(g.target_minor, g.currency, true)}</span>
+                    {g.weighted_open_minor > 0 && (
+                      <span className="text-muted">(+{money(g.weighted_open_minor, g.currency, true)} weighted)</span>
+                    )}
+                    {isAdmin && (
+                      <button type="button" className="text-muted hover:text-danger" onClick={() => remove.mutate(g.id)} aria-label="Delete target">
+                        ×
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="relative h-2.5 overflow-hidden rounded-full bg-surface-2">
+                  <div className="absolute inset-y-0 left-0 rounded-full bg-accent/30" style={{ width: `${projPct}%` }} />
+                  <div className="absolute inset-y-0 left-0 rounded-full bg-accent" style={{ width: `${wonPct}%` }} />
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      <Dialog open={open} onClose={() => setOpen(false)} title="Set revenue target">
+        <form
+          className="space-y-3"
+          onSubmit={(e: FormEvent) => {
+            e.preventDefault();
+            if ((Number(targetMajor) || 0) > 0 && !save.isPending) save.mutate();
+          }}
+        >
+          <Field label="Period">
+            {(p) => (
+              <Select {...p} value={period} onChange={(e) => setPeriod(e.target.value)}>
+                <option value={curMonth}>This month ({curMonth})</option>
+                <option value={curQuarter}>This quarter ({curQuarter})</option>
+              </Select>
+            )}
+          </Field>
+          <Field label="Scope">
+            {(p) => (
+              <Select {...p} value={ownerId} onChange={(e) => setOwnerId(e.target.value)}>
+                <option value="">Whole workspace</option>
+                {members.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.name ?? m.email}
+                  </option>
+                ))}
+              </Select>
+            )}
+          </Field>
+          <Field label={`Target amount (${currency})`}>
+            {(p) => <Input {...p} type="number" min={1} step="100" required value={targetMajor} onChange={(e) => setTargetMajor(e.target.value)} />}
+          </Field>
+          <div className="flex justify-end gap-2 pt-2">
+            <Button type="button" onClick={() => setOpen(false)}>
+              Cancel
+            </Button>
+            <Button type="submit" variant="primary" loading={save.isPending} disabled={(Number(targetMajor) || 0) <= 0}>
+              Save target
+            </Button>
+          </div>
+        </form>
+      </Dialog>
+    </Card>
+  );
+}
+
+function LostReasonsCard({ reasons, currency }: { reasons: { reason: string; count: number; amount: number }[]; currency: string }) {
+  const totalCount = reasons.reduce((a, r) => a + r.count, 0);
+  return (
+    <Card title="Lost reasons (90 days)">
+      {!reasons.length ? (
+        <p className="text-sm text-muted">No closed-lost deals in the last 90 days.</p>
+      ) : (
+        <div className="space-y-2.5">
+          {reasons.map((r) => {
+            const pct = totalCount > 0 ? Math.round((r.count / totalCount) * 100) : 0;
+            return (
+              <div key={r.reason} className="space-y-1">
+                <div className="flex items-center justify-between gap-2 text-sm">
+                  <span className="truncate font-medium">{r.reason}</span>
+                  <span className="shrink-0 text-xs tabular-nums text-muted">
+                    {r.count} deal{r.count === 1 ? "" : "s"} ({pct}%) · {money(r.amount, currency, true)}
+                  </span>
+                </div>
+                <div className="h-2 overflow-hidden rounded-full bg-surface-2">
+                  <div className="h-full rounded-full bg-rose-500/80" style={{ width: `${Math.max(pct, 3)}%` }} />
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </Card>
   );
 }

@@ -1,9 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type FormEvent, useState } from "react";
 import { useWorkspace } from "../components/Shell";
-import { Badge, Button, Card, Dialog, Field, Input, QueryError, Textarea, useConfirm, useCopy, useToast } from "../components/ui";
+import { Badge, Button, Card, cx, Dialog, Field, Input, QueryError, Textarea, useConfirm, useCopy, useToast } from "../components/ui";
 import { api } from "../lib/api";
-import { invalidateRecords } from "../lib/hooks";
+import { dateTime, relative } from "../lib/format";
+import { invalidateRecords, useMembers } from "../lib/hooks";
 
 // ------------------------------------------------------------------ Email templates
 
@@ -401,6 +402,405 @@ export function SampleDataCard() {
         <Button loading={seed.isPending} onClick={() => seed.mutate()}>
           Load sample data
         </Button>
+      )}
+    </Card>
+  );
+}
+
+// ------------------------------------------------------------------ Follow-up sequences
+
+interface SequenceStep {
+  delay_days: number;
+  subject: string;
+  body: string;
+}
+
+interface Sequence {
+  id: string;
+  name: string;
+  steps: SequenceStep[];
+  enabled: boolean;
+  auto_send?: boolean;
+  weekdays_only?: boolean;
+  send_start_hour?: number;
+  send_end_hour?: number;
+  timezone?: string;
+  active_count: number;
+}
+
+const DEFAULT_STEPS: SequenceStep[] = [
+  { delay_days: 0, subject: "Quick question for {{company}}", body: "Hi {{first_name}},\n\nWanted to follow up on our conversation.\n\nBest,\n{{sender_name}}" },
+  { delay_days: 3, subject: "Re: Quick question for {{company}}", body: "Hi {{first_name}},\n\nJust bumping this to the top of your inbox in case it got buried.\n\nBest,\n{{sender_name}}" },
+];
+
+export function SequencesCard() {
+  const { wid, canEdit } = useWorkspace();
+  const qc = useQueryClient();
+  const toast = useToast();
+  const confirm = useConfirm();
+  const key = ["w", wid, "sequences"];
+  const q = useQuery({ queryKey: key, queryFn: () => api<{ items: Sequence[] }>(`/w/${wid}/sequences`).then((r) => r.items) });
+  const [open, setOpen] = useState(false);
+  const [editing, setEditing] = useState<Sequence | null>(null);
+  const [name, setName] = useState("");
+  const [steps, setSteps] = useState<SequenceStep[]>(DEFAULT_STEPS);
+  const [autoSend, setAutoSend] = useState(false);
+  const [weekdaysOnly, setWeekdaysOnly] = useState(true);
+  const [startHour, setStartHour] = useState(9);
+  const [endHour, setEndHour] = useState(17);
+  const [timezone, setTimezone] = useState(() => Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC");
+
+  const startNew = () => {
+    setEditing(null);
+    setName("");
+    setSteps(DEFAULT_STEPS.map((s) => ({ ...s })));
+    setAutoSend(false);
+    setWeekdaysOnly(true);
+    setStartHour(9);
+    setEndHour(17);
+    setTimezone(Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC");
+    setOpen(true);
+  };
+
+  const startEdit = (seq: Sequence) => {
+    setEditing(seq);
+    setName(seq.name);
+    setSteps(seq.steps.map((s) => ({ ...s })));
+    setAutoSend(Boolean(seq.auto_send));
+    setWeekdaysOnly(seq.weekdays_only !== false);
+    setStartHour(seq.send_start_hour ?? 9);
+    setEndHour(seq.send_end_hour ?? 17);
+    setTimezone(seq.timezone || "UTC");
+    setOpen(true);
+  };
+
+  const save = useMutation({
+    mutationFn: () => {
+      const payload = {
+        name: name.trim(),
+        steps,
+        auto_send: autoSend,
+        weekdays_only: weekdaysOnly,
+        send_start_hour: startHour,
+        send_end_hour: endHour,
+        timezone: timezone.trim() || "UTC",
+      };
+      return editing
+        ? api(`/w/${wid}/sequences/${editing.id}`, { method: "PATCH", body: payload })
+        : api(`/w/${wid}/sequences`, { body: { ...payload, enabled: true } });
+    },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: key });
+      setOpen(false);
+      toast({ message: editing ? "Sequence updated" : "Sequence created", tone: "info" });
+    },
+    onError: (e) => toast({ message: e.message, tone: "error" }),
+  });
+
+  const toggle = useMutation({
+    mutationFn: ({ id, enabled }: { id: string; enabled: boolean }) => api(`/w/${wid}/sequences/${id}`, { method: "PATCH", body: { enabled } }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: key }),
+    onError: (e) => toast({ message: e.message, tone: "error" }),
+  });
+
+  const remove = useMutation({
+    mutationFn: (id: string) => api(`/w/${wid}/sequences/${id}`, { method: "DELETE" }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: key });
+      toast({ message: "Sequence deleted", tone: "info" });
+    },
+    onError: (e) => toast({ message: e.message, tone: "error" }),
+  });
+
+  const updateStep = (idx: number, patch: Partial<SequenceStep>) => {
+    setSteps((prev) => prev.map((s, i) => (i === idx ? { ...s, ...patch } : s)));
+  };
+
+  const canSubmit = name.trim().length > 0 && steps.length > 0 && steps.every((s) => s.subject.trim() && s.body.trim());
+
+  return (
+    <Card title="Follow-up sequences" actions={canEdit && <Button size="sm" onClick={startNew}>New sequence</Button>}>
+      <p className="mb-3 text-sm text-muted">
+        Multi-step email cadences you can enroll contacts in from their record page. Sequences pause automatically as soon as the contact replies.
+      </p>
+      {q.error ? (
+        <QueryError error={q.error} retry={() => q.refetch()} />
+      ) : !q.data?.length ? (
+        <p className="text-sm text-muted">No sequences yet.</p>
+      ) : (
+        <ul className="divide-y divide-border">
+          {q.data.map((seq) => (
+            <li key={seq.id} className="flex flex-wrap items-center justify-between gap-2 py-2.5 text-sm">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="truncate font-medium">{seq.name}</span>
+                  <Badge tone={seq.enabled ? "success" : "neutral"}>{seq.enabled ? "Active" : "Paused"}</Badge>
+                  {seq.auto_send && <Badge tone="accent">Auto-send</Badge>}
+                </div>
+                <div className="text-xs text-muted">
+                  {seq.steps.length} step{seq.steps.length === 1 ? "" : "s"} · {seq.active_count} active enrollment{seq.active_count === 1 ? "" : "s"}
+                  {seq.auto_send && ` · ${seq.send_start_hour ?? 9}:00–${seq.send_end_hour ?? 17}:00 ${seq.timezone || "UTC"}`}
+                </div>
+              </div>
+              {canEdit && (
+                <div className="flex shrink-0 gap-1">
+                  <Button size="sm" variant="ghost" onClick={() => startEdit(seq)}>
+                    Edit
+                  </Button>
+                  <Button size="sm" variant="ghost" onClick={() => toggle.mutate({ id: seq.id, enabled: !seq.enabled })}>
+                    {seq.enabled ? "Pause" : "Enable"}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="text-danger"
+                    onClick={async () =>
+                      (await confirm({
+                        title: `Delete sequence "${seq.name}"?`,
+                        body: "Active enrollments in this sequence will be removed.",
+                        action: "Delete sequence",
+                        danger: true,
+                      })) && remove.mutate(seq.id)
+                    }
+                  >
+                    Delete
+                  </Button>
+                </div>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      <Dialog open={open} onClose={() => setOpen(false)} title={editing ? "Edit follow-up sequence" : "New follow-up sequence"}>
+        <form
+          className="space-y-4"
+          onSubmit={(e: FormEvent) => {
+            e.preventDefault();
+            if (canSubmit && !save.isPending) save.mutate();
+          }}
+        >
+          <Field label="Sequence name">
+            {(p) => <Input {...p} autoFocus required maxLength={100} value={name} onChange={(e) => setName(e.target.value)} placeholder="Inbound demo follow-up" />}
+          </Field>
+          <div className="space-y-2.5 rounded-lg border border-border bg-surface/60 p-3">
+            <label className="flex items-center gap-2 text-sm font-medium">
+              <input type="checkbox" checked={autoSend} onChange={(e) => setAutoSend(e.target.checked)} />
+              Automatically send due steps on schedule
+            </label>
+            {autoSend && (
+              <div className="space-y-2 pt-1">
+                <label className="flex items-center gap-2 text-xs text-muted">
+                  <input type="checkbox" checked={weekdaysOnly} onChange={(e) => setWeekdaysOnly(e.target.checked)} />
+                  Weekdays only (Mon–Fri)
+                </label>
+                <div className="grid grid-cols-3 gap-2">
+                  <Field label="From hour">
+                    {(p) => <Input {...p} type="number" min={0} max={22} value={startHour} onChange={(e) => setStartHour(Number(e.target.value) || 0)} />}
+                  </Field>
+                  <Field label="To hour">
+                    {(p) => <Input {...p} type="number" min={1} max={24} value={endHour} onChange={(e) => setEndHour(Number(e.target.value) || 17)} />}
+                  </Field>
+                  <Field label="Timezone">
+                    {(p) => <Input {...p} maxLength={60} value={timezone} onChange={(e) => setTimezone(e.target.value)} placeholder="America/New_York" />}
+                  </Field>
+                </div>
+              </div>
+            )}
+          </div>
+          <div className="space-y-3">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-medium text-muted">Steps ({steps.length}/10)</span>
+              {steps.length < 10 && (
+                <Button
+                  size="sm"
+                  type="button"
+                  onClick={() => setSteps((s) => [...s, { delay_days: 3, subject: "Following up", body: "Hi {{first_name}},\n\n" }])}
+                >
+                  + Add step
+                </Button>
+              )}
+            </div>
+            {steps.map((step, i) => (
+              <div key={i} className="space-y-2 rounded-lg border border-border bg-surface p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold">Step {i + 1}</span>
+                  <div className="flex items-center gap-2">
+                    <label className="flex items-center gap-1.5 text-xs text-muted">
+                      Delay (days)
+                      <Input
+                        type="number"
+                        min={0}
+                        max={90}
+                        className="h-7 w-16 text-xs"
+                        value={step.delay_days}
+                        onChange={(e) => updateStep(i, { delay_days: Math.max(0, Math.min(90, Number(e.target.value) || 0)) })}
+                      />
+                    </label>
+                    {steps.length > 1 && (
+                      <button
+                        type="button"
+                        className="text-xs text-muted hover:text-danger"
+                        onClick={() => setSteps((prev) => prev.filter((_, idx) => idx !== i))}
+                      >
+                        Remove
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <Input
+                  aria-label={`Step ${i + 1} subject`}
+                  placeholder="Subject"
+                  maxLength={300}
+                  value={step.subject}
+                  onChange={(e) => updateStep(i, { subject: e.target.value })}
+                />
+                <Textarea
+                  aria-label={`Step ${i + 1} body`}
+                  rows={3}
+                  placeholder="Body (supports {{first_name}}, {{company}}, {{sender_name}})"
+                  value={step.body}
+                  onChange={(e) => updateStep(i, { body: e.target.value })}
+                />
+              </div>
+            ))}
+          </div>
+          <div className="flex justify-end gap-2">
+            <Button type="button" onClick={() => setOpen(false)}>
+              Cancel
+            </Button>
+            <Button type="submit" variant="primary" loading={save.isPending} disabled={!canSubmit}>
+              Save sequence
+            </Button>
+          </div>
+        </form>
+      </Dialog>
+    </Card>
+  );
+}
+
+// ------------------------------------------------------------------ Security & Audit Log
+
+interface AuditEvent {
+  seq: number;
+  type: string;
+  object_type: string;
+  object_id: string | null;
+  actor_id: string | null;
+  data: Record<string, unknown>;
+  at: number;
+}
+
+const SECURITY_EVENTS = new Set([
+  "member_invited",
+  "member_role_changed",
+  "member_removed",
+  "ownership_transferred",
+  "api_key_created",
+  "api_key_revoked",
+  "csv_exported",
+  "privacy_exported",
+  "privacy_erased",
+  "rewound",
+]);
+
+const EVENT_LABELS: Record<string, string> = {
+  member_invited: "Invited workspace member",
+  member_role_changed: "Changed member role",
+  member_removed: "Removed workspace member",
+  ownership_transferred: "Transferred workspace ownership",
+  api_key_created: "Created API key",
+  api_key_revoked: "Revoked API key",
+  csv_exported: "Exported CSV",
+  privacy_exported: "Exported privacy data (DSAR)",
+  privacy_erased: "Erased person data",
+  rewound: "Rewound workspace",
+  created: "Created record",
+  updated: "Updated record",
+  deleted: "Deleted record",
+  restored: "Restored record",
+  stage_changed: "Moved deal stage",
+  merged: "Merged records",
+  sequence_enrolled: "Enrolled in sequence",
+};
+
+export function AuditLogCard() {
+  const { wid } = useWorkspace();
+  const members = useMembers(wid);
+  const [filter, setFilter] = useState<"security" | "all">("security");
+  const q = useQuery({
+    queryKey: ["w", wid, "audit"],
+    queryFn: () => api<{ items: AuditEvent[] }>(`/w/${wid}/audit`).then((r) => r.items),
+  });
+
+  const actorLabel = (uid: string | null) => {
+    if (!uid) return "System";
+    if (uid.startsWith("apikey:")) return "API key";
+    if (uid.startsWith("automation:")) return "Automation";
+    const m = members.data?.members.find((x) => x.id === uid);
+    return m ? (m.name ?? m.email) : uid.slice(0, 10);
+  };
+
+  const events = (q.data ?? []).filter((e) => filter === "all" || SECURITY_EVENTS.has(e.type));
+
+  return (
+    <Card
+      title="Audit log"
+      actions={
+        <div role="group" aria-label="Audit filter" className="flex rounded-md border border-border p-0.5 text-xs">
+          {(["security", "all"] as const).map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              onClick={() => setFilter(mode)}
+              className={cx("rounded px-2.5 py-1 capitalize", filter === mode ? "bg-accent-soft text-accent" : "text-muted hover:text-fg")}
+            >
+              {mode === "security" ? "Security & admin" : "All events"}
+            </button>
+          ))}
+        </div>
+      }
+    >
+      <p className="mb-3 text-sm text-muted">
+        Append-only history of member access changes, API keys, data exports, privacy requests, and record activity.
+      </p>
+      {q.error ? (
+        <QueryError error={q.error} retry={() => q.refetch()} title="Couldn't load audit log" />
+      ) : q.isLoading ? (
+        <p className="text-sm text-muted">Loading audit events…</p>
+      ) : events.length === 0 ? (
+        <p className="text-sm text-muted">
+          {filter === "security" ? "No security or admin events recorded yet." : "No audit events recorded yet."}
+        </p>
+      ) : (
+        <ul className="max-h-96 divide-y divide-border overflow-y-auto text-sm">
+          {events.slice(0, 60).map((e) => {
+            const label = EVENT_LABELS[e.type] ?? e.type.replace(/_/g, " ");
+            const detail =
+              typeof e.data?.email === "string"
+                ? e.data.email
+                : typeof e.data?.name === "string"
+                  ? e.data.name
+                  : typeof e.data?.role === "string"
+                    ? `role: ${e.data.role}`
+                    : e.object_type;
+            return (
+              <li key={e.seq} className="flex flex-wrap items-center justify-between gap-2 py-2">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-medium">{label}</span>
+                    {SECURITY_EVENTS.has(e.type) && <Badge tone="accent">security</Badge>}
+                  </div>
+                  <div className="text-xs text-muted">
+                    {actorLabel(e.actor_id)} · {detail}
+                  </div>
+                </div>
+                <time className="shrink-0 text-xs text-muted" dateTime={new Date(e.at).toISOString()} title={dateTime(e.at)}>
+                  {relative(e.at)}
+                </time>
+              </li>
+            );
+          })}
+        </ul>
       )}
     </Card>
   );

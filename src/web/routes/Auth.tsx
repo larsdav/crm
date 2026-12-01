@@ -25,7 +25,7 @@ const errorText = (e: unknown) => (e instanceof ApiError ? e.message : "Couldn't
 
 function AuthLayout({ title, children }: { title: string; children: React.ReactNode }) {
   return (
-    <main className="flex min-h-full items-center justify-center bg-surface px-4">
+    <main className="flex min-h-full flex-col items-center justify-center bg-surface px-4 py-8">
       <div className="w-full max-w-sm rounded-[var(--radius-card)] border border-border bg-bg p-6 shadow-sm">
         <Link to="/" search={{ landing: "1" }} className="mb-4 inline-flex items-center gap-2 text-sm font-semibold tracking-tight hover:opacity-85">
           <img src="/favicon.svg" alt="" className="size-8 rounded-md" />
@@ -34,6 +34,19 @@ function AuthLayout({ title, children }: { title: string; children: React.ReactN
         <h1 className="mb-4 text-lg font-semibold">{title}</h1>
         {children}
       </div>
+      <p className="mt-4 flex flex-wrap items-center justify-center gap-2 text-xs text-muted">
+        <Link to="/legal/$doc" params={{ doc: "privacy" }} className="hover:text-fg hover:underline">
+          Privacy Policy
+        </Link>
+        <span>·</span>
+        <Link to="/legal/$doc" params={{ doc: "terms" }} className="hover:text-fg hover:underline">
+          Terms of Service
+        </Link>
+        <span>·</span>
+        <Link to="/legal/$doc" params={{ doc: "security" }} className="hover:text-fg hover:underline">
+          Security
+        </Link>
+      </p>
     </main>
   );
 }

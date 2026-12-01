@@ -34,11 +34,22 @@ import { computeTotals, type ProductInput, type QuoteInput, type QuoteSettings, 
 import { MAX_OBJECT_DEFS, type objectDefPatch } from "../../shared/schema";
 import {
   DEFAULT_FORM_FIELDS,
+  type bookingLinkInput,
+  type bookingLinkPatch,
+  type chatAlertInput,
+  type chatAlertPatch,
+  type ChatAlertEvent,
   type emailTemplateInput,
   type leadFormInput,
   type leadFormPatch,
+  type pipelineUpdateInput,
+  type publicBookingSubmitInput,
+  type revenueGoalInput,
   type savedViewInput,
   type savedViewPatch,
+  type sequenceInput,
+  type sequencePatch,
+  type tagInput,
 } from "../../shared/extras";
 import type { z } from "zod";
 
@@ -72,6 +83,15 @@ export const EXPORT_TABLES: Record<string, string[]> = {
   deal_people: ["deal_id", "person_id"],
   attachments: ["id"],
   lead_forms: ["id"],
+  sequences: ["id"],
+  sequence_enrollments: ["id"],
+  revenue_goals: ["id"],
+  tags: ["id"],
+  record_tags: ["object_type", "object_id", "tag_id"],
+  notifications: ["id"],
+  booking_links: ["id"],
+  bookings: ["id"],
+  chat_alerts: ["id"],
   events: ["seq"],
 };
 
@@ -79,8 +99,8 @@ export const EXPORT_TABLES: Record<string, string[]> = {
 const WRITABLE: Record<ObjectType, readonly string[]> = {
   people: ["first_name", "last_name", "email", "phone", "title", "company_id", "owner_id", "linkedin_url"],
   companies: ["name", "domain", "industry", "size", "description", "owner_id", "phone", "street", "city", "state", "postal_code"],
-  deals: ["name", "pipeline_id", "stage_id", "amount_minor", "currency", "close_date", "company_id", "person_id", "owner_id"],
-  tasks: ["title", "notes", "due_at", "assignee_id", "related_type", "related_id"],
+  deals: ["name", "pipeline_id", "stage_id", "amount_minor", "currency", "close_date", "company_id", "person_id", "owner_id", "lost_reason"],
+  tasks: ["title", "notes", "due_at", "recurrence", "assignee_id", "related_type", "related_id"],
   records: ["object_id", "name", "company_id", "person_id", "deal_id", "owner_id"],
 };
 const HAS_CUSTOM: Record<ObjectType, boolean> = { people: true, companies: true, deals: true, tasks: false, records: true };
@@ -105,7 +125,7 @@ const SELECT: Record<ObjectType, string> = {
   people: `SELECT t.*, c.name AS company_name FROM people t LEFT JOIN companies c ON c.id = t.company_id`,
   companies: `SELECT t.*, (SELECT count(*) FROM people p WHERE p.company_id = t.id AND p.deleted_at IS NULL) AS people_count,
               (SELECT count(*) FROM deals d WHERE d.company_id = t.id AND d.deleted_at IS NULL) AS deals_count FROM companies t`,
-  deals: `SELECT t.*, s.name AS stage_name, s.kind AS stage_kind, s.probability AS stage_probability,
+  deals: `SELECT t.*, s.name AS stage_name, s.kind AS stage_kind, s.probability AS stage_probability, s.rotting_days AS stage_rotting_days,
           c.name AS company_name, p.first_name || coalesce(' ' || p.last_name, '') AS person_name,
           (SELECT count(*) FROM tasks k WHERE k.related_type = 'deals' AND k.related_id = t.id AND k.done_at IS NULL AND k.deleted_at IS NULL) AS open_tasks,
           (SELECT count(*) FROM (SELECT t.person_id AS pid WHERE t.person_id IS NOT NULL
@@ -235,6 +255,10 @@ export class WorkspaceDO extends DurableObject<Env> {
       if (q.status === "open" || !q.status) where.push("t.done_at IS NULL");
       if (q.status === "done") where.push("t.done_at IS NOT NULL");
     }
+    if (q.tag_id && (type === "people" || type === "companies" || type === "deals")) {
+      where.push(`EXISTS (SELECT 1 FROM record_tags rt WHERE rt.object_type = ? AND rt.object_id = t.id AND rt.tag_id = ?)`);
+      args.push(type, q.tag_id);
+    }
     if (q.filters?.length) {
       applyListFilters(type, q.filters, where, args);
     }
@@ -259,6 +283,10 @@ export class WorkspaceDO extends DurableObject<Env> {
       .toArray();
     // Sort value for the cursor, computed the same way in a second cheap pass.
     const items = rows.slice(0, q.limit).map(parseRow);
+    if ((type === "people" || type === "companies" || type === "deals") && items.length) {
+      const tagMap = this.tagsForRecords(type, items.map((i) => i.id as string));
+      for (const item of items) item.tags = tagMap.get(item.id as string) ?? [];
+    }
     let next_cursor: string | null = null;
     if (rows.length > q.limit) {
       const last = items[items.length - 1];
@@ -314,6 +342,9 @@ export class WorkspaceDO extends DurableObject<Env> {
         type,
         id,
       );
+    }
+    if (type === "people" || type === "companies" || type === "deals") {
+      record.tags = this.tagsForRecords(type, [id]).get(id) ?? [];
     }
     return { ...record, related };
   }
@@ -778,12 +809,31 @@ export class WorkspaceDO extends DurableObject<Env> {
   // ---------------------------------------------------------------- writes
 
   async create(type: ObjectType, input: Values, actor: Actor): Promise<Values> {
-    const id = this.ctx.storage.transactionSync(() => this.insertRecord(type, input, actor));
+    let notifyAssignee: { userId: string; title: string } | null = null;
+    const id = this.ctx.storage.transactionSync(() => {
+      const newId = this.insertRecord(type, input, actor);
+      if (type === "tasks" && typeof input.assignee_id === "string" && input.assignee_id && input.assignee_id !== actor.id) {
+        notifyAssignee = { userId: input.assignee_id, title: String(input.title ?? "New task") };
+      }
+      return newId;
+    });
+    if (notifyAssignee) {
+      const target = notifyAssignee as { userId: string; title: string };
+      const wid = this.workspaceId();
+      await this.createNotification({
+        user_id: target.userId,
+        type: "task_assigned",
+        title: "Task assigned to you",
+        body: target.title.slice(0, 200),
+        link: wid ? `/w/${wid}/tasks` : null,
+      });
+    }
     this.broadcast({ type: "change", object_type: type, id, op: "create", actor_id: actor.id });
     return this.get(type, id);
   }
 
   async update(type: ObjectType, id: string, patch: Values, actor: Actor, expectedVersion?: number): Promise<Values> {
+    let notifyAssignee: { userId: string; title: string } | null = null;
     this.ctx.storage.transactionSync(() => {
       const current = this.sql.exec(`SELECT * FROM ${type} WHERE id = ? AND deleted_at IS NULL`, id).toArray()[0];
       if (!current) throw new AppError("not_found", "Record not found");
@@ -810,8 +860,48 @@ export class WorkspaceDO extends DurableObject<Env> {
       if (type === "deals" && values.stage_id && values.stage_id !== current.stage_id) {
         this.onStageChange(id, current.stage_id as string, values.stage_id as string, actor.id, now);
       }
+      if (
+        type === "tasks" &&
+        typeof values.assignee_id === "string" &&
+        values.assignee_id &&
+        values.assignee_id !== current.assignee_id &&
+        values.assignee_id !== actor.id
+      ) {
+        notifyAssignee = { userId: values.assignee_id, title: String(values.title ?? current.title ?? "Task") };
+      }
+      if (type === "tasks" && current.done_at == null && values.done_at != null) {
+        const rec = (values.recurrence !== undefined ? values.recurrence : current.recurrence) as string | null;
+        if (rec) {
+          const baseDue = typeof (values.due_at ?? current.due_at) === "number" ? Number(values.due_at ?? current.due_at) : now;
+          const nextDue = nextRecurrenceTime(baseDue, rec);
+          this.insertRecord(
+            "tasks",
+            {
+              title: (values.title ?? current.title) as string,
+              notes: (values.notes !== undefined ? values.notes : current.notes) as string | null,
+              due_at: nextDue,
+              recurrence: rec,
+              assignee_id: (values.assignee_id !== undefined ? values.assignee_id : current.assignee_id) as string | null,
+              related_type: (values.related_type !== undefined ? values.related_type : current.related_type) as string | null,
+              related_id: (values.related_id !== undefined ? values.related_id : current.related_id) as string | null,
+            },
+            actor,
+          );
+        }
+      }
       this.index(type, id);
     });
+    if (notifyAssignee) {
+      const target = notifyAssignee as { userId: string; title: string };
+      const wid = this.workspaceId();
+      await this.createNotification({
+        user_id: target.userId,
+        type: "task_assigned",
+        title: "Task assigned to you",
+        body: target.title.slice(0, 200),
+        link: wid ? `/w/${wid}/tasks` : null,
+      });
+    }
     this.broadcast({ type: "change", object_type: type, id, op: "update", actor_id: actor.id });
     return this.get(type, id);
   }
@@ -931,12 +1021,21 @@ export class WorkspaceDO extends DurableObject<Env> {
         if (open.length === 1) links.set(`deals:${open[0].id}`, ["deals", open[0].id as string]);
       }
 
+      const direction = fromMember && mail.forwarded.length === 0 ? "outbound" : "inbound";
+      if (direction === "inbound") {
+        const now = Date.now();
+        for (const [t, pid] of links.values()) {
+          if (t === "people") {
+            this.sql.exec(`UPDATE sequence_enrollments SET status = 'replied', next_run_at = NULL, updated_at = ? WHERE person_id = ? AND status = 'active'`, now, pid);
+          }
+        }
+      }
       return this.insertActivity(
         {
           type: "email",
           subject: mail.subject.slice(0, 500),
           body: mail.text.slice(0, 50_000),
-          direction: fromMember && mail.forwarded.length === 0 ? "outbound" : "inbound",
+          direction,
           occurred_at: mail.occurred_at,
           actor_id: actor.id,
           source: "email",
@@ -1701,6 +1800,11 @@ export class WorkspaceDO extends DurableObject<Env> {
         .toArray()) {
         links.push(["deals", d.id as string]);
       }
+      this.sql.exec(
+        `UPDATE sequence_enrollments SET status = 'replied', next_run_at = NULL, updated_at = ? WHERE person_id = ? AND status = 'active'`,
+        Date.now(),
+        input.person_id,
+      );
       return this.insertActivity(
         {
           type: "email",
@@ -2469,6 +2573,19 @@ export class WorkspaceDO extends DurableObject<Env> {
       now - 30 * DAY, ...ownerArg,
     );
     const at_risk = this.rows(`${SELECT.deals} WHERE t.deleted_at IS NULL AND s.kind = 'open' AND t.pipeline_id = ? ${opts.owner_id ? "AND t.owner_id = ?" : ""} ORDER BY t.amount_minor DESC LIMIT 200`, pipeline, ...ownerArg);
+    const lost_reasons = this.rows(
+      `SELECT coalesce(nullif(trim(d.lost_reason), ''), 'Unspecified') AS reason,
+         count(*) AS count,
+         coalesce(sum(CASE WHEN d.currency = ? THEN d.amount_minor END), 0) AS amount
+       FROM deals d JOIN stages s ON s.id = d.stage_id
+       WHERE d.deleted_at IS NULL AND d.pipeline_id = ? AND s.kind = 'lost' AND coalesce(d.closed_at, d.stage_changed_at, d.updated_at) >= ? ${ownerSql}
+       GROUP BY reason ORDER BY count DESC, amount DESC LIMIT 12`,
+      currency,
+      pipeline,
+      since,
+      ...ownerArg,
+    );
+    const goals = this.computeGoalsProgress(currency, opts.owner_id ?? null, now);
     const won = Number(outcome.won ?? 0);
     const lost = Number(outcome.lost ?? 0);
     return {
@@ -2481,6 +2598,8 @@ export class WorkspaceDO extends DurableObject<Env> {
       win_rate: { won, lost, rate: won + lost ? won / (won + lost) : null, avg_won: outcome.avg_won, avg_cycle_days: outcome.avg_cycle_days },
       activity,
       open_deals: at_risk,
+      lost_reasons,
+      goals,
     };
   }
 
@@ -2575,9 +2694,23 @@ export class WorkspaceDO extends DurableObject<Env> {
     ws.close(code === 1005 || code === 1006 ? 1000 : code, reason);
   }
 
-  /** Disconnect a user (e.g. removed from the workspace). */
+  /** Disconnect a user (e.g. removed from the workspace) and revoke their private calendar feed. */
   async disconnectUser(userId: string): Promise<void> {
+    this.sql.exec(`DELETE FROM calendar_tokens WHERE user_id = ?`, userId);
     for (const ws of this.ctx.getWebSockets(`user:${userId}`)) ws.close(4403, "Access revoked");
+  }
+
+  /** Record a workspace-level security or administrative event in the audit trail. */
+  async logSecurityEvent(type: string, objectType: string, objectId: string | null, actorId: string | null, data: Values = {}): Promise<void> {
+    this.sql.exec(
+      `INSERT INTO events (type, object_type, object_id, actor_id, data, at, dispatched) VALUES (?, ?, ?, ?, ?, ?, 1)`,
+      type,
+      objectType,
+      objectId,
+      actorId,
+      JSON.stringify(data),
+      Date.now(),
+    );
   }
 
   private broadcast(event: ChangeEvent) {
@@ -3186,12 +3319,22 @@ export class WorkspaceDO extends DurableObject<Env> {
     );
   }
 
+  async attachmentUsage(): Promise<{ used_bytes: number; quota_bytes: number; count: number }> {
+    const row = this.sql.exec(`SELECT coalesce(sum(size_bytes), 0) AS used, count(*) AS cnt FROM attachments`).one();
+    return { used_bytes: Number(row.used ?? 0), quota_bytes: 250 * 1024 * 1024, count: Number(row.cnt ?? 0) };
+  }
+
   async addAttachment(
     input: { id: string; object_type: "people" | "companies" | "deals" | "records"; object_id: string; filename: string; content_type: string; size_bytes: number; r2_key: string },
     actor: Actor,
   ): Promise<Values> {
     const exists = this.sql.exec(`SELECT id FROM ${input.object_type} WHERE id = ? AND deleted_at IS NULL`, input.object_id).toArray()[0];
     if (!exists) throw new AppError("not_found", "Record not found");
+    const quota = 250 * 1024 * 1024;
+    const used = Number(this.sql.exec(`SELECT coalesce(sum(size_bytes), 0) AS used FROM attachments`).one().used ?? 0);
+    if (used + input.size_bytes > quota) {
+      throw new AppError("validation", "Workspace attachment storage limit (250 MB) reached. Delete older files first.");
+    }
     const now = Date.now();
     this.sql.exec(
       `INSERT INTO attachments (id, object_type, object_id, filename, content_type, size_bytes, r2_key, uploaded_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -3307,7 +3450,19 @@ export class WorkspaceDO extends DurableObject<Env> {
     return { id: row.id, name: row.name, heading: row.heading, description: row.description, submit_label: row.submit_label, success_message: row.success_message, fields: JSON.parse(row.fields as string) };
   }
 
-  async submitPublicLeadForm(tokenHash: string, values: Record<string, string>): Promise<{ person_id: string; company_id: string | null; deal_id: string | null; success_message: string }> {
+  async submitPublicLeadForm(
+    tokenHash: string,
+    values: Record<string, string>,
+  ): Promise<{
+    person_id: string;
+    company_id: string | null;
+    deal_id: string | null;
+    success_message: string;
+    notify_user_id: string | null;
+    form_name: string;
+    lead_name: string;
+    lead_email: string | null;
+  }> {
     const form = this.sql.exec(`SELECT * FROM lead_forms WHERE token_hash = ? AND enabled = 1`, tokenHash).toArray()[0];
     if (!form) throw new AppError("not_found", "Form not found");
     const fields = JSON.parse(form.fields as string) as { key: string; label: string; type: string; required?: boolean }[];
@@ -3448,7 +3603,17 @@ export class WorkspaceDO extends DurableObject<Env> {
 
     this.broadcast({ type: "change", object_type: "people", id: personId, op: "create", actor_id: null });
     if (dealId) this.broadcast({ type: "change", object_type: "deals", id: dealId, op: "create", actor_id: null });
-    return { person_id: personId, company_id: companyId, deal_id: dealId, success_message: (form.success_message as string) || "Thanks! We'll be in touch shortly." };
+    const notifyUserId = (form.owner_id as string | null) ?? (form.created_by as string | null) ?? null;
+    return {
+      person_id: personId,
+      company_id: companyId,
+      deal_id: dealId,
+      success_message: (form.success_message as string) || "Thanks! We'll be in touch shortly.",
+      notify_user_id: notifyUserId,
+      form_name: form.name as string,
+      lead_name: [firstName, lastName].filter(Boolean).join(" "),
+      lead_email: email,
+    };
   }
 
   // ---------------------------------------------------------------- private calendar feed (.ics)
@@ -3687,6 +3852,1023 @@ export class WorkspaceDO extends DurableObject<Env> {
     this.broadcast({ type: "change", object_type: "deals", id: "", op: "delete", actor_id: actor.id });
     return { removed };
   }
+
+  // ---------------------------------------------------------------- follow-up sequences
+
+  async listSequences(): Promise<Values[]> {
+    return this.rows(
+      `SELECT s.*, (SELECT count(*) FROM sequence_enrollments e WHERE e.sequence_id = s.id AND e.status = 'active') AS active_count
+       FROM sequences s ORDER BY s.created_at DESC`,
+    ).map((r) => ({
+      ...r,
+      steps: typeof r.steps === "string" ? JSON.parse(r.steps) : r.steps,
+      enabled: Boolean(r.enabled),
+      auto_send: Boolean(r.auto_send),
+      weekdays_only: Boolean(r.weekdays_only),
+    }));
+  }
+
+  async createSequence(input: z.infer<typeof sequenceInput>, actor: Actor): Promise<Values> {
+    const id = ulid();
+    const now = Date.now();
+    this.sql.exec(
+      `INSERT INTO sequences (id, name, steps, enabled, auto_send, weekdays_only, send_start_hour, send_end_hour, timezone, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      input.name,
+      JSON.stringify(input.steps),
+      input.enabled ? 1 : 0,
+      input.auto_send ? 1 : 0,
+      input.weekdays_only ? 1 : 0,
+      input.send_start_hour ?? 9,
+      input.send_end_hour ?? 17,
+      input.timezone ?? "UTC",
+      actor.id,
+      now,
+      now,
+    );
+    this.event("created", "sequences", id, actor.id, { name: input.name });
+    return {
+      id,
+      name: input.name,
+      steps: input.steps,
+      enabled: input.enabled,
+      auto_send: Boolean(input.auto_send),
+      weekdays_only: Boolean(input.weekdays_only),
+      send_start_hour: input.send_start_hour ?? 9,
+      send_end_hour: input.send_end_hour ?? 17,
+      timezone: input.timezone ?? "UTC",
+      active_count: 0,
+      created_by: actor.id,
+      created_at: now,
+      updated_at: now,
+    };
+  }
+
+  async updateSequence(id: string, patch: z.infer<typeof sequencePatch>): Promise<Values> {
+    const cur = this.sql.exec(`SELECT * FROM sequences WHERE id = ?`, id).toArray()[0];
+    if (!cur) throw new AppError("not_found", "Sequence not found");
+    const name = patch.name ?? (cur.name as string);
+    const steps = patch.steps ? JSON.stringify(patch.steps) : (cur.steps as string);
+    const enabled = patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : (cur.enabled as number);
+    const auto_send = patch.auto_send !== undefined ? (patch.auto_send ? 1 : 0) : (cur.auto_send as number);
+    const weekdays_only = patch.weekdays_only !== undefined ? (patch.weekdays_only ? 1 : 0) : (cur.weekdays_only as number);
+    const send_start_hour = patch.send_start_hour ?? (cur.send_start_hour as number);
+    const send_end_hour = patch.send_end_hour ?? (cur.send_end_hour as number);
+    const timezone = patch.timezone ?? (cur.timezone as string);
+    const now = Date.now();
+    this.sql.exec(
+      `UPDATE sequences SET name = ?, steps = ?, enabled = ?, auto_send = ?, weekdays_only = ?, send_start_hour = ?, send_end_hour = ?, timezone = ?, updated_at = ? WHERE id = ?`,
+      name,
+      steps,
+      enabled,
+      auto_send,
+      weekdays_only,
+      send_start_hour,
+      send_end_hour,
+      timezone,
+      now,
+      id,
+    );
+    return {
+      id,
+      name,
+      steps: JSON.parse(steps),
+      enabled: Boolean(enabled),
+      auto_send: Boolean(auto_send),
+      weekdays_only: Boolean(weekdays_only),
+      send_start_hour,
+      send_end_hour,
+      timezone,
+      updated_at: now,
+    };
+  }
+
+  async deleteSequence(id: string): Promise<void> {
+    const res = this.sql.exec(`DELETE FROM sequences WHERE id = ?`, id);
+    if (res.rowsWritten === 0) throw new AppError("not_found", "Sequence not found");
+  }
+
+  async listDueAutoEnrollments(now = Date.now()): Promise<Values[]> {
+    return this.rows(
+      `SELECT e.id AS enrollment_id, e.created_by, s.weekdays_only, s.send_start_hour, s.send_end_hour, s.timezone
+       FROM sequence_enrollments e
+       JOIN sequences s ON s.id = e.sequence_id
+       JOIN people p ON p.id = e.person_id
+       WHERE e.status = 'active'
+         AND s.enabled = 1
+         AND s.auto_send = 1
+         AND p.deleted_at IS NULL
+         AND p.email IS NOT NULL
+         AND e.next_run_at IS NOT NULL
+         AND e.next_run_at <= ?
+       ORDER BY e.next_run_at ASC
+       LIMIT 50`,
+      now,
+    ).map((r) => ({
+      enrollment_id: r.enrollment_id,
+      created_by: r.created_by,
+      weekdays_only: Boolean(r.weekdays_only),
+      send_start_hour: Number(r.send_start_hour ?? 9),
+      send_end_hour: Number(r.send_end_hour ?? 17),
+      timezone: String(r.timezone ?? "UTC"),
+    }));
+  }
+
+  async enrollInSequence(sequenceId: string, personId: string, actor: Actor): Promise<Values> {
+    const seq = this.sql.exec(`SELECT * FROM sequences WHERE id = ?`, sequenceId).toArray()[0];
+    if (!seq) throw new AppError("not_found", "Sequence not found");
+    if (!seq.enabled) throw new AppError("validation", "This sequence is paused");
+    const person = this.sql.exec(`SELECT id, email FROM people WHERE id = ? AND deleted_at IS NULL`, personId).toArray()[0];
+    if (!person) throw new AppError("not_found", "Person not found");
+    if (!person.email) throw new AppError("validation", "Add an email address to this person before enrolling in a sequence");
+    const dup = this.sql.exec(`SELECT id FROM sequence_enrollments WHERE sequence_id = ? AND person_id = ? AND status = 'active'`, sequenceId, personId).toArray()[0];
+    if (dup) throw new AppError("conflict", "This person is already active in that sequence");
+    const steps = JSON.parse(seq.steps as string) as { delay_days: number }[];
+    const now = Date.now();
+    const id = ulid();
+    const nextRun = steps.length ? now + (steps[0].delay_days ?? 0) * DAY : null;
+    this.sql.exec(
+      `INSERT INTO sequence_enrollments (id, sequence_id, person_id, current_step, next_run_at, status, created_by, created_at, updated_at) VALUES (?, ?, ?, 0, ?, 'active', ?, ?, ?)`,
+      id,
+      sequenceId,
+      personId,
+      nextRun,
+      actor.id,
+      now,
+      now,
+    );
+    this.event("sequence_enrolled", "people", personId, actor.id, { sequence_id: sequenceId, sequence_name: seq.name });
+    return { id, sequence_id: sequenceId, sequence_name: seq.name, person_id: personId, current_step: 0, total_steps: steps.length, next_run_at: nextRun, status: "active", created_at: now };
+  }
+
+  async listPersonEnrollments(personId: string): Promise<Values[]> {
+    return this.rows(
+      `SELECT e.*, s.name AS sequence_name, s.steps AS sequence_steps
+       FROM sequence_enrollments e JOIN sequences s ON s.id = e.sequence_id
+       WHERE e.person_id = ? ORDER BY e.created_at DESC`,
+      personId,
+    ).map((r) => {
+      const steps = typeof r.sequence_steps === "string" ? JSON.parse(r.sequence_steps) : [];
+      return {
+        id: r.id,
+        sequence_id: r.sequence_id,
+        sequence_name: r.sequence_name,
+        person_id: r.person_id,
+        current_step: r.current_step,
+        total_steps: Array.isArray(steps) ? steps.length : 0,
+        next_step: Array.isArray(steps) ? (steps[Number(r.current_step)] ?? null) : null,
+        next_run_at: r.next_run_at,
+        status: r.status,
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+      };
+    });
+  }
+
+  async updateEnrollmentStatus(enrollmentId: string, status: "active" | "paused"): Promise<Values> {
+    const row = this.sql.exec(`SELECT * FROM sequence_enrollments WHERE id = ?`, enrollmentId).toArray()[0];
+    if (!row) throw new AppError("not_found", "Enrollment not found");
+    if (row.status === "completed") throw new AppError("conflict", "Completed enrollments cannot be resumed");
+    const now = Date.now();
+    this.sql.exec(`UPDATE sequence_enrollments SET status = ?, updated_at = ? WHERE id = ?`, status, now, enrollmentId);
+    return { id: enrollmentId, status, updated_at: now };
+  }
+
+  async prepareNextSequenceStep(enrollmentId: string): Promise<{
+    enrollment_id: string;
+    sequence_name: string;
+    step_index: number;
+    total_steps: number;
+    step: { delay_days: number; subject: string; body: string };
+    person: { id: string; first_name: string; last_name: string | null; email: string; company_name: string | null };
+  }> {
+    const row = this.sql
+      .exec(
+        `SELECT e.*, s.name AS sequence_name, s.steps AS sequence_steps, p.first_name, p.last_name, p.email, c.name AS company_name
+         FROM sequence_enrollments e
+         JOIN sequences s ON s.id = e.sequence_id
+         JOIN people p ON p.id = e.person_id
+         LEFT JOIN companies c ON c.id = p.company_id
+         WHERE e.id = ? AND p.deleted_at IS NULL`,
+        enrollmentId,
+      )
+      .toArray()[0];
+    if (!row) throw new AppError("not_found", "Enrollment not found");
+    if (row.status !== "active") throw new AppError("conflict", `Enrollment is ${row.status}`);
+    if (!row.email) throw new AppError("validation", "Person has no email address");
+    const steps = JSON.parse(row.sequence_steps as string) as { delay_days: number; subject: string; body: string }[];
+    const idx = Number(row.current_step);
+    if (idx >= steps.length) throw new AppError("conflict", "All steps have already been sent");
+    return {
+      enrollment_id: enrollmentId,
+      sequence_name: row.sequence_name as string,
+      step_index: idx,
+      total_steps: steps.length,
+      step: steps[idx],
+      person: {
+        id: row.person_id as string,
+        first_name: row.first_name as string,
+        last_name: (row.last_name as string | null) ?? null,
+        email: row.email as string,
+        company_name: (row.company_name as string | null) ?? null,
+      },
+    };
+  }
+
+  async advanceEnrollmentStep(enrollmentId: string): Promise<{ current_step: number; status: string; next_run_at: number | null }> {
+    const row = this.sql
+      .exec(`SELECT e.*, s.steps AS sequence_steps FROM sequence_enrollments e JOIN sequences s ON s.id = e.sequence_id WHERE e.id = ?`, enrollmentId)
+      .toArray()[0];
+    if (!row) throw new AppError("not_found", "Enrollment not found");
+    const steps = JSON.parse(row.sequence_steps as string) as { delay_days: number }[];
+    const nextIdx = Number(row.current_step) + 1;
+    const now = Date.now();
+    const completed = nextIdx >= steps.length;
+    const status = completed ? "completed" : "active";
+    const nextRun = completed ? null : now + (steps[nextIdx]?.delay_days ?? 1) * DAY;
+    this.sql.exec(
+      `UPDATE sequence_enrollments SET current_step = ?, status = ?, next_run_at = ?, updated_at = ? WHERE id = ?`,
+      nextIdx,
+      status,
+      nextRun,
+      now,
+      enrollmentId,
+    );
+    return { current_step: nextIdx, status, next_run_at: nextRun };
+  }
+
+  // ---------------------------------------------------------------- pipeline & stage editor
+
+  async updatePipeline(id: string, input: z.infer<typeof pipelineUpdateInput>, actor: Actor): Promise<Values> {
+    this.ctx.storage.transactionSync(() => {
+      const existing = this.sql.exec(`SELECT * FROM pipelines WHERE id = ?`, id).toArray()[0];
+      if (!existing) throw new AppError("not_found", "Pipeline not found");
+      if (input.name) {
+        this.sql.exec(`UPDATE pipelines SET name = ? WHERE id = ?`, input.name, id);
+      }
+
+      const stages = input.stages;
+      if (stages) {
+        const curStages = this.sql.exec(`SELECT * FROM stages WHERE pipeline_id = ?`, id).toArray();
+        const curIds = new Set(curStages.map((s) => s.id as string));
+        const keepIds = new Set(stages.map((s) => s.id).filter((x): x is string => Boolean(x) && curIds.has(x!)));
+
+        for (const s of curStages) {
+          const sid = s.id as string;
+          if (!keepIds.has(sid)) {
+            const cnt = Number(this.sql.exec(`SELECT count(*) AS n FROM deals WHERE stage_id = ? AND deleted_at IS NULL`, sid).one().n);
+            if (cnt > 0) {
+              throw new AppError("conflict", `Cannot delete stage "${s.name}" while ${cnt} deal${cnt === 1 ? "" : "s"} are in it. Move them first.`);
+            }
+            const totalRefs = Number(this.sql.exec(`SELECT count(*) AS n FROM deals WHERE stage_id = ?`, sid).one().n);
+            if (totalRefs === 0) {
+              this.sql.exec(`DELETE FROM stages WHERE id = ?`, sid);
+            }
+          }
+        }
+
+        stages.forEach((st, idx) => {
+          const rotting = st.kind === "open" ? (st.rotting_days ?? 14) : 0;
+          if (st.id && curIds.has(st.id)) {
+            this.sql.exec(
+              `UPDATE stages SET name = ?, position = ?, probability = ?, kind = ?, rotting_days = ? WHERE id = ?`,
+              st.name,
+              idx,
+              st.probability,
+              st.kind,
+              rotting,
+              st.id,
+            );
+          } else {
+            this.sql.exec(
+              `INSERT INTO stages (id, pipeline_id, name, position, probability, kind, rotting_days) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+              ulid(),
+              id,
+              st.name,
+              idx,
+              st.probability,
+              st.kind,
+              rotting,
+            );
+          }
+        });
+      }
+
+      this.event("updated", "pipelines", id, actor.id, { name: input.name ?? existing.name, stages: stages?.length ?? null });
+    });
+    this.broadcast({ type: "change", object_type: "pipelines", id, op: "update", actor_id: actor.id });
+    const all = await this.pipelines();
+    return all.find((p) => p.id === id) ?? all[0];
+  }
+
+  // ---------------------------------------------------------------- revenue goals
+
+  async listGoals(): Promise<Values[]> {
+    return this.rows(`SELECT * FROM revenue_goals ORDER BY period DESC, owner_id IS NOT NULL ASC`);
+  }
+
+  async upsertGoal(input: z.infer<typeof revenueGoalInput>, actor: Actor): Promise<Values> {
+    const ownerId = input.owner_id ?? null;
+    const now = Date.now();
+    const existing = ownerId
+      ? this.sql.exec(`SELECT id FROM revenue_goals WHERE period = ? AND owner_id = ? AND currency = ?`, input.period, ownerId, input.currency).toArray()[0]
+      : this.sql.exec(`SELECT id FROM revenue_goals WHERE period = ? AND owner_id IS NULL AND currency = ?`, input.period, input.currency).toArray()[0];
+    let id: string;
+    if (existing) {
+      id = existing.id as string;
+      this.sql.exec(`UPDATE revenue_goals SET target_minor = ?, updated_at = ? WHERE id = ?`, input.target_minor, now, id);
+    } else {
+      id = ulid();
+      this.sql.exec(
+        `INSERT INTO revenue_goals (id, period, owner_id, currency, target_minor, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        id,
+        input.period,
+        ownerId,
+        input.currency,
+        input.target_minor,
+        actor.id,
+        now,
+        now,
+      );
+    }
+    this.event("updated", "revenue_goals", id, actor.id, { period: input.period, target_minor: input.target_minor });
+    this.dashboardCache.clear();
+    return this.sql.exec(`SELECT * FROM revenue_goals WHERE id = ?`, id).one();
+  }
+
+  async deleteGoal(id: string): Promise<void> {
+    const res = this.sql.exec(`DELETE FROM revenue_goals WHERE id = ?`, id);
+    if (res.rowsWritten === 0) throw new AppError("not_found", "Goal not found");
+    this.dashboardCache.clear();
+  }
+
+  private computeGoalsProgress(currency: string, ownerId: string | null, now: number): Values[] {
+    const d = new Date(now);
+    const y = d.getUTCFullYear();
+    const m = d.getUTCMonth(); // 0-11
+    const monthPeriod = `${y}-${String(m + 1).padStart(2, "0")}`;
+    const q = Math.floor(m / 3) + 1;
+    const quarterPeriod = `${y}-Q${q}`;
+
+    const rows = ownerId
+      ? this.rows(
+          `SELECT * FROM revenue_goals WHERE currency = ? AND period IN (?, ?) AND (owner_id = ? OR owner_id IS NULL) ORDER BY period ASC, owner_id IS NOT NULL DESC`,
+          currency,
+          monthPeriod,
+          quarterPeriod,
+          ownerId,
+        )
+      : this.rows(
+          `SELECT * FROM revenue_goals WHERE currency = ? AND period IN (?, ?) ORDER BY period ASC, owner_id IS NOT NULL ASC`,
+          currency,
+          monthPeriod,
+          quarterPeriod,
+        );
+
+    return rows.map((g) => {
+      const period = String(g.period);
+      let startMs: number;
+      let endMs: number;
+      let startIso: string;
+      let endIso: string;
+      if (period.includes("-Q")) {
+        const [py, pq] = period.split("-Q").map(Number);
+        const startMonth = (pq - 1) * 3;
+        startMs = Date.UTC(py, startMonth, 1);
+        endMs = Date.UTC(py, startMonth + 3, 1);
+        startIso = new Date(startMs).toISOString().slice(0, 10);
+        endIso = new Date(endMs - 1).toISOString().slice(0, 10);
+      } else {
+        const [py, pm] = period.split("-").map(Number);
+        startMs = Date.UTC(py, pm - 1, 1);
+        endMs = Date.UTC(py, pm, 1);
+        startIso = new Date(startMs).toISOString().slice(0, 10);
+        endIso = new Date(endMs - 1).toISOString().slice(0, 10);
+      }
+      const gOwner = (g.owner_id as string | null) ?? null;
+      const oSql = gOwner ? "AND d.owner_id = ?" : "";
+      const oArg = gOwner ? [gOwner] : [];
+      const wonMinor = Number(
+        this.sql
+          .exec(
+            `SELECT coalesce(sum(d.amount_minor), 0) AS total FROM deals d JOIN stages s ON s.id = d.stage_id
+             WHERE d.deleted_at IS NULL AND s.kind = 'won' AND d.currency = ? AND coalesce(d.closed_at, d.stage_changed_at, d.updated_at) >= ? AND coalesce(d.closed_at, d.stage_changed_at, d.updated_at) < ? ${oSql}`,
+            currency,
+            startMs,
+            endMs,
+            ...oArg,
+          )
+          .one().total ?? 0,
+      );
+      const weightedOpen = Number(
+        this.sql
+          .exec(
+            `SELECT coalesce(sum(d.amount_minor * s.probability / 100.0), 0) AS total FROM deals d JOIN stages s ON s.id = d.stage_id
+             WHERE d.deleted_at IS NULL AND s.kind = 'open' AND d.currency = ? AND d.close_date BETWEEN ? AND ? ${oSql}`,
+            currency,
+            startIso,
+            endIso,
+            ...oArg,
+          )
+          .one().total ?? 0,
+      );
+      return {
+        ...g,
+        won_minor: wonMinor,
+        weighted_open_minor: Math.round(weightedOpen),
+      };
+    });
+  }
+
+  // ---------------------------------------------------------------- global tags
+
+  private tagsForRecords(type: "people" | "companies" | "deals", ids: string[]): Map<string, Values[]> {
+    const out = new Map<string, Values[]>();
+    if (!ids.length) return out;
+    const ph = ids.map(() => "?").join(",");
+    const rows = this.rows(
+      `SELECT rt.object_id, tg.id, tg.name, tg.color
+       FROM record_tags rt JOIN tags tg ON tg.id = rt.tag_id
+       WHERE rt.object_type = ? AND rt.object_id IN (${ph})
+       ORDER BY lower(tg.name) ASC`,
+      type,
+      ...ids,
+    );
+    for (const r of rows) {
+      const oid = r.object_id as string;
+      const arr = out.get(oid) ?? [];
+      arr.push({ id: r.id, name: r.name, color: r.color });
+      out.set(oid, arr);
+    }
+    return out;
+  }
+
+  async listTags(): Promise<Values[]> {
+    return this.rows(
+      `SELECT t.*, (SELECT count(*) FROM record_tags rt WHERE rt.tag_id = t.id) AS usage_count
+       FROM tags t ORDER BY lower(t.name) ASC`,
+    );
+  }
+
+  async createTag(input: z.infer<typeof tagInput>): Promise<Values> {
+    const existing = this.sql.exec(`SELECT * FROM tags WHERE lower(name) = lower(?)`, input.name).toArray()[0];
+    if (existing) throw new AppError("conflict", `Tag "${input.name}" already exists`);
+    const id = ulid();
+    const now = Date.now();
+    this.sql.exec(`INSERT INTO tags (id, name, color, created_at) VALUES (?, ?, ?, ?)`, id, input.name, input.color, now);
+    this.broadcast({ type: "change", object_type: "tags", id, op: "create", actor_id: null });
+    return { id, name: input.name, color: input.color, usage_count: 0, created_at: now };
+  }
+
+  async deleteTag(id: string): Promise<void> {
+    const res = this.sql.exec(`DELETE FROM tags WHERE id = ?`, id);
+    if (res.rowsWritten === 0) throw new AppError("not_found", "Tag not found");
+    this.broadcast({ type: "change", object_type: "tags", id, op: "delete", actor_id: null });
+  }
+
+  async setRecordTags(type: "people" | "companies" | "deals", recordId: string, tagIds: string[], actor: Actor): Promise<Values[]> {
+    const exists = this.sql.exec(`SELECT id FROM ${type} WHERE id = ? AND deleted_at IS NULL`, recordId).toArray()[0];
+    if (!exists) throw new AppError("not_found", "Record not found");
+    const uniqueIds = [...new Set(tagIds)];
+    const now = Date.now();
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec(`DELETE FROM record_tags WHERE object_type = ? AND object_id = ?`, type, recordId);
+      for (const tid of uniqueIds) {
+        const tg = this.sql.exec(`SELECT id FROM tags WHERE id = ?`, tid).toArray()[0];
+        if (!tg) continue;
+        this.sql.exec(
+          `INSERT OR IGNORE INTO record_tags (object_type, object_id, tag_id, created_at) VALUES (?, ?, ?, ?)`,
+          type,
+          recordId,
+          tid,
+          now,
+        );
+      }
+    });
+    this.broadcast({ type: "change", object_type: type, id: recordId, op: "update", actor_id: actor.id });
+    return this.tagsForRecords(type, [recordId]).get(recordId) ?? [];
+  }
+
+  async bulkTag(type: ObjectType, ids: string[], tagId: string, mode: "add" | "remove", actor: Actor): Promise<{ updated: number; failed: number }> {
+    if (type !== "people" && type !== "companies" && type !== "deals") {
+      throw new AppError("validation", "Tags are supported on people, companies, and deals");
+    }
+    const tg = this.sql.exec(`SELECT id FROM tags WHERE id = ?`, tagId).toArray()[0];
+    if (!tg) throw new AppError("not_found", "Tag not found");
+    const now = Date.now();
+    let updated = 0;
+    this.ctx.storage.transactionSync(() => {
+      for (const id of ids) {
+        if (mode === "add") {
+          const exists = this.sql.exec(`SELECT id FROM ${type} WHERE id = ? AND deleted_at IS NULL`, id).toArray()[0];
+          if (!exists) continue;
+          this.sql.exec(
+            `INSERT OR IGNORE INTO record_tags (object_type, object_id, tag_id, created_at) VALUES (?, ?, ?, ?)`,
+            type,
+            id,
+            tagId,
+            now,
+          );
+          updated++;
+        } else {
+          this.sql.exec(`DELETE FROM record_tags WHERE object_type = ? AND object_id = ? AND tag_id = ?`, type, id, tagId);
+          updated++;
+        }
+      }
+    });
+    this.broadcast({ type: "change", object_type: type, id: null, op: "update", actor_id: actor.id });
+    return { updated, failed: ids.length - updated };
+  }
+
+  // ---------------------------------------------------------------- in-app notifications
+
+  async createNotification(input: { user_id: string; type: string; title: string; body?: string; link?: string | null }): Promise<Values> {
+    const id = ulid();
+    const now = Date.now();
+    this.sql.exec(
+      `INSERT INTO notifications (id, user_id, type, title, body, link, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      input.user_id,
+      input.type,
+      input.title.slice(0, 200),
+      (input.body ?? "").slice(0, 500),
+      input.link ?? null,
+      now,
+    );
+    this.broadcast({ type: "change", object_type: "notifications", id, op: "create", actor_id: null });
+    return { id, ...input, read_at: null, created_at: now };
+  }
+
+  async listNotifications(userId: string, limit = 30): Promise<{ items: Values[]; unread_count: number }> {
+    const items = this.rows(
+      `SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT ?`,
+      userId,
+      Math.min(Math.max(limit, 1), 100),
+    );
+    const unread_count = Number(
+      this.sql.exec(`SELECT count(*) AS n FROM notifications WHERE user_id = ? AND read_at IS NULL`, userId).one().n,
+    );
+    return { items, unread_count };
+  }
+
+  async markNotificationRead(userId: string, id?: string): Promise<void> {
+    const now = Date.now();
+    if (id) {
+      this.sql.exec(`UPDATE notifications SET read_at = ? WHERE id = ? AND user_id = ? AND read_at IS NULL`, now, id, userId);
+    } else {
+      this.sql.exec(`UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL`, now, userId);
+    }
+    this.broadcast({ type: "change", object_type: "notifications", id: id ?? null, op: "update", actor_id: userId });
+  }
+
+  // ---------------------------------------------------------------- meeting booking links
+
+  async listBookingLinks(): Promise<Values[]> {
+    return this.rows(`SELECT * FROM booking_links ORDER BY created_at DESC`).map((r) => ({
+      id: r.id,
+      name: r.name,
+      host_user_id: r.user_id,
+      title: r.title,
+      description: r.description,
+      duration_min: r.duration_min,
+      days_of_week: typeof r.days_of_week === "string" ? JSON.parse(r.days_of_week) : r.days_of_week,
+      start_hour: r.start_hour,
+      end_hour: r.end_hour,
+      timezone: r.timezone,
+      location: r.location,
+      create_deal: Boolean(r.create_deal),
+      enabled: Boolean(r.enabled),
+      bookings_count: r.bookings_count,
+      created_at: r.created_at,
+      updated_at: r.updated_at,
+    }));
+  }
+
+  async createBookingLink(userId: string, input: z.infer<typeof bookingLinkInput>): Promise<{ link: Values; token: string }> {
+    const id = ulid();
+    const token = randomToken(24);
+    const hash = await sha256(token);
+    const preview = token.slice(0, 6);
+    const name = (input.name?.trim() || input.title).slice(0, 100);
+    const now = Date.now();
+    this.sql.exec(
+      `INSERT INTO booking_links (id, user_id, name, token_hash, token_preview, title, description, duration_min, days_of_week, start_hour, end_hour, timezone, location, create_deal, enabled, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      userId,
+      name,
+      hash,
+      preview,
+      input.title,
+      input.description ?? "",
+      input.duration_min ?? 30,
+      JSON.stringify(input.days_of_week ?? [1, 2, 3, 4, 5]),
+      input.start_hour ?? 9,
+      input.end_hour ?? 17,
+      input.timezone ?? "UTC",
+      input.location ?? "Video call",
+      input.create_deal ? 1 : 0,
+      input.enabled ? 1 : 0,
+      now,
+      now,
+    );
+    const link = {
+      id,
+      name,
+      host_user_id: userId,
+      title: input.title,
+      description: input.description ?? "",
+      duration_min: input.duration_min ?? 30,
+      days_of_week: input.days_of_week ?? [1, 2, 3, 4, 5],
+      start_hour: input.start_hour ?? 9,
+      end_hour: input.end_hour ?? 17,
+      timezone: input.timezone ?? "UTC",
+      location: input.location ?? "Video call",
+      create_deal: Boolean(input.create_deal),
+      enabled: Boolean(input.enabled),
+      bookings_count: 0,
+      created_at: now,
+      updated_at: now,
+    };
+    return { link, token };
+  }
+
+  async updateBookingLink(id: string, patch: z.infer<typeof bookingLinkPatch>): Promise<Values> {
+    const cur = this.sql.exec(`SELECT * FROM booking_links WHERE id = ?`, id).toArray()[0];
+    if (!cur) throw new AppError("not_found", "Booking link not found");
+    const now = Date.now();
+    const name = (patch.name?.trim() || (cur.name as string)).slice(0, 100);
+    const title = patch.title ?? (cur.title as string);
+    const description = patch.description ?? (cur.description as string);
+    const duration_min = patch.duration_min ?? (cur.duration_min as number);
+    const days_of_week = patch.days_of_week ? JSON.stringify(patch.days_of_week) : (cur.days_of_week as string);
+    const start_hour = patch.start_hour ?? (cur.start_hour as number);
+    const end_hour = patch.end_hour ?? (cur.end_hour as number);
+    const timezone = patch.timezone ?? (cur.timezone as string);
+    const location = patch.location ?? (cur.location as string);
+    const create_deal = patch.create_deal !== undefined ? (patch.create_deal ? 1 : 0) : (cur.create_deal as number);
+    const enabled = patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : (cur.enabled as number);
+    this.sql.exec(
+      `UPDATE booking_links SET name = ?, title = ?, description = ?, duration_min = ?, days_of_week = ?, start_hour = ?, end_hour = ?, timezone = ?, location = ?, create_deal = ?, enabled = ?, updated_at = ? WHERE id = ?`,
+      name,
+      title,
+      description,
+      duration_min,
+      days_of_week,
+      start_hour,
+      end_hour,
+      timezone,
+      location,
+      create_deal,
+      enabled,
+      now,
+      id,
+    );
+    return {
+      id,
+      name,
+      host_user_id: cur.user_id,
+      title,
+      description,
+      duration_min,
+      days_of_week: JSON.parse(days_of_week),
+      start_hour,
+      end_hour,
+      timezone,
+      location,
+      create_deal: Boolean(create_deal),
+      enabled: Boolean(enabled),
+      bookings_count: cur.bookings_count,
+      updated_at: now,
+    };
+  }
+
+  async deleteBookingLink(id: string): Promise<void> {
+    const res = this.sql.exec(`DELETE FROM booking_links WHERE id = ?`, id);
+    if (res.rowsWritten === 0) throw new AppError("not_found", "Booking link not found");
+  }
+
+  async getPublicBookingLink(tokenHash: string, now = Date.now()): Promise<{ link: Values; busy: { start_at: number; end_at: number }[] } | null> {
+    const row = this.sql.exec(`SELECT * FROM booking_links WHERE token_hash = ? AND enabled = 1`, tokenHash).toArray()[0];
+    if (!row) return null;
+    const busy = this.rows(
+      `SELECT start_at, end_at FROM bookings WHERE host_user_id = ? AND end_at > ? AND start_at < ? ORDER BY start_at ASC`,
+      row.user_id,
+      now,
+      now + 15 * DAY,
+    ).map((b) => ({ start_at: Number(b.start_at), end_at: Number(b.end_at) }));
+    return {
+      link: {
+        id: row.id,
+        host_user_id: row.user_id,
+        title: row.title,
+        description: row.description,
+        duration_min: row.duration_min,
+        days_of_week: JSON.parse(row.days_of_week as string),
+        start_hour: row.start_hour,
+        end_hour: row.end_hour,
+        timezone: row.timezone,
+        location: row.location,
+      },
+      busy,
+    };
+  }
+
+  async submitBooking(
+    tokenHash: string,
+    input: z.infer<typeof publicBookingSubmitInput>,
+  ): Promise<{ booking: Values; link: Values; person_id: string; deal_id: string | null; host_user_id: string }> {
+    const row = this.sql.exec(`SELECT * FROM booking_links WHERE token_hash = ? AND enabled = 1`, tokenHash).toArray()[0];
+    if (!row) throw new AppError("not_found", "Booking link not found");
+
+    const now = Date.now();
+    const durationMs = Number(row.duration_min) * 60_000;
+    const startAt = input.start_at;
+    const endAt = startAt + durationMs;
+    if (startAt < now - 60_000 || startAt > now + 31 * DAY) {
+      throw new AppError("validation", "Choose an upcoming time slot within the next 30 days");
+    }
+
+    const hostUserId = row.user_id as string;
+    const email = input.email.trim().toLowerCase();
+    const guestName = input.name.trim();
+    const [firstName, lastName] = splitName(guestName, email);
+    const companyName = input.company?.trim() || null;
+
+    let personId = "";
+    let companyId: string | null = null;
+    let dealId: string | null = null;
+    const bookingId = ulid();
+
+    this.ctx.storage.transactionSync(() => {
+      const conflict = this.sql
+        .exec(`SELECT id FROM bookings WHERE host_user_id = ? AND start_at < ? AND end_at > ? LIMIT 1`, hostUserId, endAt, startAt)
+        .toArray()[0];
+      if (conflict) throw new AppError("conflict", "That time slot was just booked. Please pick another time.");
+
+      const domain = !FREEMAIL.has(email.split("@")[1] ?? "") ? email.split("@")[1] : null;
+      if (domain) {
+        const co = this.sql.exec(`SELECT id FROM companies WHERE domain = ? AND deleted_at IS NULL`, domain).toArray()[0];
+        if (co) companyId = co.id as string;
+      }
+      if (!companyId && companyName) {
+        const co = this.sql.exec(`SELECT id FROM companies WHERE lower(name) = lower(?) AND deleted_at IS NULL`, companyName).toArray()[0];
+        if (co) companyId = co.id as string;
+      }
+      if (!companyId && (companyName || domain)) {
+        companyId = ulid();
+        const coName = companyName || domain!;
+        this.sql.exec(
+          `INSERT INTO companies (id, name, domain, owner_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`,
+          companyId,
+          coName,
+          domain,
+          hostUserId,
+          now,
+          now,
+        );
+        this.index("companies", companyId);
+        this.event("created", "companies", companyId, null, { name: coName, source: "booking" });
+      }
+
+      const existingPerson = this.sql.exec(`SELECT id, company_id FROM people WHERE email = ? AND deleted_at IS NULL`, email).toArray()[0];
+      if (existingPerson) {
+        personId = existingPerson.id as string;
+        if (!companyId && existingPerson.company_id) companyId = existingPerson.company_id as string;
+      } else {
+        personId = ulid();
+        this.sql.exec(
+          `INSERT INTO people (id, first_name, last_name, email, company_id, owner_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          personId,
+          firstName,
+          lastName,
+          email,
+          companyId,
+          hostUserId,
+          now,
+          now,
+        );
+        this.index("people", personId);
+        this.event("created", "people", personId, null, { first_name: firstName, email, source: "booking" });
+      }
+
+      if (row.create_deal) {
+        const pipelineId = this.sql.exec(`SELECT id FROM pipelines ORDER BY position LIMIT 1`).toArray()[0]?.id as string | undefined;
+        const stageId = pipelineId
+          ? (this.sql.exec(`SELECT id FROM stages WHERE pipeline_id = ? ORDER BY position LIMIT 1`, pipelineId).toArray()[0]?.id as string | undefined)
+          : undefined;
+        if (pipelineId && stageId) {
+          dealId = ulid();
+          const dealName = `${companyName ?? guestName} — ${row.title}`.slice(0, 200);
+          this.sql.exec(
+            `INSERT INTO deals (id, name, pipeline_id, stage_id, company_id, person_id, owner_id, stage_changed_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            dealId,
+            dealName,
+            pipelineId,
+            stageId,
+            companyId,
+            personId,
+            hostUserId,
+            now,
+            now,
+            now,
+          );
+          this.index("deals", dealId);
+          this.event("created", "deals", dealId, null, { name: dealName, source: "booking" });
+        }
+      }
+
+      this.sql.exec(
+        `INSERT INTO bookings (id, link_id, host_user_id, person_id, deal_id, guest_name, guest_email, start_at, end_at, notes, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        bookingId,
+        row.id,
+        hostUserId,
+        personId,
+        dealId,
+        guestName,
+        email,
+        startAt,
+        endAt,
+        input.notes ?? "",
+        now,
+      );
+      this.sql.exec(`UPDATE booking_links SET bookings_count = bookings_count + 1, updated_at = ? WHERE id = ?`, now, row.id);
+
+      const links: [string, string][] = [["people", personId]];
+      if (companyId) links.push(["companies", companyId]);
+      if (dealId) links.push(["deals", dealId]);
+      const bodyParts = [
+        `Meeting booked via "${row.title}" (${row.duration_min} min · ${row.location})`,
+        `When: ${new Date(startAt).toUTCString()}`,
+        `Guest: ${guestName} <${email}>`,
+        input.notes ? `Notes: ${input.notes}` : "",
+      ].filter(Boolean);
+      this.insertActivity(
+        {
+          type: "meeting",
+          subject: `${row.title} with ${guestName}`,
+          body: bodyParts.join("\n"),
+          direction: "inbound",
+          occurred_at: startAt,
+          actor_id: hostUserId,
+          source: "booking",
+          metadata: { booking_id: bookingId, start_at: startAt, end_at: endAt, location: row.location },
+        },
+        links,
+      );
+    });
+
+    const wid = this.workspaceId();
+    await this.createNotification({
+      user_id: hostUserId,
+      type: "booking_created",
+      title: `New meeting: ${guestName}`,
+      body: `${row.title} on ${new Date(startAt).toUTCString()}`,
+      link: wid ? `/w/${wid}/people/${personId}` : null,
+    });
+    this.broadcast({ type: "change", object_type: "people", id: personId, op: "create", actor_id: null });
+    if (dealId) this.broadcast({ type: "change", object_type: "deals", id: dealId, op: "create", actor_id: null });
+
+    return {
+      booking: {
+        id: bookingId,
+        guest_name: guestName,
+        guest_email: email,
+        start_at: startAt,
+        end_at: endAt,
+        notes: input.notes ?? "",
+      },
+      link: {
+        id: row.id,
+        title: row.title,
+        duration_min: row.duration_min,
+        location: row.location,
+        timezone: row.timezone,
+      },
+      person_id: personId,
+      deal_id: dealId,
+      host_user_id: hostUserId,
+    };
+  }
+
+  // ---------------------------------------------------------------- Slack & Teams chat alerts
+
+  async listChatAlerts(): Promise<Values[]> {
+    return this.rows(`SELECT * FROM chat_alerts ORDER BY created_at DESC`).map((r) => ({
+      ...r,
+      events: typeof r.events === "string" ? JSON.parse(r.events) : r.events,
+      enabled: Boolean(r.enabled),
+    }));
+  }
+
+  async createChatAlert(input: z.infer<typeof chatAlertInput>, actor: Actor): Promise<Values> {
+    const id = ulid();
+    const now = Date.now();
+    this.sql.exec(
+      `INSERT INTO chat_alerts (id, name, provider, url, events, enabled, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      input.name,
+      input.provider,
+      input.url,
+      JSON.stringify(input.events),
+      input.enabled ? 1 : 0,
+      actor.id,
+      now,
+      now,
+    );
+    return {
+      id,
+      name: input.name,
+      provider: input.provider,
+      url: input.url,
+      events: input.events,
+      enabled: Boolean(input.enabled),
+      last_status: null,
+      last_at: null,
+      created_by: actor.id,
+      created_at: now,
+      updated_at: now,
+    };
+  }
+
+  async updateChatAlert(id: string, patch: z.infer<typeof chatAlertPatch>): Promise<Values> {
+    const cur = this.sql.exec(`SELECT * FROM chat_alerts WHERE id = ?`, id).toArray()[0];
+    if (!cur) throw new AppError("not_found", "Alert not found");
+    const name = patch.name ?? (cur.name as string);
+    const provider = patch.provider ?? (cur.provider as string);
+    const url = patch.url ?? (cur.url as string);
+    const events = patch.events ? JSON.stringify(patch.events) : (cur.events as string);
+    const enabled = patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : (cur.enabled as number);
+    const now = Date.now();
+    this.sql.exec(
+      `UPDATE chat_alerts SET name = ?, provider = ?, url = ?, events = ?, enabled = ?, updated_at = ? WHERE id = ?`,
+      name,
+      provider,
+      url,
+      events,
+      enabled,
+      now,
+      id,
+    );
+    return { id, name, provider, url, events: JSON.parse(events), enabled: Boolean(enabled), last_status: cur.last_status, last_at: cur.last_at, updated_at: now };
+  }
+
+  async deleteChatAlert(id: string): Promise<void> {
+    const res = this.sql.exec(`DELETE FROM chat_alerts WHERE id = ?`, id);
+    if (res.rowsWritten === 0) throw new AppError("not_found", "Alert not found");
+  }
+
+  async matchingChatAlerts(event: ChatAlertEvent): Promise<{ id: string; provider: "slack" | "teams"; url: string }[]> {
+    return this.rows(`SELECT id, provider, url, events FROM chat_alerts WHERE enabled = 1`)
+      .filter((r) => Array.isArray(r.events) && (r.events as string[]).includes(event))
+      .map((r) => ({ id: r.id as string, provider: r.provider as "slack" | "teams", url: r.url as string }));
+  }
+
+  async recordChatAlertResult(id: string, status: number): Promise<void> {
+    this.sql.exec(`UPDATE chat_alerts SET last_status = ?, last_at = ? WHERE id = ?`, status, Date.now(), id);
+  }
+
+  // ---------------------------------------------------------------- workspace onboarding checklist
+
+  async onboardingStatus(): Promise<Values> {
+    const dismissed = this.sql.exec(`SELECT value FROM meta WHERE key = 'onboarding_dismissed'`).toArray()[0]?.value === "1";
+    const contacts = Number(this.sql.exec(`SELECT count(*) AS n FROM people WHERE deleted_at IS NULL`).one().n);
+    const deals = Number(this.sql.exec(`SELECT count(*) AS n FROM deals WHERE deleted_at IS NULL`).one().n);
+    const formsOrQuotes =
+      Number(this.sql.exec(`SELECT count(*) AS n FROM lead_forms`).one().n) +
+      Number(this.sql.exec(`SELECT count(*) AS n FROM quotes WHERE deleted_at IS NULL`).one().n) +
+      Number(this.sql.exec(`SELECT count(*) AS n FROM booking_links`).one().n);
+    const automationsOrExtras =
+      Number(this.sql.exec(`SELECT count(*) AS n FROM automations`).one().n) +
+      Number(this.sql.exec(`SELECT count(*) AS n FROM sequences`).one().n) +
+      Number(this.sql.exec(`SELECT count(*) AS n FROM chat_alerts`).one().n) +
+      Number(this.sql.exec(`SELECT count(*) AS n FROM tags`).one().n);
+    const captureReplies = this.sql.exec(`SELECT value FROM meta WHERE key = 'capture_replies'`).toArray()[0]?.value === "1";
+    return {
+      dismissed,
+      has_contacts: contacts > 0,
+      has_deals: deals > 0,
+      has_forms_or_quotes: formsOrQuotes > 0,
+      has_automation: automationsOrExtras > 0,
+      capture_replies: captureReplies,
+    };
+  }
+
+  async dismissOnboarding(): Promise<{ dismissed: boolean }> {
+    this.sql.exec(`INSERT OR REPLACE INTO meta (key, value) VALUES ('onboarding_dismissed', '1')`);
+    return { dismissed: true };
+  }
+}
+
+function nextRecurrenceTime(baseMs: number, recurrence: string): number {
+  const d = new Date(baseMs);
+  if (recurrence === "daily") d.setUTCDate(d.getUTCDate() + 1);
+  else if (recurrence === "weekly") d.setUTCDate(d.getUTCDate() + 7);
+  else if (recurrence === "biweekly") d.setUTCDate(d.getUTCDate() + 14);
+  else if (recurrence === "monthly") d.setUTCMonth(d.getUTCMonth() + 1);
+  return d.getTime();
 }
 
 // ------------------------------------------------------------------ helpers

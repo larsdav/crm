@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { z } from "zod";
-import { publicQuoteDecisionInput } from "../../shared/extras";
+import { publicBookingSubmitInput, publicQuoteDecisionInput } from "../../shared/extras";
+import { dispatchChatAlerts } from "../lib/chat-alerts";
 import { type AppEnv, type Ctx, clientIp, jsonBody, parse, workspaceStub } from "../lib/context";
 import { AppError } from "../lib/errors";
 import { buildIcsFeed, type CalendarEvent } from "../lib/ics";
@@ -34,14 +35,24 @@ function validToken(token: string | undefined): string {
   return token;
 }
 
+async function throttleMiss(c: Ctx): Promise<never> {
+  const ip = clientIp(c);
+  if (ip) await c.env.RL_AUTH.limit({ key: `pub404:${ip}` });
+  throw new AppError("not_found", "Not found");
+}
+
 // ------------------------------------------------------------------ public shareable quotes
 
 publicRoutes.get("/quotes/:wid/:token", async (c) => {
   const ws = await resolveWorkspace(c, c.req.param("wid"));
   const hash = await sha256(validToken(c.req.param("token")));
   const quote = await workspaceStub(c.env, ws.id).getPublicQuote(hash);
-  if (!quote) throw new AppError("not_found", "Quote link not found or disabled");
-  return c.json({ workspace_name: ws.name, quote });
+  if (!quote) await throttleMiss(c);
+  return c.json({
+    workspace_name: ws.name,
+    quote,
+    turnstile_site_key: c.env.TURNSTILE_SITE_KEY || "",
+  });
 });
 
 publicRoutes.post("/quotes/:wid/:token/:decision{accept|decline}", async (c) => {
@@ -53,6 +64,7 @@ publicRoutes.post("/quotes/:wid/:token/:decision{accept|decline}", async (c) => 
 
   const decision = c.req.param("decision") === "accept" ? "accepted" : "declined";
   const input = parse(publicQuoteDecisionInput, await jsonBody(c, 10_000));
+  await verifyTurnstile(c.env, input.turnstile_token, ip);
   const result = (await workspaceStub(c.env, ws.id).decidePublicQuote(hash, decision, {
     name: input.name,
     email: input.email || null,
@@ -60,10 +72,18 @@ publicRoutes.post("/quotes/:wid/:token/:decision{accept|decline}", async (c) => 
     ip,
   })) as unknown as { quote: Record<string, unknown>; notify_user_id: string | null };
 
+  const q = result.quote;
+  const doStub = workspaceStub(c.env, ws.id);
   if (result.notify_user_id) {
+    await doStub.createNotification({
+      user_id: result.notify_user_id,
+      type: `quote_${decision}`,
+      title: `Quote Q-${q.number} ${decision}`,
+      body: `${input.name}${input.note ? ` — "${input.note}"` : ""}`,
+      link: `/w/${ws.id}/quotes/${q.id}`,
+    });
     const owner = await c.env.DB.prepare(`SELECT email FROM users WHERE id = ?`).bind(result.notify_user_id).first<{ email: string }>();
     if (owner?.email) {
-      const q = result.quote;
       const qUrl = `${c.env.APP_URL}/w/${ws.id}/quotes/${q.id}`;
       c.executionCtx.waitUntil(
         sendActionEmail(c.env, {
@@ -76,8 +96,25 @@ publicRoutes.post("/quotes/:wid/:token/:decision{accept|decline}", async (c) => 
       );
     }
   }
+  if (decision === "accepted") {
+    const amt =
+      typeof q.total_minor === "number"
+        ? new Intl.NumberFormat("en-US", { style: "currency", currency: String(q.currency ?? "USD") }).format(q.total_minor / 100)
+        : "—";
+    c.executionCtx.waitUntil(
+      dispatchChatAlerts(c.env, ws.id, "quote_accepted", {
+        title: `Quote Q-${q.number} accepted`,
+        summary: `${input.name} accepted quote *Q-${q.number}*${q.title ? ` (${q.title})` : ""}.`,
+        fields: [
+          { label: "Total", value: amt },
+          { label: "Accepted by", value: input.email ? `${input.name} (${input.email})` : input.name },
+        ],
+        url: `${c.env.APP_URL}/w/${ws.id}/quotes/${q.id}`,
+      }),
+    );
+  }
 
-  return c.json({ workspace_name: ws.name, quote: result.quote });
+  return c.json({ workspace_name: ws.name, quote: result.quote, turnstile_site_key: c.env.TURNSTILE_SITE_KEY || "" });
 });
 
 // ------------------------------------------------------------------ public web-to-lead forms
@@ -86,7 +123,9 @@ publicRoutes.get("/forms/:wid/:token", async (c) => {
   const ws = await resolveWorkspace(c, c.req.param("wid"));
   const hash = await sha256(validToken(c.req.param("token")));
   const form = await workspaceStub(c.env, ws.id).getPublicLeadForm(hash);
-  if (!form) throw new AppError("not_found", "Form not found or closed");
+  if (!form) await throttleMiss(c);
+  // Embedded marketing forms are read-only schemas; cache briefly at the edge to avoid waking the DO on every view.
+  c.header("cache-control", "public, max-age=60, stale-while-revalidate=300");
   return c.json({
     workspace_name: ws.name,
     form,
@@ -116,8 +155,128 @@ publicRoutes.post("/forms/:wid/:token/submit", async (c) => {
   }
 
   await verifyTurnstile(c.env, body.turnstile_token, ip);
-  const res = await workspaceStub(c.env, ws.id).submitPublicLeadForm(hash, body.values);
+  const doStub = workspaceStub(c.env, ws.id);
+  const res = (await doStub.submitPublicLeadForm(hash, body.values)) as unknown as {
+    person_id: string;
+    deal_id: string | null;
+    success_message: string;
+    notify_user_id: string | null;
+    form_name: string;
+    lead_name: string;
+    lead_email: string | null;
+  };
+  if (res.notify_user_id) {
+    await doStub.createNotification({
+      user_id: res.notify_user_id,
+      type: "lead_submitted",
+      title: `New lead: ${res.lead_name}`,
+      body: `Submitted "${res.form_name}"${res.lead_email ? ` (${res.lead_email})` : ""}`,
+      link: `/w/${ws.id}/people/${res.person_id}`,
+    });
+  }
+  c.executionCtx.waitUntil(
+    dispatchChatAlerts(c.env, ws.id, "lead_submitted", {
+      title: `New lead from "${res.form_name}"`,
+      summary: `*${res.lead_name}* submitted your web-to-lead form.`,
+      fields: [
+        { label: "Email", value: res.lead_email ?? "—" },
+        { label: "Deal created", value: res.deal_id ? "Yes" : "No" },
+      ],
+      url: `${c.env.APP_URL}/w/${ws.id}/people/${res.person_id}`,
+    }),
+  );
   return c.json({ ok: true, message: res.success_message }, 201);
+});
+
+// ------------------------------------------------------------------ public meeting booking links
+
+publicRoutes.get("/book/:wid/:token", async (c) => {
+  const ws = await resolveWorkspace(c, c.req.param("wid"));
+  const hash = await sha256(validToken(c.req.param("token")));
+  const data = (await workspaceStub(c.env, ws.id).getPublicBookingLink(hash)) as unknown as {
+    link: Record<string, unknown>;
+    busy: { start_at: number; end_at: number }[];
+  } | null;
+  if (!data) return await throttleMiss(c);
+  const host = await c.env.DB.prepare(`SELECT name, email FROM users WHERE id = ?`)
+    .bind(String(data.link.host_user_id ?? ""))
+    .first<{ name: string | null; email: string }>();
+  c.header("cache-control", "public, max-age=30, stale-while-revalidate=120");
+  return c.json({
+    workspace_name: ws.name,
+    host_name: host?.name ?? host?.email?.split("@")[0] ?? ws.name,
+    link: { ...data.link, host_user_id: undefined },
+    busy: data.busy,
+    turnstile_site_key: c.env.TURNSTILE_SITE_KEY || "",
+  });
+});
+
+publicRoutes.post("/book/:wid/:token/submit", async (c) => {
+  const ws = await resolveWorkspace(c, c.req.param("wid"));
+  const hash = await sha256(validToken(c.req.param("token")));
+  const ip = clientIp(c);
+  const rl = await c.env.RL_AUTH.limit({ key: `booking:${ip}` });
+  if (!rl.success) throw new AppError("rate_limited", "Too many booking attempts. Try again in a minute.");
+
+  const input = parse(publicBookingSubmitInput, await jsonBody(c, 20_000));
+  if (input._hp && input._hp.trim().length > 0) {
+    return c.json({ ok: true, booking: { start_at: input.start_at, end_at: input.start_at + 1_800_000 }, ics: "" });
+  }
+  await verifyTurnstile(c.env, input.turnstile_token, ip);
+
+  const res = (await workspaceStub(c.env, ws.id).submitBooking(hash, input)) as unknown as {
+    booking: { id: string; guest_name: string; guest_email: string; start_at: number; end_at: number; notes: string };
+    link: { id: string; title: string; duration_min: number; location: string; timezone: string };
+    person_id: string;
+    deal_id: string | null;
+    host_user_id: string;
+  };
+  const host = await c.env.DB.prepare(`SELECT name, email FROM users WHERE id = ?`)
+    .bind(res.host_user_id)
+    .first<{ name: string | null; email: string }>();
+
+  const ics = buildIcsFeed(`${res.link.title} — ${ws.name}`, [
+    {
+      uid: `booking-${res.booking.id}@clearline`,
+      summary: `${res.link.title} (${res.booking.guest_name} / ${host?.name ?? ws.name})`,
+      description: [res.booking.notes ? `Notes: ${res.booking.notes}` : "", `Location: ${res.link.location}`].filter(Boolean).join("\n"),
+      location: res.link.location,
+      startMs: res.booking.start_at,
+      endMs: res.booking.end_at,
+    },
+  ]);
+
+  const whenText = new Date(res.booking.start_at).toUTCString();
+  c.executionCtx.waitUntil(
+    Promise.allSettled([
+      c.env.EMAIL.send({
+        from: { email: c.env.MAIL_FROM, name: host?.name ?? ws.name },
+        to: res.booking.guest_email,
+        subject: `Confirmed: ${res.link.title} with ${host?.name ?? ws.name}`,
+        text: `Hi ${res.booking.guest_name},\n\nYour ${res.link.duration_min}-minute meeting "${res.link.title}" is confirmed.\n\nWhen: ${whenText}\nWhere: ${res.link.location}\n${res.booking.notes ? `Notes: ${res.booking.notes}\n` : ""}\n— ${host?.name ?? ws.name} (${ws.name})`,
+      }),
+      host?.email
+        ? sendActionEmail(c.env, {
+            to: host.email,
+            subject: `New booking: ${res.booking.guest_name} (${res.link.title})`,
+            intro: `${res.booking.guest_name} (${res.booking.guest_email}) booked "${res.link.title}" for ${whenText}.`,
+            cta: "Open contact",
+            url: `${c.env.APP_URL}/w/${ws.id}/people/${res.person_id}`,
+          })
+        : Promise.resolve(),
+      dispatchChatAlerts(c.env, ws.id, "booking_created", {
+        title: `Meeting booked: ${res.booking.guest_name}`,
+        summary: `${res.booking.guest_name} booked *${res.link.title}* with ${host?.name ?? "team"}.`,
+        fields: [
+          { label: "When", value: whenText },
+          { label: "Location", value: res.link.location },
+        ],
+        url: `${c.env.APP_URL}/w/${ws.id}/people/${res.person_id}`,
+      }),
+    ]),
+  );
+
+  return c.json({ ok: true, booking: res.booking, link: res.link, ics }, 201);
 });
 
 // ------------------------------------------------------------------ private calendar feed (.ics)
@@ -131,7 +290,7 @@ publicRoutes.get("/cal/:wid/:tokenFile", async (c) => {
     tasks: Record<string, unknown>[];
     deals: Record<string, unknown>[];
   } | null;
-  if (!data) throw new AppError("not_found", "Calendar feed not found");
+  if (!data) return await throttleMiss(c);
 
   const events: CalendarEvent[] = [];
   for (const t of data.tasks) {

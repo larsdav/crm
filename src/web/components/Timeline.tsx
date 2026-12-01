@@ -71,6 +71,20 @@ export function Timeline({ type, id }: { type: "people" | "companies" | "deals" 
   );
 }
 
+/** Safely split text into plain spans and highlighted @mention chips (never HTML). */
+function renderWithMentions(text: string) {
+  const parts = text.split(/(@[a-zA-Z0-9._%+-]+)/g);
+  return parts.map((part, i) =>
+    /^@[a-zA-Z0-9._%+-]{2,}$/.test(part) ? (
+      <span key={i} className="rounded bg-accent-soft px-1 font-medium text-accent">
+        {part}
+      </span>
+    ) : (
+      part
+    ),
+  );
+}
+
 function ActivityItem({ a, who }: { a: Activity; who: string }) {
   const [expanded, setExpanded] = useState(false);
   const long = (a.body?.length ?? 0) > 400;
@@ -89,7 +103,9 @@ function ActivityItem({ a, who }: { a: Activity; who: string }) {
       {a.body && (
         <>
           {/* Rendered as text, never HTML: email content is untrusted. */}
-          <p className={cx("whitespace-pre-wrap break-words text-sm", !expanded && long && "line-clamp-6")}>{a.body}</p>
+          <p className={cx("whitespace-pre-wrap break-words text-sm", !expanded && long && "line-clamp-6")}>
+            {a.type === "email" ? a.body : renderWithMentions(a.body)}
+          </p>
           {long && (
             <button type="button" className="mt-1 text-xs text-accent hover:underline" onClick={() => setExpanded((e) => !e)}>
               {expanded ? "Show less" : "Show more"}
@@ -102,7 +118,8 @@ function ActivityItem({ a, who }: { a: Activity; who: string }) {
 }
 
 function Composer({ type, id }: { type: "people" | "companies" | "deals" | "records"; id: string }) {
-  const { wid } = useWorkspace();
+  const { wid, userId } = useWorkspace();
+  const members = useMembers(wid);
   const qc = useQueryClient();
   const toast = useToast();
   const [kind, setKind] = useState<"note" | "call" | "meeting">("note");
@@ -118,6 +135,10 @@ function Composer({ type, id }: { type: "people" | "companies" | "deals" | "reco
   const KINDS = ["note", "call", "meeting"] as const;
   const submit = () => {
     if (body.trim() && !add.isPending) add.mutate();
+  };
+  const teammates = (members.data?.members ?? []).filter((m) => m.id !== userId).slice(0, 5);
+  const insertMention = (handle: string) => {
+    setBody((prev) => `${prev}${prev && !/\s$/.test(prev) ? " " : ""}@${handle} `);
   };
   return (
     <form
@@ -153,15 +174,33 @@ function Composer({ type, id }: { type: "people" | "companies" | "deals" | "reco
       </div>
       <Textarea
         aria-label={`Log a ${kind}`}
-        placeholder={kind === "note" ? "Write a note…" : `What happened on the ${kind}?`}
+        placeholder={kind === "note" ? "Write a note… Use @name to notify a teammate" : `What happened on the ${kind}? Use @name to notify a teammate`}
         value={body}
         onChange={(e) => setBody(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) submit();
         }}
       />
+      {teammates.length > 0 && (
+        <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs">
+          <span className="text-muted">Mention:</span>
+          {teammates.map((m) => {
+            const handle = m.email.split("@")[0];
+            return (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => insertMention(handle)}
+                className="rounded-full border border-border bg-bg px-2 py-0.5 text-xs text-muted hover:border-accent hover:text-accent"
+              >
+                @{m.name ? m.name.split(/\s+/)[0] : handle}
+              </button>
+            );
+          })}
+        </div>
+      )}
       <div className="mt-2 flex items-center justify-between">
-        <span className="text-xs text-muted">⌘↵ to save</span>
+        <span className="text-xs text-muted">⌘↵ to save · @mention notifies by email</span>
         <Button type="submit" size="sm" variant="primary" loading={add.isPending} disabled={!body.trim()}>
           Log {kind}
         </Button>

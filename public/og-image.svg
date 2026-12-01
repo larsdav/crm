@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1200" y2="630" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0f1115"/>
+      <stop offset="55%" stop-color="#161926"/>
+      <stop offset="100%" stop-color="#1f1e45"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="85%" cy="18%" r="48%">
+      <stop offset="0%" stop-color="#6366f1" stop-opacity="0.38"/>
+      <stop offset="100%" stop-color="#6366f1" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="1200" height="630" fill="url(#bg)"/>
+  <rect width="1200" height="630" fill="url(#glow)"/>
+  <rect x="44" y="44" width="1112" height="542" rx="24" stroke="#2a2f3a" stroke-width="1.5" fill="#13161e" fill-opacity="0.7"/>
+
+  <!-- Logo badge -->
+  <rect x="96" y="102" width="54" height="54" rx="14" fill="#4f46e5"/>
+  <path d="M114 132L122 140L136 118" stroke="#ffffff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="168" y="139" fill="#f8fafc" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="34" font-weight="700" letter-spacing="-0.02em">Clearline</text>
+
+  <!-- Headline -->
+  <text x="96" y="255" fill="#ffffff" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="60" font-weight="700" letter-spacing="-0.03em">The fast CRM built for</text>
+  <text x="96" y="328" fill="#a5b4fc" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="60" font-weight="700" letter-spacing="-0.03em">closing, not data entry.</text>
+
+  <!-- Subhead -->
+  <text x="96" y="395" fill="#9aa2b1" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="24">Edge-speed pipelines, online quote acceptance, web-to-lead capture,</text>
+  <text x="96" y="430" fill="#9aa2b1" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="24">and isolated per-workspace SQLite storage — zero bloat.</text>
+
+  <!-- Feature pills -->
+  <rect x="96" y="484" width="196" height="44" rx="22" fill="#24234a" stroke="#4f46e5" stroke-opacity="0.5"/>
+  <text x="194" y="512" text-anchor="middle" fill="#c7d2fe" font-family="Inter, system-ui, sans-serif" font-size="16" font-weight="600">50ms Edge Search</text>
+
+  <rect x="308" y="484" width="218" height="44" rx="22" fill="#24234a" stroke="#4f46e5" stroke-opacity="0.5"/>
+  <text x="417" y="512" text-anchor="middle" fill="#c7d2fe" font-family="Inter, system-ui, sans-serif" font-size="16" font-weight="600">1-Click Quote Sign-off</text>
+
+  <rect x="542" y="484" width="224" height="44" rx="22" fill="#24234a" stroke="#4f46e5" stroke-opacity="0.5"/>
+  <text x="654" y="512" text-anchor="middle" fill="#c7d2fe" font-family="Inter, system-ui, sans-serif" font-size="16" font-weight="600">Isolated SQLite Data</text>
+
+  <rect x="782" y="484" width="190" height="44" rx="22" fill="#24234a" stroke="#4f46e5" stroke-opacity="0.5"/>
+  <text x="877" y="512" text-anchor="middle" fill="#c7d2fe" font-family="Inter, system-ui, sans-serif" font-size="16" font-weight="600">Offline-Ready PWA</text>
+</svg>

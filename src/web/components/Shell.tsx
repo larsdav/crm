@@ -6,6 +6,7 @@ import { api, ApiError } from "../lib/api";
 import { invalidateRecords, useFeatures, useHotkey, useLiveUpdates, useMe, useObjects } from "../lib/hooks";
 import { clearOfflineData, useOnline } from "../lib/offline";
 import { LoadingOrOffline } from "../routes/Home";
+import { NotificationsBell } from "./NotificationsBell";
 import { CreateDialog, type CreateType } from "./RecordForms";
 import { Button, cx, FullPageSpinner, QueryError, useToast } from "./ui";
 
@@ -212,19 +213,31 @@ export function Shell() {
               ))}
               <option value="__new">+ New workspace</option>
             </select>
+            <NotificationsBell wid={wid} align="left" />
             <Button variant="ghost" className="w-9 shrink-0 px-0 md:hidden" onClick={closeNav} aria-label="Close navigation">
               ✕
             </Button>
           </div>
-          <div className="p-3">
+          <div className="flex items-center gap-1.5 p-3">
             <button
               type="button"
               onClick={() => setPalette(true)}
-              className="flex h-9 w-full items-center justify-between rounded-md border border-border bg-bg px-2.5 text-sm text-muted hover:border-accent"
+              className="flex h-9 min-w-0 flex-1 items-center justify-between rounded-md border border-border bg-bg px-2.5 text-sm text-muted hover:border-accent"
             >
-              Search or jump to…
+              <span className="truncate">Search…</span>
               <kbd className="rounded bg-surface-2 px-1 text-xs">⌘K</kbd>
             </button>
+            {ctx.canEdit && (
+              <Button
+                variant="primary"
+                className="h-9 shrink-0 px-2.5"
+                title="Quick add (C)"
+                aria-label="Quick add"
+                onClick={() => setCreate({ type: "people" })}
+              >
+                +
+              </Button>
+            )}
           </div>
           <nav ref={navRef} aria-label="Main" className="min-h-0 flex-1 space-y-0.5 overflow-y-auto px-3">
             {NAV.map((n) => (
@@ -285,9 +298,12 @@ export function Shell() {
               ☰
             </Button>
             <span className="truncate font-semibold">{ws.name}</span>
-            <Button variant="ghost" className="ml-auto w-10 px-0" onClick={() => setPalette(true)} aria-label="Search">
-              🔍
-            </Button>
+            <div className="ml-auto flex items-center gap-1">
+              <NotificationsBell wid={wid} align="right" />
+              <Button variant="ghost" className="w-10 px-0" onClick={() => setPalette(true)} aria-label="Search">
+                🔍
+              </Button>
+            </div>
           </header>
           {!online && (
             <div role="status" className="border-b border-border bg-surface-2 px-4 py-2 text-sm">

@@ -1,0 +1,122 @@
+import { renderEmailTemplate } from "../../shared/extras";
+import { workspaceStub } from "./context";
+import { replyAddress } from "./mail";
+
+/** Check if `now` falls inside a sequence's configured local send window. */
+export function isWithinSendWindow(
+  nowMs: number,
+  opts: { weekdays_only: boolean; send_start_hour: number; send_end_hour: number; timezone: string },
+): boolean {
+  let tz = opts.timezone || "UTC";
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz }).format(nowMs);
+  } catch {
+    tz = "UTC";
+  }
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: tz,
+    weekday: "short",
+    hour: "numeric",
+    hourCycle: "h23",
+  }).formatToParts(nowMs);
+  const weekday = parts.find((p) => p.type === "weekday")?.value ?? "Mon";
+  const hour = Number(parts.find((p) => p.type === "hour")?.value ?? 0);
+  if (opts.weekdays_only && (weekday === "Sat" || weekday === "Sun")) return false;
+  return hour >= opts.send_start_hour && hour < opts.send_end_hour;
+}
+
+/** Process due automated sequence enrollments for a single workspace. Returns count sent. */
+export async function runWorkspaceSequences(env: Env, wid: string, now = Date.now()): Promise<number> {
+  const ws = await env.DB.prepare(`SELECT id, name, inbound_alias FROM workspaces WHERE id = ?`)
+    .bind(wid)
+    .first<{ id: string; name: string; inbound_alias: string }>();
+  if (!ws) return 0;
+
+  const stub = workspaceStub(env, wid);
+  const due = (await stub.listDueAutoEnrollments(now)) as unknown as {
+    enrollment_id: string;
+    created_by: string;
+    weekdays_only: boolean;
+    send_start_hour: number;
+    send_end_hour: number;
+    timezone: string;
+  }[];
+  if (!due.length) return 0;
+
+  let sentCount = 0;
+  const userCache = new Map<string, { id: string; email: string; name: string | null } | null>();
+  for (const item of due) {
+    if (!isWithinSendWindow(now, item)) continue;
+    if (!(await stub.reserveDaily("email", undefined, now))) break;
+
+    let sender = userCache.get(item.created_by);
+    if (sender === undefined) {
+      sender = await env.DB.prepare(`SELECT id, email, name FROM users WHERE id = ?`)
+        .bind(item.created_by)
+        .first<{ id: string; email: string; name: string | null }>();
+      userCache.set(item.created_by, sender ?? null);
+    }
+    if (!sender) continue;
+
+    try {
+      const prep = (await stub.prepareNextSequenceStep(item.enrollment_id)) as unknown as {
+        enrollment_id: string;
+        step: { delay_days: number; subject: string; body: string };
+        person: { id: string; first_name: string; last_name: string | null; email: string; company_name: string | null };
+      };
+      const vars = {
+        first_name: prep.person.first_name,
+        last_name: prep.person.last_name ?? "",
+        full_name: [prep.person.first_name, prep.person.last_name].filter(Boolean).join(" "),
+        company: prep.person.company_name ?? "",
+        sender_name: sender.name ?? sender.email,
+      };
+      const subject = renderEmailTemplate(prep.step.subject, vars);
+      const body = renderEmailTemplate(prep.step.body, vars);
+      const replyTo = await replyAddress(env, ws.id, ws.inbound_alias, prep.person.id, sender);
+      const sent = await env.EMAIL.send({
+        from: { email: env.MAIL_FROM, name: sender.name ?? ws.name },
+        replyTo,
+        to: prep.person.email,
+        subject,
+        text: body,
+      });
+      const messageId = (sent as { messageId?: string } | void)?.messageId ?? null;
+      await stub.logOutboundEmail(
+        {
+          person_id: prep.person.id,
+          subject,
+          body,
+          message_id: messageId,
+          from: { email: sender.email, name: sender.name },
+          to: prep.person.email,
+          reply_to: typeof replyTo === "string" ? replyTo : replyTo.email,
+        },
+        { id: sender.id },
+      );
+      await stub.advanceEnrollmentStep(item.enrollment_id);
+      sentCount++;
+    } catch (err) {
+      console.error(JSON.stringify({ level: "warn", where: "sequence-runner", wid, enrollment: item.enrollment_id, error: String(err) }));
+    }
+  }
+  return sentCount;
+}
+
+/** Hourly cron runner across workspaces for automated follow-up sequences. */
+export async function runScheduledSequences(env: Env, now = Date.now()): Promise<number> {
+  let after = "";
+  let total = 0;
+  for (;;) {
+    const { results } = await env.DB.prepare(`SELECT id FROM workspaces WHERE id > ? ORDER BY id LIMIT 100`).bind(after).all<{ id: string }>();
+    if (!results.length) return total;
+    for (const w of results) {
+      try {
+        total += await runWorkspaceSequences(env, w.id, now);
+      } catch (err) {
+        console.error(JSON.stringify({ level: "error", where: "sequence-runner", workspace: w.id, error: String(err) }));
+      }
+    }
+    after = results[results.length - 1].id;
+  }
+}

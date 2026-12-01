@@ -90,14 +90,19 @@ export const dealInput = z.object({
   company_id: optionalId,
   person_id: optionalId,
   owner_id: optionalId,
+  lost_reason: optionalText(500),
   custom: customValuesSchema,
 });
+
+export const TASK_RECURRENCES = ["daily", "weekly", "biweekly", "monthly"] as const;
+export type TaskRecurrence = (typeof TASK_RECURRENCES)[number];
 
 export const taskInput = z.object({
   title: trimmed(300).min(1, "Title is required"),
   notes: optionalText(5000),
   due_at: z.number().int().nullable().optional(),
   done: z.boolean().optional(),
+  recurrence: z.enum(TASK_RECURRENCES).nullable().optional(),
   assignee_id: optionalId,
   related_type: z.enum(["people", "companies", "deals", "records"]).nullable().optional(),
   related_id: optionalId,
@@ -169,6 +174,7 @@ export const listQuery = z.object({
   pipeline_id: id.optional(),
   stage_id: id.optional(),
   object_id: id.optional(),
+  tag_id: id.optional(),
   status: z.enum(["open", "done", "all"]).optional(),
   sort: z.enum(["updated_desc", "created_desc", "name_asc", "close_date_asc", "due_asc"]).optional(),
   filters: z
@@ -197,6 +203,7 @@ export const stageInput = z.object({
   name: trimmed(80).min(1),
   probability: z.number().int().min(0).max(100).default(0),
   kind: z.enum(["open", "won", "lost"]).default("open"),
+  rotting_days: z.number().int().min(1).max(365).default(14),
 });
 export const pipelineInput = z.object({
   name: trimmed(80).min(1),
@@ -220,7 +227,7 @@ export const profileInput = z.object({ name: trimmed(120).min(1) });
 /** Live-update message pushed from the workspace Durable Object to browsers. */
 export interface ChangeEvent {
   type: "change";
-  object_type: ObjectType | "activities" | "pipelines" | "fields" | "objects" | "reports" | "quotes" | "products";
+  object_type: ObjectType | "activities" | "pipelines" | "fields" | "objects" | "reports" | "quotes" | "products" | "tags" | "notifications";
   id: string | null;
   op: "create" | "update" | "delete" | "restore";
   actor_id: string | null;

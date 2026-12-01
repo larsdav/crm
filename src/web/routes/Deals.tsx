@@ -19,9 +19,9 @@ import { memo, useCallback, useMemo, useRef, useState } from "react";
 import { type Column, RecordTable } from "../components/RecordTable";
 import { BulkBar, FilterBar, type FilterFieldOption, type SavedView, SavedViewsBar } from "../components/ListControls";
 import { useWorkspace } from "../components/Shell";
-import { Badge, Button, cx, EmptyState, QueryError, Select, Skeleton, useToast } from "../components/ui";
+import { TagBadge, TagFilterBar } from "../components/TagBadge";
+import { Badge, Button, cx, Dialog, EmptyState, Field, Input, QueryError, Select, Skeleton, useToast } from "../components/ui";
 import { api, type Page, type Rec, type Stage } from "../lib/api";
-import { downloadCsv } from "../lib/exportCsv";
 import { date, money, relative } from "../lib/format";
 import { invalidateRecords, useFields, usePipelines } from "../lib/hooks";
 import { BOARD_LIMIT, boardQuery } from "../lib/queries";
@@ -120,6 +120,7 @@ function DealsTable({ wid, pipelineId, q }: { wid: string; pipelineId: string; q
   const { canEdit } = useWorkspace();
   const fields = useFields(wid);
   const [sort, setSort] = useState("updated_desc");
+  const [tagId, setTagId] = useState<string | undefined>(undefined);
   const [filters, setFilters] = useState<ListFilter[]>([]);
   const [activeView, setActiveView] = useState<string | null>(null);
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
@@ -156,26 +157,33 @@ function DealsTable({ wid, pipelineId, q }: { wid: string; pipelineId: string; q
   const resetView = () => {
     setActiveView(null);
     setSort("updated_desc");
+    setTagId(undefined);
     setFilters([]);
     setSelected(new Set());
   };
 
   const exportCsv = () => {
-    const headers = ["Deal", "Stage", "Status", "Amount", "Currency", "Company", "Close date"];
-    const data = rowsRef.current.map((r) => [
-      r.name ?? "",
-      r.stage_name ?? "",
-      r.stage_kind ?? "",
-      typeof r.amount_minor === "number" ? (r.amount_minor / 100).toFixed(2) : "",
-      r.currency ?? "USD",
-      r.company_name ?? "",
-      r.close_date ?? "",
-    ]);
-    downloadCsv(`deals-${new Date().toISOString().slice(0, 10)}.csv`, headers, data);
+    const qs = new URLSearchParams();
+    qs.set("pipeline_id", pipelineId);
+    if (q) qs.set("q", q);
+    if (sort) qs.set("sort", sort);
+    if (tagId) qs.set("tag_id", tagId);
+    if (filters.length) qs.set("filters", JSON.stringify(filters));
+    window.location.assign(`/api/w/${wid}/export/deals.csv?${qs.toString()}`);
   };
 
   const columns: Column[] = [
-    { key: "name", label: "Deal", width: "minmax(180px,2fr)", render: (r) => String(r.name) },
+    {
+      key: "name",
+      label: "Deal",
+      width: "minmax(180px,2fr)",
+      render: (r) => (
+        <span className="flex flex-wrap items-center gap-1.5">
+          <span>{String(r.name)}</span>
+          {r.tags?.slice(0, 2).map((t) => <TagBadge key={t.id} tag={t} />)}
+        </span>
+      ),
+    },
     { key: "stage", label: "Stage", width: "minmax(110px,1fr)", render: (r) => <StageBadge kind={r.stage_kind as string} name={r.stage_name as string} /> },
     { key: "amount", label: "Amount", width: "120px", render: (r) => <span className="tabular-nums">{money(r.amount_minor as number, r.currency as string)}</span> },
     { key: "company", label: "Company", width: "minmax(120px,1fr)", render: (r) => (r.company_name as string) ?? "—" },
@@ -203,6 +211,7 @@ function DealsTable({ wid, pipelineId, q }: { wid: string; pipelineId: string; q
         onReset={resetView}
       />
       <FilterBar fields={filterFields} filters={filters} onChange={setFilters} />
+      <TagFilterBar wid={wid} activeTagId={tagId} onChange={setTagId} />
       {canEdit && <BulkBar wid={wid} type="deals" selected={selected} onClear={() => setSelected(new Set())} />}
       <div className="min-h-0 flex-1">
         <RecordTable
@@ -212,6 +221,7 @@ function DealsTable({ wid, pipelineId, q }: { wid: string; pipelineId: string; q
             pipeline_id: pipelineId,
             q: q || undefined,
             sort,
+            tag_id: tagId,
             filters: filters.length ? JSON.stringify(filters) : undefined,
           }}
           columns={columns}
@@ -278,17 +288,24 @@ function Board({ wid, pipelineId, stages, q }: { wid: string; pipelineId: string
     // Moves run one at a time, each with the version the previous one produced, so dragging
     // the same card twice in a row never trips the optimistic-concurrency check.
     scope: { id: `deal-moves:${wid}` },
-    mutationFn: ({ deal, stageId }: { deal: Rec; stageId: string }) => {
+    mutationFn: ({ deal, stageId, lostReason }: { deal: Rec; stageId: string; lostReason?: string }) => {
       const current = qc.getQueryData<Page<Rec>>(key)?.items.find((d) => d.id === deal.id);
-      return api<Rec>(`/w/${wid}/deals/${deal.id}`, { method: "PATCH", body: { stage_id: stageId }, version: current?.version ?? deal.version });
+      const body: Record<string, unknown> = { stage_id: stageId };
+      if (lostReason !== undefined) body.lost_reason = lostReason.trim() || null;
+      return api<Rec>(`/w/${wid}/deals/${deal.id}`, { method: "PATCH", body, version: current?.version ?? deal.version });
     },
     // Optimistic: move the card immediately, roll back on error.
-    onMutate: async ({ deal, stageId }) => {
+    onMutate: async ({ deal, stageId, lostReason }) => {
       await qc.cancelQueries({ queryKey: key });
       const before = qc.getQueryData<Page<Rec>>(key)?.items.find((d) => d.id === deal.id) ?? deal;
       const stage = stages.find((s) => s.id === stageId)!;
-      patchDeal(deal.id, { stage_id: stageId, stage_name: stage.name, stage_kind: stage.kind });
-      return { prev: { stage_id: before.stage_id, stage_name: before.stage_name, stage_kind: before.stage_kind } };
+      patchDeal(deal.id, {
+        stage_id: stageId,
+        stage_name: stage.name,
+        stage_kind: stage.kind,
+        ...(lostReason !== undefined ? { lost_reason: lostReason.trim() || null } : {}),
+      });
+      return { prev: { stage_id: before.stage_id, stage_name: before.stage_name, stage_kind: before.stage_kind, lost_reason: before.lost_reason } };
     },
     onSuccess: (saved, { deal }) => patchDeal(deal.id, { version: saved.version, updated_at: saved.updated_at }),
     onError: (err, { deal }, ctx) => {
@@ -318,13 +335,22 @@ function Board({ wid, pipelineId, stages, q }: { wid: string; pipelineId: string
 
   // The card being dragged stays rendered even if its column scrolls it out of view.
   const [activeId, setActiveId] = useState<string | null>(null);
+  const [lostPrompt, setLostPrompt] = useState<{ deal: Rec; stageId: string } | null>(null);
+  const [lostReason, setLostReason] = useState("");
   const pickedUp = useRef(false);
   const onDragStart = (e: DragStartEvent) => setActiveId(String(e.active.id));
   const onDragEnd = (e: DragEndEvent) => {
     setActiveId(null);
     const deal = e.active.data.current?.deal as Rec | undefined;
     const stageId = e.over?.id as string | undefined;
-    if (deal && stageId && stageId !== deal.stage_id) move.mutate({ deal, stageId });
+    if (!deal || !stageId || stageId === deal.stage_id) return;
+    const targetStage = stages.find((s) => s.id === stageId);
+    if (targetStage?.kind === "lost") {
+      setLostReason((deal.lost_reason as string) ?? "");
+      setLostPrompt({ deal, stageId });
+      return;
+    }
+    move.mutate({ deal, stageId });
   };
 
   if (deals.isLoading) return <BoardSkeleton columns={Math.max(1, stages.length)} />;
@@ -378,6 +404,46 @@ function Board({ wid, pipelineId, stages, q }: { wid: string; pipelineId: string
           ))}
         </div>
       </div>
+      <Dialog open={!!lostPrompt} onClose={() => setLostPrompt(null)} title={`Mark "${String(lostPrompt?.deal.name ?? "deal")}" lost`}>
+        <form
+          className="space-y-3"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!lostPrompt) return;
+            const target = lostPrompt;
+            setLostPrompt(null);
+            move.mutate({ deal: target.deal, stageId: target.stageId, lostReason });
+          }}
+        >
+          <p className="text-xs text-muted">Optional: capture why this deal didn&apos;t close so your team can spot patterns in reports.</p>
+          <div className="flex flex-wrap gap-1.5">
+            {["Price / Budget", "Timing", "Competitor", "Missing feature", "No decision"].map((preset) => (
+              <button
+                key={preset}
+                type="button"
+                onClick={() => setLostReason(preset)}
+                className={cx(
+                  "rounded-full border px-2.5 py-1 text-xs",
+                  lostReason === preset ? "border-accent bg-accent-soft text-accent" : "border-border bg-surface text-muted hover:text-fg",
+                )}
+              >
+                {preset}
+              </button>
+            ))}
+          </div>
+          <Field label="Lost reason">
+            {(p) => <Input {...p} autoFocus maxLength={200} placeholder="e.g. Chose competitor on price" value={lostReason} onChange={(e) => setLostReason(e.target.value)} />}
+          </Field>
+          <div className="flex justify-end gap-2 pt-1">
+            <Button type="button" onClick={() => setLostPrompt(null)}>
+              Cancel
+            </Button>
+            <Button type="submit" variant="danger">
+              Mark lost
+            </Button>
+          </div>
+        </form>
+      </Dialog>
     </DndContext>
   );
 }
@@ -390,12 +456,12 @@ function sameDeal(a: Rec, b: Rec): boolean {
 }
 
 /** Sum per currency: money in different currencies is never added together. */
-function totalsByCurrency(deals: Rec[]): string {
+function totalsByCurrency(deals: Rec[], weight = 1): string {
   const sums = new Map<string, number>();
   for (const d of deals) {
     if (d.amount_minor == null) continue;
     const c = (d.currency as string) ?? "USD";
-    sums.set(c, (sums.get(c) ?? 0) + (d.amount_minor as number));
+    sums.set(c, (sums.get(c) ?? 0) + Math.round((d.amount_minor as number) * weight));
   }
   if (!sums.size) return money(0, "USD", true);
   return [...sums.entries()]
@@ -472,6 +538,9 @@ function StageColumn({
         <p className="text-xs tabular-nums text-muted">
           {totalsByCurrency(deals)}
           {more} · {stage.probability}%
+          {stage.kind === "open" && stage.probability > 0 && stage.probability < 100 && deals.some((d) => d.amount_minor != null) && (
+            <> · wtd {totalsByCurrency(deals, stage.probability / 100)}</>
+          )}
         </p>
       </header>
       <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto">
@@ -528,16 +597,23 @@ const DealCard = memo(function DealCard({ deal, wid, canEdit }: { deal: Rec; wid
 const DealCardBody = memo(function DealCardBody({ deal, wid }: { deal: Rec; wid: string }) {
   const signals = dealSignals(deal);
   const daysInStage = Math.floor((Date.now() - ((deal.stage_changed_at as number) ?? deal.created_at)) / DAY);
+  const rottingDays = typeof deal.stage_rotting_days === "number" ? deal.stage_rotting_days : 14;
+  const rotting = deal.stage_kind === "open" && rottingDays > 0 && daysInStage >= rottingDays;
   return (
     <div data-deal-body={deal.id}>
-      <Link
-        to="/w/$wid/$type/$id"
-        params={{ wid, type: "deals", id: deal.id }}
-        className="block font-medium hover:underline"
-        onPointerDown={(e) => e.stopPropagation()}
-      >
-        {String(deal.name)}
-      </Link>
+      <div className="flex items-start justify-between gap-1.5">
+        <Link
+          to="/w/$wid/$type/$id"
+          params={{ wid, type: "deals", id: deal.id }}
+          className="block font-medium hover:underline"
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          {String(deal.name)}
+        </Link>
+        {rotting && (
+          <Badge tone={daysInStage >= rottingDays * 2 ? "danger" : "warning"}>Idle {daysInStage}d</Badge>
+        )}
+      </div>
       {Boolean(deal.company_name) && <p className="truncate text-xs text-muted">{String(deal.company_name)}</p>}
       <div className="mt-2 flex items-center justify-between text-xs">
         <span className="tabular-nums font-medium">{money(deal.amount_minor as number, deal.currency as string, true)}</span>

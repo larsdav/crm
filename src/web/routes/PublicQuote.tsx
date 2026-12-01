@@ -1,12 +1,13 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useParams } from "@tanstack/react-router";
-import { useState } from "react";
+import { Link, useParams } from "@tanstack/react-router";
+import { useEffect, useRef, useState } from "react";
 import { Button, Dialog, Field, Input, Spinner, Textarea } from "../components/ui";
 import { api, ApiError } from "../lib/api";
 import { money } from "../lib/format";
 
 interface PublicQuoteData {
   workspace_name: string;
+  turnstile_site_key?: string;
   quote: {
     id: string;
     number: number;
@@ -48,6 +49,8 @@ export function PublicQuotePage() {
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [note, setNote] = useState("");
+  const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
 
   const q = useQuery({
     queryKey: ["public-quote", wid, token],
@@ -58,11 +61,20 @@ export function PublicQuotePage() {
   const decide = useMutation({
     mutationFn: (action: "accept" | "decline") =>
       api<PublicQuoteData>(`/public/quotes/${wid}/${token}/${action}`, {
-        body: { name: name.trim(), email: email.trim() || undefined, note: note.trim() || undefined },
+        body: {
+          name: name.trim(),
+          email: email.trim() || undefined,
+          note: note.trim() || undefined,
+          turnstile_token: turnstileToken || undefined,
+        },
       }),
     onSuccess: (data) => {
       qc.setQueryData(["public-quote", wid, token], data);
       setModal(null);
+    },
+    onError: () => {
+      setTurnstileToken(null);
+      setAttempt((a) => a + 1);
     },
   });
 
@@ -235,7 +247,17 @@ export function PublicQuotePage() {
           )}
         </article>
 
-        <p className="mt-6 text-center text-xs text-muted print:hidden">Powered by Clearline</p>
+        <p className="mt-6 flex items-center justify-center gap-2 text-center text-xs text-muted print:hidden">
+          <span>Powered by Clearline</span>
+          <span>·</span>
+          <Link to="/legal/$doc" params={{ doc: "privacy" }} className="hover:text-fg hover:underline">
+            Privacy
+          </Link>
+          <span>·</span>
+          <Link to="/legal/$doc" params={{ doc: "terms" }} className="hover:text-fg hover:underline">
+            Terms
+          </Link>
+        </p>
       </div>
 
       <Dialog open={modal !== null} onClose={() => setModal(null)} title={modal === "accept" ? `Accept Quote Q-${quote.number}` : `Decline Quote Q-${quote.number}`}>
@@ -260,6 +282,9 @@ export function PublicQuotePage() {
           <Field label={modal === "accept" ? "PO number or note (optional)" : "Reason or note (optional)"}>
             {(p) => <Textarea {...p} rows={3} value={note} onChange={(e) => setNote(e.target.value)} placeholder={modal === "accept" ? "PO-2026-041" : ""} />}
           </Field>
+          {q.data.turnstile_site_key && (
+            <QuoteTurnstile siteKey={q.data.turnstile_site_key} onToken={setTurnstileToken} resetKey={attempt} />
+          )}
           {decide.error && (
             <p role="alert" className="text-sm text-danger">
               {decide.error instanceof ApiError ? decide.error.message : "Could not record your response. Please try again."}
@@ -277,4 +302,40 @@ export function PublicQuotePage() {
       </Dialog>
     </main>
   );
+}
+
+const TURNSTILE_SRC = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+function QuoteTurnstile({ siteKey, onToken, resetKey }: { siteKey: string; onToken: (t: string | null) => void; resetKey: number }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const widget = useRef<string | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    const render = () => {
+      if (cancelled || !ref.current || !window.turnstile) return;
+      ref.current.replaceChildren();
+      widget.current = window.turnstile.render(ref.current, {
+        sitekey: siteKey,
+        callback: (t) => onToken(t),
+        "expired-callback": () => onToken(null),
+      });
+    };
+    if (window.turnstile) render();
+    else {
+      let s = document.querySelector<HTMLScriptElement>(`script[src="${TURNSTILE_SRC}"]`);
+      if (!s) {
+        s = document.createElement("script");
+        s.src = TURNSTILE_SRC;
+        s.async = true;
+        document.head.appendChild(s);
+      }
+      s.addEventListener("load", render, { once: true });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [siteKey, onToken]);
+  useEffect(() => {
+    if (resetKey > 0 && widget.current && window.turnstile) window.turnstile.reset(widget.current);
+  }, [resetKey]);
+  return <div ref={ref} className="min-h-[65px]" />;
 }

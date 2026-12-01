@@ -25,7 +25,7 @@ import { workspaceExtras } from "./routes/workspace-extras";
 export const app = new Hono<AppEnv>().basePath("/api");
 
 const PUBLIC = new Set([
-  "/api/config", "/api/auth/magic-link", "/api/auth/verify", "/api/health", "/api/openapi.json",
+  "/api/config", "/api/auth/session", "/api/auth/magic-link", "/api/auth/verify", "/api/health", "/api/openapi.json",
   "/api/auth/passkeys/login/options", "/api/auth/passkeys/login/verify", "/api/digest/unsubscribe",
 ]);
 /** Token-authenticated endpoints that mail providers or embedded web forms POST to: no cookies involved, so no CSRF risk. */

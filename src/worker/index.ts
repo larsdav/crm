@@ -7,6 +7,7 @@ export { AutomationWorkflow } from "./workflows";
 export { ExportWorkflow, RestoreWorkflow, WorkspaceDeletionWorkflow } from "./jobs";
 // The entry module may only export handlers and classes (Workers runtime rule), so constants live elsewhere.
 import { DIGEST_CRON, dueDigests } from "./digest";
+import { runScheduledSequences } from "./lib/sequence-runner";
 
 export default {
   fetch: app.fetch,
@@ -27,10 +28,11 @@ export default {
   /** Hourly: queue daily summaries. Nightly: queue a backup for every workspace and purge expired auth rows. */
   async scheduled(controller, env, ctx) {
     const now = Date.now();
-    // Hourly: queue the daily summaries for users whose local time is 7am.
+    // Hourly: queue daily summaries and process automated follow-up sequences.
     if (controller.cron === DIGEST_CRON) {
       const due = await dueDigests(env, now);
       for (let i = 0; i < due.length; i += 100) await env.JOBS.sendBatch(due.slice(i, i + 100).map((d) => ({ body: { kind: "digest" as const, ...d } })));
+      ctx.waitUntil(runScheduledSequences(env, now));
       return;
     }
     ctx.waitUntil(purgeExpired(env, now));

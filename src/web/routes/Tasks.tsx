@@ -3,7 +3,8 @@ import { Link } from "@tanstack/react-router";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { type CSSProperties, type Ref, useLayoutEffect, useRef, useState } from "react";
 import { useWorkspace } from "../components/Shell";
-import { Button, cx, EmptyState, QueryError, Select, Skeleton, useToast } from "../components/ui";
+import { Badge, Button, cx, EmptyState, QueryError, Select, Skeleton, useToast } from "../components/ui";
+import { RECURRENCE_LABELS } from "../../shared/extras";
 import { api, type Rec } from "../lib/api";
 import { relative } from "../lib/format";
 import { invalidateRecords, useMembers } from "../lib/hooks";
@@ -151,12 +152,19 @@ export function TaskRow({
     mutationFn: (done: boolean) => api(`/w/${wid}/tasks/${task.id}`, { method: "PATCH", body: { done } }),
     onSuccess: (_d, done) => {
       invalidateRecords(qc, wid);
-      if (done) toast({ message: "Task completed", tone: "info", action: { label: "Undo", onClick: () => toggle.mutate(false) } });
+      if (done) {
+        toast({
+          message: task.recurrence ? "Task completed — next occurrence scheduled" : "Task completed",
+          tone: "info",
+          action: { label: "Undo", onClick: () => toggle.mutate(false) },
+        });
+      }
     },
     onError: (e) => toast({ message: e.message, tone: "error" }),
   });
   const done = Boolean(task.done_at);
   const overdue = !done && task.due_at && (task.due_at as number) < Date.now();
+  const recLabel = typeof task.recurrence === "string" ? RECURRENCE_LABELS[task.recurrence] : null;
   return (
     <li
       ref={rowRef}
@@ -175,7 +183,10 @@ export function TaskRow({
         onChange={(e) => toggle.mutate(e.target.checked)}
       />
       <div className="min-w-0 flex-1">
-        <p className={cx("truncate", done && "text-muted line-through")}>{String(task.title)}</p>
+        <div className="flex items-center gap-2">
+          <p className={cx("truncate", done && "text-muted line-through")}>{String(task.title)}</p>
+          {recLabel && <Badge tone="accent">↻ {recLabel}</Badge>}
+        </div>
         {Boolean(task.notes) && <p className="truncate text-xs text-muted">{String(task.notes)}</p>}
         {Boolean(task.related_type && task.related_id) && (
           <Link

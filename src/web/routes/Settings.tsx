@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useNavigate, useSearch } from "@tanstack/react-router";
+import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { type FormEvent, Fragment, type KeyboardEvent, type ReactNode, useEffect, useRef, useState } from "react";
 import { useWorkspace } from "../components/Shell";
 import { Badge, Button, Card, cx, Field, FieldAction, Input, QueryError, Select, SkeletonList, Spinner, TypeToConfirm, useConfirm, useCopy, useToast } from "../components/ui";
@@ -13,7 +13,8 @@ import type { ObjectDef } from "../lib/api";
 import { ApiKeys, Automations, Duplicates, Webhooks } from "./Automation";
 import { SwitchCrm } from "./Importer";
 import { ProductsCard, QuoteSettingsCard } from "./QuoteSettings";
-import { CalendarFeedCard, EmailTemplatesCard, LeadFormsCard, SampleDataCard } from "./ExtrasSettings";
+import { AuditLogCard, CalendarFeedCard, EmailTemplatesCard, LeadFormsCard, SampleDataCard, SequencesCard } from "./ExtrasSettings";
+import { BookingLinksCard, ChatAlertsCard, PipelineEditorCard, TagsManagerCard } from "./WorkspaceSettingsCards";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -35,7 +36,14 @@ export function SettingsPage() {
   const owner = role === "owner";
   const sections: Section[] = [
     { id: "workspace", label: "Workspace", cards: [{ key: "workspace", show: isAdmin, el: () => <WorkspaceSettings /> }] },
-    { id: "people", label: "People & access", cards: [{ key: "members", show: true, el: () => <Members /> }] },
+    {
+      id: "people",
+      label: "People & access",
+      cards: [
+        { key: "members", show: true, el: () => <Members /> },
+        { key: "audit", show: isAdmin, el: () => <AuditLogCard /> },
+      ],
+    },
     {
       id: "data",
       label: "Data",
@@ -53,9 +61,12 @@ export function SettingsPage() {
       id: "customise",
       label: "Customise",
       cards: [
+        { key: "pipelines", show: isAdmin, el: () => <PipelineEditorCard /> },
+        { key: "tags", show: canEdit, el: () => <TagsManagerCard /> },
         { key: "objects", show: isAdmin, el: () => <CustomObjects /> },
         { key: "fields", show: isAdmin, el: () => <CustomFields /> },
         { key: "email-templates", show: true, el: () => <EmailTemplatesCard /> },
+        { key: "sequences", show: canEdit, el: () => <SequencesCard /> },
         { key: "automations", show: canEdit, el: () => <Automations /> },
         { key: "quotes", show: isAdmin, el: () => <QuoteSettingsCard /> },
         { key: "products", show: isAdmin, el: () => <ProductsCard /> },
@@ -66,6 +77,7 @@ export function SettingsPage() {
       label: "Integrations",
       cards: [
         { key: "email", show: true, el: () => <EmailCapture /> },
+        { key: "chat-alerts", show: isAdmin, el: () => <ChatAlertsCard /> },
         { key: "lead-forms", show: isAdmin, el: () => <LeadFormsCard /> },
         { key: "api-keys", show: isAdmin, el: () => <ApiKeys /> },
         { key: "webhooks", show: isAdmin, el: () => <Webhooks /> },
@@ -76,6 +88,7 @@ export function SettingsPage() {
       label: "Your account",
       cards: [
         { key: "account", show: true, el: () => <Account /> },
+        { key: "booking-links", show: canEdit, el: () => <BookingLinksCard /> },
         { key: "calendar-feed", show: true, el: () => <CalendarFeedCard /> },
         { key: "passkeys", show: true, el: () => <Passkeys /> },
       ],
@@ -1235,6 +1248,17 @@ function Account() {
         <Button variant="ghost" className="text-danger" onClick={() => setDeleting(true)}>
           Delete my account…
         </Button>
+      </div>
+      <div className="mt-4 border-t border-border pt-3 text-xs text-muted">
+        <span className="mr-2 font-medium text-fg">Legal &amp; compliance:</span>
+        <span className="inline-flex flex-wrap gap-x-3 gap-y-1">
+          <Link to="/legal/$doc" params={{ doc: "privacy" }} className="hover:text-fg hover:underline">Privacy</Link>
+          <Link to="/legal/$doc" params={{ doc: "terms" }} className="hover:text-fg hover:underline">Terms</Link>
+          <Link to="/legal/$doc" params={{ doc: "security" }} className="hover:text-fg hover:underline">Security</Link>
+          <Link to="/legal/$doc" params={{ doc: "cookies" }} className="hover:text-fg hover:underline">Cookies</Link>
+          <Link to="/legal/$doc" params={{ doc: "dpa" }} className="hover:text-fg hover:underline">DPA</Link>
+          <Link to="/legal/$doc" params={{ doc: "subprocessors" }} className="hover:text-fg hover:underline">Sub-processors</Link>
+        </span>
       </div>
       <TypeToConfirm
         open={deleting}

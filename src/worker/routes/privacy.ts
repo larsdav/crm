@@ -22,6 +22,7 @@ privacy.get("/people/:id/privacy-export", async (c) => {
   const id = c.req.param("id");
   if (!ID.test(id)) throw new AppError("not_found", "Person not found");
   const data = await stub(c).exportPerson(id);
+  await stub(c).logSecurityEvent("privacy_exported", "people", id, c.get("user").id, {});
   return new Response(JSON.stringify(data, null, 2), {
     headers: { "content-type": "application/json", "content-disposition": `attachment; filename="person-${id}.json"`, "cache-control": "no-store" },
   });
@@ -71,6 +72,7 @@ privacy.post("/transfer-ownership", async (c) => {
     ).bind(wid, me, wid, user_id),
   ]);
   if (!results[0]?.meta?.changes) throw new AppError("not_found", "Member not found");
+  await stub(c).logSecurityEvent("ownership_transferred", "workspace", wid, me, { new_owner: user_id });
   return c.json({ ok: true });
 });
 

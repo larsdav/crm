@@ -32,6 +32,8 @@ export function Today() {
         )}
       </header>
 
+      <OnboardingChecklist wid={wid} canEdit={canEdit} openCreate={openCreate} />
+
       {today.isLoading && (
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
           {[2, 1, 4, 1].map((lines, i) => (
@@ -128,6 +130,132 @@ function DealCard({ title, deals, wid, hint }: { title: string; deals: Rec[]; wi
           ))}
         </ul>
       )}
+    </Card>
+  );
+}
+
+interface OnboardingStatus {
+  dismissed: boolean;
+  has_contacts: boolean;
+  has_deals: boolean;
+  has_forms_or_quotes: boolean;
+  has_automation: boolean;
+  capture_replies: boolean;
+}
+
+function OnboardingChecklist({
+  wid,
+  canEdit,
+  openCreate,
+}: {
+  wid: string;
+  canEdit: boolean;
+  openCreate: (type: "people" | "companies" | "deals" | "tasks") => void;
+}) {
+  const qc = useQueryClient();
+  const key = ["w", wid, "onboarding-status"];
+  const q = useQuery({
+    queryKey: key,
+    queryFn: () => api<OnboardingStatus>(`/w/${wid}/onboarding-status`),
+  });
+  const dismiss = useMutation({
+    mutationFn: () => api(`/w/${wid}/onboarding-status/dismiss`, { method: "POST" }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: key }),
+  });
+
+  const s = q.data;
+  if (!s || s.dismissed) return null;
+
+  const items = [
+    {
+      key: "contacts",
+      done: s.has_contacts,
+      label: "Add or import your first contact",
+      action: canEdit ? (
+        <Button size="sm" onClick={() => openCreate("people")}>
+          Add person
+        </Button>
+      ) : null,
+    },
+    {
+      key: "deals",
+      done: s.has_deals,
+      label: "Create your first deal in the pipeline",
+      action: canEdit ? (
+        <Button size="sm" onClick={() => openCreate("deals")}>
+          New deal
+        </Button>
+      ) : null,
+    },
+    {
+      key: "capture",
+      done: s.has_forms_or_quotes || s.capture_replies,
+      label: "Set up email reply capture, a booking link, or a lead form",
+      action: (
+        <Link
+          to="/w/$wid/settings"
+          params={{ wid }}
+          search={{ section: "integrations" }}
+          className="text-xs font-medium text-accent hover:underline"
+        >
+          Configure →
+        </Link>
+      ),
+    },
+    {
+      key: "automation",
+      done: s.has_automation,
+      label: "Add a tag, follow-up sequence, or Slack/Teams alert",
+      action: (
+        <Link
+          to="/w/$wid/settings"
+          params={{ wid }}
+          search={{ section: "customise" }}
+          className="text-xs font-medium text-accent hover:underline"
+        >
+          Customise →
+        </Link>
+      ),
+    },
+  ];
+
+  const doneCount = items.filter((i) => i.done).length;
+  if (doneCount === items.length) return null;
+
+  return (
+    <Card
+      title={
+        <span className="flex items-center gap-2">
+          Getting started <Badge tone="accent">{doneCount}/{items.length}</Badge>
+        </span>
+      }
+      actions={
+        <Button size="sm" variant="ghost" loading={dismiss.isPending} onClick={() => dismiss.mutate()}>
+          Dismiss
+        </Button>
+      }
+    >
+      <div className="mb-3 h-1.5 overflow-hidden rounded-full bg-surface-2">
+        <div className="h-full rounded-full bg-accent transition-all" style={{ width: `${Math.round((doneCount / items.length) * 100)}%` }} />
+      </div>
+      <ul className="divide-y divide-border">
+        {items.map((item) => (
+          <li key={item.key} className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm">
+            <span className={cx("flex items-center gap-2", item.done && "text-muted line-through")}>
+              <span
+                className={cx(
+                  "flex size-5 items-center justify-center rounded-full border text-[11px] font-semibold",
+                  item.done ? "border-emerald-500 bg-emerald-500 text-white" : "border-border text-muted",
+                )}
+              >
+                {item.done ? "✓" : ""}
+              </span>
+              {item.label}
+            </span>
+            {!item.done && item.action}
+          </li>
+        ))}
+      </ul>
     </Card>
   );
 }

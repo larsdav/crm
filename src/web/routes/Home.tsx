@@ -1,36 +1,62 @@
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Navigate, useSearch } from "@tanstack/react-router";
+import { lazy, Suspense, useEffect } from "react";
 import { FullPageSpinner, QueryError } from "../components/ui";
-import { ApiError } from "../lib/api";
+import { api, ApiError, type Me } from "../lib/api";
 import { useMe } from "../lib/hooks";
-import { LandingPage } from "./Landing";
+
+const LandingPage = lazy(() => import("./Landing").then((m) => ({ default: m.LandingPage })));
 
 export const INVITE_KEY = "pending-invite";
 
+type SessionProbe = ({ signed_in: true } & Me) | { signed_in: false };
+
 /**
  * "/" renders the public Clearline landing page immediately for signed-out
- * visitors (no spinner flash). Signed-in users go straight to their workspace
- * unless they explicitly visit "/?landing=1".
+ * visitors using a non-401 session probe (no console error, no spinner flash),
+ * and lazy-loads LandingPage so signed-in users don't download it on /w/* boot.
  */
 export function Home() {
   const { landing } = useSearch({ from: "/" });
-  const me = useMe();
+  const qc = useQueryClient();
+  const session = useQuery({
+    queryKey: ["session-probe"],
+    queryFn: ({ signal }) => api<SessionProbe>("/auth/session", { signal }),
+    staleTime: 60_000,
+    retry: false,
+  });
+
+  useEffect(() => {
+    if (session.data?.signed_in) {
+      qc.setQueryData<Me>(["me"], { user: session.data.user, workspaces: session.data.workspaces });
+    }
+  }, [session.data, qc]);
+
+  const signedIn = Boolean(session.data?.signed_in);
 
   if (landing === "1") {
-    return <LandingPage signedIn={!!me.data} />;
+    return (
+      <Suspense fallback={<FullPageSpinner />}>
+        <LandingPage signedIn={signedIn} />
+      </Suspense>
+    );
   }
 
-  if (me.data) {
+  if (session.data?.signed_in) {
     const pending = sessionStorage.getItem(INVITE_KEY);
     if (pending) return <Navigate to="/invite" hash={`token=${pending}`} />;
-    const first = me.data.workspaces[0];
-    if (!first && me.isFetching) return <FullPageSpinner />;
+    const first = session.data.workspaces[0];
     if (!first) return <Navigate to="/onboarding" />;
     const last = localStorage.getItem("last-workspace");
-    const target = me.data.workspaces.find((w) => w.id === last) ?? first;
+    const target = session.data.workspaces.find((w) => w.id === last) ?? first;
     return <Navigate to="/w/$wid" params={{ wid: target.id }} />;
   }
 
-  return <LandingPage signedIn={false} />;
+  return (
+    <Suspense fallback={<FullPageSpinner />}>
+      <LandingPage signedIn={false} />
+    </Suspense>
+  );
 }
 
 /** "/app" always launches the workspace (or sends signed-out users to /login). */

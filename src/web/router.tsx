@@ -46,6 +46,33 @@ const publicForm = createRoute({
   path: "/f/$wid/$token",
   component: lazyRouteComponent(() => import("./routes/PublicForm"), "PublicFormPage"),
 });
+const publicBooking = createRoute({
+  getParentRoute: () => root,
+  path: "/book/$wid/$token",
+  component: lazyRouteComponent(() => import("./routes/PublicBooking"), "PublicBookingPage"),
+});
+const legalDoc = createRoute({
+  getParentRoute: () => root,
+  path: "/legal/$doc",
+  component: lazyRouteComponent(() => import("./routes/Legal"), "LegalPage"),
+});
+const privacyAlias = createRoute({
+  getParentRoute: () => root,
+  path: "/privacy",
+  component: () => <PrivacyAlias />,
+});
+const termsAlias = createRoute({
+  getParentRoute: () => root,
+  path: "/terms",
+  component: () => <TermsAlias />,
+});
+const LazyLegal = lazyRouteComponent(() => import("./routes/Legal"), "LegalPage");
+function PrivacyAlias() {
+  return <LazyLegal forcedSlug="privacy" />;
+}
+function TermsAlias() {
+  return <LazyLegal forcedSlug="terms" />;
+}
 // Sign-in pages (and the passkey library they use) load on demand: signed-in users never need them.
 const login = createRoute({
   getParentRoute: () => root,
@@ -178,6 +205,10 @@ const routeTree = root.addChildren([
   appLauncher,
   publicQuote,
   publicForm,
+  publicBooking,
+  legalDoc,
+  privacyAlias,
+  termsAlias,
   login,
   verify,
   invite,

@@ -43,6 +43,7 @@ export interface Rec {
   created_at: number;
   updated_at: number;
   custom?: Record<string, string | number | boolean>;
+  tags?: { id: string; name: string; color: string }[];
   [k: string]: unknown;
 }
 export interface Page<T> {
@@ -55,6 +56,7 @@ export interface Stage {
   kind: "open" | "won" | "lost";
   probability: number;
   position: number;
+  rotting_days?: number | null;
 }
 export interface Pipeline {
   id: string;

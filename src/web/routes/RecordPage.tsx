@@ -6,6 +6,7 @@ import { renderEmailTemplate } from "../../shared/extras";
 import { EditableField } from "../components/EditableField";
 import { RecordPicker } from "../components/RecordForms";
 import { useWorkspace } from "../components/Shell";
+import { RecordTagsRow, type TagItem } from "../components/TagBadge";
 import { Timeline } from "../components/Timeline";
 import { CatchMeUp, CompanyWebsite, DealHealth, PublicRecords, Suggestions } from "../components/Intel";
 import { Badge, Button, Card, cx, Dialog, EmptyState, Field, Input, openRowLink, QueryError, ROW_LINK, Select, Skeleton, SkeletonCard, Textarea, TypeToConfirm, useConfirm, useToast } from "../components/ui";
@@ -211,6 +212,9 @@ export function RecordPage() {
             </>
           )}
           <EditableField label="Owner" kind="select" value={r.owner_id as string} display={ownerName} options={ownerOptions} disabled={!canEdit} onSave={set("owner_id")} />
+          {(type === "people" || type === "companies" || type === "deals") && (
+            <RecordTagsRow wid={wid} type={type} recordId={id} tags={(r.tags as TagItem[] | undefined) ?? []} canEdit={canEdit} />
+          )}
           {fields.data
             ?.filter((f) => f.object_type === fieldScope)
             .map((f) => <CustomField key={f.id} def={f} value={r.custom?.[f.key]} disabled={!canEdit} onSave={setCustom(f.key)} />)}
@@ -221,6 +225,7 @@ export function RecordPage() {
 
         {type === "companies" && <CompanyWebsite company={r} />}
         {type === "companies" && <PublicRecords company={r} />}
+        {type === "people" && <PersonSequencesCard wid={wid} personId={id} hasEmail={Boolean(r.email)} canEdit={canEdit} />}
         {type === "deals" && <DealContactsCard wid={wid} dealId={id} items={r.related.contacts ?? []} canEdit={canEdit} />}
         {type === "deals" && <DealQuotes wid={wid} deal={r} items={r.related.quotes ?? []} />}
         <AttachmentsCard wid={wid} type={type} id={id} items={r.related.attachments ?? []} canEdit={canEdit} />
@@ -316,6 +321,9 @@ function DealFields({ r, wid, canEdit, set }: { r: Rec; wid: string; canEdit: bo
         onSave={(v) => (v ? set("currency")(v) : Promise.resolve())}
       />
       <EditableField label="Close date" kind="date" value={r.close_date as string} display={date(r.close_date as string)} disabled={!canEdit} onSave={set("close_date")} />
+      {(r.stage_kind === "lost" || Boolean(r.lost_reason)) && (
+        <EditableField label="Lost reason" value={r.lost_reason as string} disabled={!canEdit} onSave={set("lost_reason")} />
+      )}
       <LinkField label="Company" wid={wid} type="companies" id={r.company_id as string} name={r.company_name as string} canEdit={canEdit} onSave={set("company_id")} />
       <LinkField label="Contact" wid={wid} type="people" id={r.person_id as string} name={r.person_name as string} canEdit={canEdit} onSave={set("person_id")} />
     </>
@@ -522,10 +530,148 @@ function formatBytes(n: number): string {
   return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function PersonSequencesCard({ wid, personId, hasEmail, canEdit }: { wid: string; personId: string; hasEmail: boolean; canEdit: boolean }) {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const [picking, setPicking] = useState(false);
+  const [seqId, setSeqId] = useState("");
+  const enrollKey = ["w", wid, "people", personId, "enrollments"];
+
+  interface Enrollment {
+    id: string;
+    sequence_id: string;
+    sequence_name: string;
+    current_step: number;
+    total_steps: number;
+    next_step: { delay_days: number; subject: string } | null;
+    next_run_at: number | null;
+    status: "active" | "paused" | "replied" | "completed";
+  }
+
+  const enrollments = useQuery({
+    queryKey: enrollKey,
+    queryFn: () => api<{ items: Enrollment[] }>(`/w/${wid}/people/${personId}/enrollments`).then((r) => r.items),
+  });
+  const sequences = useQuery({
+    queryKey: ["w", wid, "sequences"],
+    queryFn: () => api<{ items: { id: string; name: string; enabled: boolean }[] }>(`/w/${wid}/sequences`).then((r) => r.items),
+    enabled: picking,
+  });
+
+  const enroll = useMutation({
+    mutationFn: () => api(`/w/${wid}/sequences/${seqId}/enroll`, { body: { person_id: personId } }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: enrollKey });
+      setPicking(false);
+      setSeqId("");
+      toast({ message: "Enrolled in sequence", tone: "info" });
+    },
+    onError: (e) => toast({ message: e.message, tone: "error" }),
+  });
+
+  const sendNext = useMutation({
+    mutationFn: (eid: string) => api(`/w/${wid}/sequences/enrollments/${eid}/send-next`, { method: "POST" }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: enrollKey });
+      invalidateRecords(qc, wid);
+      toast({ message: "Sequence step sent and logged", tone: "info" });
+    },
+    onError: (e) => toast({ message: e.message, tone: "error" }),
+  });
+
+  const toggleStatus = useMutation({
+    mutationFn: ({ eid, status }: { eid: string; status: "active" | "paused" }) =>
+      api(`/w/${wid}/sequences/enrollments/${eid}`, { method: "PATCH", body: { status } }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: enrollKey }),
+    onError: (e) => toast({ message: e.message, tone: "error" }),
+  });
+
+  const tone = (s: Enrollment["status"]) => (s === "active" ? "accent" : s === "replied" || s === "completed" ? "success" : "neutral");
+
+  return (
+    <Card
+      title="Sequences"
+      actions={
+        canEdit && hasEmail && (
+          <Button size="sm" onClick={() => setPicking((v) => !v)}>
+            {picking ? "Close" : "Enroll"}
+          </Button>
+        )
+      }
+    >
+      {picking && canEdit && (
+        <div className="mb-3 flex items-center gap-2">
+          <Select aria-label="Choose sequence" className="h-8 flex-1 text-xs" value={seqId} onChange={(e) => setSeqId(e.target.value)}>
+            <option value="">Choose a sequence…</option>
+            {(sequences.data ?? [])
+              .filter((s) => s.enabled)
+              .map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.name}
+                </option>
+              ))}
+          </Select>
+          <Button size="sm" variant="primary" disabled={!seqId} loading={enroll.isPending} onClick={() => enroll.mutate()}>
+            Start
+          </Button>
+        </div>
+      )}
+      {!enrollments.data?.length ? (
+        <p className="text-sm text-muted">
+          {hasEmail
+            ? "Enroll this contact in a multi-step follow-up sequence. Auto-pauses if they reply."
+            : "Add an email address to enroll this contact in a follow-up sequence."}
+        </p>
+      ) : (
+        <ul className="space-y-2.5 text-sm">
+          {enrollments.data.map((e) => (
+            <li key={e.id} className="rounded-md border border-border bg-surface p-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="truncate font-medium">{e.sequence_name}</span>
+                <Badge tone={tone(e.status)}>{e.status}</Badge>
+              </div>
+              <p className="mt-0.5 text-xs text-muted">
+                Step {Math.min(e.current_step, e.total_steps)} of {e.total_steps}
+                {e.status === "active" && e.next_step ? ` · Next: ${e.next_step.subject}` : ""}
+              </p>
+              {canEdit && (e.status === "active" || e.status === "paused") && (
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {e.status === "active" && e.next_step && (
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      loading={sendNext.isPending && sendNext.variables === e.id}
+                      onClick={() => sendNext.mutate(e.id)}
+                    >
+                      Send step {e.current_step + 1}
+                    </Button>
+                  )}
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => toggleStatus.mutate({ eid: e.id, status: e.status === "active" ? "paused" : "active" })}
+                  >
+                    {e.status === "active" ? "Pause" : "Resume"}
+                  </Button>
+                </div>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </Card>
+  );
+}
+
 function AttachmentsCard({ wid, type, id, items, canEdit }: { wid: string; type: RecordType; id: string; items: Rec[]; canEdit: boolean }) {
   const qc = useQueryClient();
   const toast = useToast();
   const inputRef = useRef<HTMLInputElement>(null);
+  const usage = useQuery({
+    queryKey: ["w", wid, "attachments-usage"],
+    queryFn: () => api<{ used_bytes: number; quota_bytes: number; count: number }>(`/w/${wid}/attachments/usage`),
+    staleTime: 60_000,
+  });
 
   const upload = useMutation({
     mutationFn: async (file: File) => {
@@ -541,6 +687,7 @@ function AttachmentsCard({ wid, type, id, items, canEdit }: { wid: string; type:
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["w", wid, type, id] });
+      qc.invalidateQueries({ queryKey: ["w", wid, "attachments-usage"] });
       toast({ message: "File attached", tone: "info" });
     },
     onError: (e) => toast({ message: e.message, tone: "error" }),
@@ -550,6 +697,7 @@ function AttachmentsCard({ wid, type, id, items, canEdit }: { wid: string; type:
     mutationFn: (aid: string) => api(`/w/${wid}/attachments/${aid}`, { method: "DELETE" }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["w", wid, type, id] });
+      qc.invalidateQueries({ queryKey: ["w", wid, "attachments-usage"] });
       toast({ message: "File removed", tone: "info" });
     },
     onError: (e) => toast({ message: e.message, tone: "error" }),
@@ -603,6 +751,11 @@ function AttachmentsCard({ wid, type, id, items, canEdit }: { wid: string; type:
             </li>
           ))}
         </ul>
+      )}
+      {usage.data && (
+        <p className="mt-3 text-[11px] text-muted">
+          Workspace storage: {formatBytes(usage.data.used_bytes)} of {formatBytes(usage.data.quota_bytes)} used
+        </p>
       )}
     </Card>
   );

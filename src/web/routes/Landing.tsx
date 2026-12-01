@@ -273,6 +273,56 @@ export function LandingPage({ signedIn = false }: { signedIn?: boolean }) {
           </div>
         </section>
 
+        {/* Comparison strip */}
+        <section id="compare" className="border-t border-border bg-surface/60">
+          <div className="mx-auto max-w-6xl px-4 py-16 sm:px-6 sm:py-24">
+            <div className="max-w-2xl">
+              <p className="text-xs font-semibold uppercase tracking-wider text-accent">Clearline vs. legacy CRMs</p>
+              <h2 className="mt-2 text-2xl font-semibold tracking-tight sm:text-3xl">
+                Everything you need to close, without the enterprise drag.
+              </h2>
+            </div>
+            <div className="mt-8 overflow-x-auto rounded-xl border border-border bg-bg">
+              <table className="w-full min-w-[540px] border-collapse text-left text-sm">
+                <thead>
+                  <tr className="border-b border-border bg-surface text-xs uppercase tracking-wider text-muted">
+                    <th className="px-4 py-3 font-semibold">Capability</th>
+                    <th className="px-4 py-3 font-semibold text-accent">Clearline</th>
+                    <th className="px-4 py-3 font-semibold">Legacy CRMs</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border/70">
+                  {[
+                    ["Speed & search", "Sub-50ms edge search, keyboard-first ⌘K, offline PWA", "Multi-second reloads and cluttered menus"],
+                    ["Data isolation", "Dedicated SQLite database per workspace", "Shared multi-tenant tables"],
+                    ["Quotes & sign-off", "Built-in price book, PDF, and 1-click online acceptance", "Separate CPQ & e-sign add-ons"],
+                    ["Lead capture & sequences", "Embeddable forms, email BCC/reply capture & follow-up sequences", "Paid marketing hubs & fragile Zapier chains"],
+                    ["Data ownership", "1-click full JSON/CSV export, 30-day rewind, GDPR erasure", "Export caps and vendor lock-in"],
+                  ].map(([cap, ours, theirs]) => (
+                    <tr key={cap}>
+                      <td className="px-4 py-3 font-medium">{cap}</td>
+                      <td className="px-4 py-3 text-fg">
+                        <span className="mr-1.5 text-success">✓</span>
+                        {ours}
+                      </td>
+                      <td className="px-4 py-3 text-muted">{theirs}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        {/* FAQ */}
+        <section id="faq" className="mx-auto max-w-4xl px-4 py-16 sm:px-6 sm:py-24">
+          <div className="text-center">
+            <p className="text-xs font-semibold uppercase tracking-wider text-accent">FAQ</p>
+            <h2 className="mt-2 text-2xl font-semibold tracking-tight sm:text-3xl">Common questions</h2>
+          </div>
+          <FaqList />
+        </section>
+
         {/* Final CTA */}
         <section className="border-t border-border bg-surface">
           <div className="mx-auto flex max-w-4xl flex-col items-center px-4 py-16 text-center sm:px-6 sm:py-20">
@@ -296,26 +346,102 @@ export function LandingPage({ signedIn = false }: { signedIn?: boolean }) {
       </main>
 
       <footer className="border-t border-border bg-bg">
-        <div className="mx-auto flex max-w-6xl flex-col items-center justify-between gap-4 px-4 py-8 text-xs text-muted sm:flex-row sm:px-6">
-          <div className="flex items-center gap-2">
-            <img src="/favicon.svg" alt="" className="size-5 rounded" />
-            <span className="font-medium text-fg">Clearline</span>
-            <span>·</span>
-            <span>The fast CRM built for closing, not data entry.</span>
+        <div className="mx-auto max-w-6xl px-4 py-10 text-xs text-muted sm:px-6">
+          <div className="flex flex-col justify-between gap-6 md:flex-row md:items-center">
+            <div className="flex items-center gap-2">
+              <img src="/favicon.svg" alt="" className="size-5 rounded" />
+              <span className="font-medium text-fg">Clearline</span>
+              <span>·</span>
+              <span>The fast CRM built for closing, not data entry.</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+              <a href="#features" className="hover:text-fg">
+                Features
+              </a>
+              <a href="#compare" className="hover:text-fg">
+                Compare
+              </a>
+              <a href="#faq" className="hover:text-fg">
+                FAQ
+              </a>
+              <Link to={signedIn ? "/app" : "/login"} search={signedIn ? undefined : { next: undefined, error: undefined }} className="font-medium text-fg hover:text-accent">
+                {signedIn ? "Workspace" : "Sign in"}
+              </Link>
+            </div>
           </div>
-          <div className="flex items-center gap-5">
-            <a href="#features" className="hover:text-fg">
-              Features
-            </a>
-            <a href="#ownership" className="hover:text-fg">
-              Security
-            </a>
-            <Link to={signedIn ? "/app" : "/login"} search={signedIn ? undefined : { next: undefined, error: undefined }} className="font-medium text-fg hover:text-accent">
-              {signedIn ? "Workspace" : "Sign in"}
-            </Link>
+          <div className="mt-6 flex flex-col justify-between gap-3 border-t border-border/70 pt-6 sm:flex-row sm:items-center">
+            <span>© {new Date().getFullYear()} Clearline. All rights reserved.</span>
+            <nav aria-label="Legal" className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+              <Link to="/legal/$doc" params={{ doc: "privacy" }} className="hover:text-fg">
+                Privacy Policy
+              </Link>
+              <Link to="/legal/$doc" params={{ doc: "terms" }} className="hover:text-fg">
+                Terms of Service
+              </Link>
+              <Link to="/legal/$doc" params={{ doc: "security" }} className="hover:text-fg">
+                Security
+              </Link>
+              <Link to="/legal/$doc" params={{ doc: "cookies" }} className="hover:text-fg">
+                Cookies
+              </Link>
+              <Link to="/legal/$doc" params={{ doc: "dpa" }} className="hover:text-fg">
+                DPA
+              </Link>
+              <Link to="/legal/$doc" params={{ doc: "subprocessors" }} className="hover:text-fg">
+                Sub-processors
+              </Link>
+            </nav>
           </div>
         </div>
       </footer>
+    </div>
+  );
+}
+
+const FAQS = [
+  {
+    q: "How hard is it to import our existing contacts and deals?",
+    a: "You can drag-and-drop CSV files from HubSpot, Pipedrive, Salesforce, or spreadsheets directly in Settings → Data. Clearline auto-maps columns, links contacts to companies, and deduplicates by email and domain.",
+  },
+  {
+    q: "How is our workspace data isolated and secured?",
+    a: "Every workspace runs in its own isolated SQLite database backed by Cloudflare Durable Objects—never mixed into shared multi-tenant tables. Auth is passwordless (passkeys, magic links, SSO), with role-based access, nightly backups, 30-day point-in-time rewind, and an admin security audit log.",
+  },
+  {
+    q: "Does Clearline train AI models on our customer records?",
+    a: "No. AI briefings and follow-up drafts run only when a team member explicitly triggers them, and your workspace data is never used to train public AI models.",
+  },
+  {
+    q: "Can we export all our data if we ever leave?",
+    a: "Yes—zero lock-in. Export filtered views as formula-safe CSVs anytime, or download a complete workspace backup in NDJSON plus GDPR per-person privacy exports and one-click erasure.",
+  },
+  {
+    q: "Does Clearline work offline or on mobile?",
+    a: "Clearline is a responsive Progressive Web App (PWA). Recently viewed workspace data is cached locally in IndexedDB and cleared automatically on sign-out, so you can check accounts and deal notes even on a flight.",
+  },
+] as const;
+
+function FaqList() {
+  const [openIdx, setOpenIdx] = useState<number | null>(0);
+  return (
+    <div className="mt-8 divide-y divide-border rounded-xl border border-border bg-surface">
+      {FAQS.map((item, i) => {
+        const open = openIdx === i;
+        return (
+          <div key={item.q}>
+            <button
+              type="button"
+              aria-expanded={open}
+              onClick={() => setOpenIdx(open ? null : i)}
+              className="flex w-full items-center justify-between gap-4 px-5 py-4 text-left text-sm font-medium transition hover:bg-surface-2/60"
+            >
+              <span>{item.q}</span>
+              <span className="shrink-0 font-mono text-base text-muted">{open ? "−" : "+"}</span>
+            </button>
+            {open && <p className="px-5 pb-4 text-sm leading-relaxed text-muted">{item.a}</p>}
+          </div>
+        );
+      })}
     </div>
   );
 }

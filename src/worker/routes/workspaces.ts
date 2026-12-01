@@ -111,6 +111,7 @@ workspaceAdmin.post("/invites", async (c) => {
   )
     .bind(id, m.workspace_id, email, role, await sha256(token), c.get("user").id, now, now + 7 * DAY)
     .run();
+  await workspaceStub(c.env, m.workspace_id).logSecurityEvent("member_invited", "members", id, c.get("user").id, { email, role });
   const url = `${c.env.APP_URL}/invite#token=${token}`;
   if (exposeDevLinks(c)) {
     console.log(`[dev] invite link for ${email}: ${url}`);
@@ -154,6 +155,7 @@ workspaceAdmin.patch("/members/:uid", async (c) => {
       .bind(Date.now(), wid, uid)
       .run();
   }
+  await workspaceStub(c.env, wid).logSecurityEvent("member_role_changed", "members", uid, c.get("user").id, { role });
   return c.json({ ok: true });
 });
 
@@ -172,5 +174,6 @@ workspaceAdmin.delete("/members/:uid", async (c) => {
     c.env.DB.prepare(`DELETE FROM invites WHERE workspace_id = ? AND invited_by = ? AND accepted_at IS NULL`).bind(wid, uid),
   ]);
   await workspaceStub(c.env, wid).disconnectUser(uid);
+  await workspaceStub(c.env, wid).logSecurityEvent("member_removed", "members", uid, c.get("user").id, { self });
   return c.body(null, 204);
 });

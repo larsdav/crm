@@ -15,7 +15,9 @@ import {
   recordInput,
 } from "../../shared/schema";
 import { type AppEnv, type Ctx, jsonBody, parse, parseIfMatch, requireRole, workspaceStub } from "../lib/context";
+import { dispatchChatAlerts } from "../lib/chat-alerts";
 import { AppError } from "../lib/errors";
+import { sendActionEmail } from "../lib/mail";
 import { hybridSearch } from "../lib/search";
 
 /** Tenant-scoped CRM routes, mounted at /api/w/:wid. Membership is verified upstream. */
@@ -103,7 +105,60 @@ crm.delete("/objects/:id", async (c) => {
 crm.post("/notes", async (c) => {
   requireRole(c, "member");
   const input = parse(noteInput, await jsonBody(c));
-  return c.json(await stub(c).addNote(input, actor(c)), 201);
+  const note = await stub(c).addNote(input, actor(c));
+  const rawMentions = [...input.body.matchAll(/(?:^|[\s(])@([A-Za-z0-9._%+-]+(?:@[A-Za-z0-9.-]+\.[A-Za-z]{2,})?)/g)].map((m) => m[1].toLowerCase());
+  if (rawMentions.length > 0) {
+    const wid = c.get("membership").workspace_id;
+    const me = c.get("user");
+    const { results: members } = await c.env.DB.prepare(
+      `SELECT u.id, u.email, u.name FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.workspace_id = ?`,
+    )
+      .bind(wid)
+      .all<{ id: string; email: string; name: string | null }>();
+    const targets = new Map<string, { email: string; name: string | null }>();
+    for (const token of rawMentions) {
+      for (const m of members) {
+        if (m.id === me.id) continue;
+        const emailLower = m.email.toLowerCase();
+        const localPart = emailLower.split("@")[0];
+        const firstName = (m.name ?? "").trim().split(/\s+/)[0]?.toLowerCase() ?? "";
+        const handle = (m.name ?? "").trim().toLowerCase().replace(/\s+/g, "");
+        if (token === emailLower || token === localPart || (firstName && token === firstName) || (handle && token === handle)) {
+          targets.set(m.id, { email: m.email, name: m.name });
+        }
+      }
+    }
+    if (targets.size > 0) {
+      const linkPath = `/w/${wid}/${input.target_type}/${input.target_id}`;
+      const url = `${c.env.APP_URL}${linkPath}`;
+      const who = me.name ?? me.email;
+      const snippet = input.body.length > 240 ? `${input.body.slice(0, 240)}…` : input.body;
+      const doStub = stub(c);
+      for (const targetUserId of targets.keys()) {
+        await doStub.createNotification({
+          user_id: targetUserId,
+          type: "mention",
+          title: `${who} mentioned you`,
+          body: snippet,
+          link: linkPath,
+        });
+      }
+      c.executionCtx.waitUntil(
+        Promise.allSettled(
+          [...targets.values()].map((t) =>
+            sendActionEmail(c.env, {
+              to: t.email,
+              subject: `${who} mentioned you in Clearline`,
+              intro: `${who} mentioned you in a ${input.type}: "${snippet}"`,
+              cta: "Open record",
+              url,
+            }),
+          ),
+        ),
+      );
+    }
+  }
+  return c.json(note, 201);
 });
 crm.delete("/activities/:id", async (c) => {
   requireRole(c, "member");
@@ -175,8 +230,28 @@ crm.patch("/:type/:id", async (c) => {
   requireRole(c, "member");
   const type = objectType(c);
   const patch = parse(inputSchemas[type].partial(), await jsonBody(c));
+  const id = recordId(c);
   // Optimistic concurrency: clients send If-Match: "<version>".
-  return c.json(await stub(c).update(type, recordId(c), patch, actor(c), parseIfMatch(c)));
+  const updated = (await stub(c).update(type, id, patch, actor(c), parseIfMatch(c))) as unknown as Record<string, unknown>;
+  if (type === "deals" && "stage_id" in patch && updated.stage_kind === "won") {
+    const wid = c.get("membership").workspace_id;
+    const amt =
+      typeof updated.amount_minor === "number" && updated.amount_minor > 0
+        ? new Intl.NumberFormat("en-US", { style: "currency", currency: String(updated.currency ?? "USD") }).format(updated.amount_minor / 100)
+        : "—";
+    c.executionCtx.waitUntil(
+      dispatchChatAlerts(c.env, wid, "deal_won", {
+        title: `Deal won: ${String(updated.name ?? "Deal")}`,
+        summary: `${c.get("user").name ?? c.get("user").email} marked *${String(updated.name ?? "Deal")}* as won.`,
+        fields: [
+          { label: "Amount", value: amt },
+          { label: "Company", value: String(updated.company_name ?? "—") },
+        ],
+        url: `${c.env.APP_URL}/w/${wid}/deals/${id}`,
+      }),
+    );
+  }
+  return c.json(updated);
 });
 
 crm.delete("/:type/:id", async (c) => {

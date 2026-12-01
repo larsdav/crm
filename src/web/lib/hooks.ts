@@ -34,7 +34,7 @@ export function useDebounced<T>(value: T, ms: number): T {
  * mutations leave them alone; they're refreshed by their own mutations (and by live
  * "fields"/"objects"/"pipelines" events).
  */
-const CONFIG_KEYS = new Set(["pipelines", "fields", "objects", "features", "members", "api-keys", "webhooks", "automations", "exports", "backups"]);
+const CONFIG_KEYS = new Set(["pipelines", "fields", "objects", "features", "members", "api-keys", "webhooks", "automations", "exports", "backups", "tags", "notifications"]);
 const isConfigKey = (key: readonly unknown[]) => CONFIG_KEYS.has(String(key[2])) || (key[2] === "reports" && key[3] !== "run");
 
 /** When this tab last refreshed after one of its own changes (used to skip the live-feed echo). */
@@ -60,7 +60,13 @@ export function invalidateConfig(qc: QueryClient, wid: string, ...keys: string[]
 }
 
 /** Which configuration a live change event touches, if any. */
-const LIVE_CONFIG: Record<string, string[]> = { fields: ["fields", "reports"], objects: ["objects", "fields", "reports"], pipelines: ["pipelines"] };
+const LIVE_CONFIG: Record<string, string[]> = {
+  fields: ["fields", "reports"],
+  objects: ["objects", "fields", "reports"],
+  pipelines: ["pipelines"],
+  tags: ["tags"],
+  notifications: ["notifications"],
+};
 
 /**
  * Subscribe to the workspace's live change feed. Each change marks the affected

@@ -1,14 +1,13 @@
 /*
- * Offline support: caches the app itself (HTML shell and hashed assets), never
- * API responses. Recently viewed data is kept by the app in IndexedDB and
- * cleared on sign-out.
+ * Offline support: caches the app shell and hashed assets, never API responses.
+ * Recently viewed workspace data is kept in IndexedDB and cleared on sign-out.
  */
-const SHELL = "crm-shell-v1";
-const ASSETS = "crm-assets-v1";
-const MAX_ASSETS = 120;
+const SHELL = "clearline-shell-v2";
+const ASSETS = "clearline-assets-v2";
+const MAX_ASSETS = 140;
 
 self.addEventListener("install", (event) => {
-  event.waitUntil(caches.open(SHELL).then((c) => c.addAll(["/", "/favicon.svg", "/manifest.webmanifest"])));
+  event.waitUntil(caches.open(SHELL).then((c) => c.addAll(["/", "/app", "/favicon.svg", "/manifest.webmanifest"])));
   self.skipWaiting();
 });
 
@@ -29,13 +28,19 @@ self.addEventListener("fetch", (event) => {
 
   // Page loads: network first (fresh deploys), fall back to the cached shell offline.
   if (req.mode === "navigate") {
+    const shellKey = url.pathname.startsWith("/w/") || url.pathname === "/app" ? "/app" : "/";
     event.respondWith(
       fetch(req)
         .then((res) => {
-          if (res.ok) caches.open(SHELL).then((c) => c.put("/", res.clone()));
+          if (res.ok) caches.open(SHELL).then((c) => c.put(shellKey, res.clone()));
           return res;
         })
-        .catch(() => caches.match("/").then((r) => r || new Response("Offline", { status: 503 }))),
+        .catch(() =>
+          caches
+            .match(shellKey)
+            .then((r) => r || caches.match("/"))
+            .then((r) => r || new Response("Offline", { status: 503 })),
+        ),
     );
     return;
   }

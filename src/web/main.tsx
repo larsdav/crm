@@ -10,7 +10,16 @@ import { clearOfflineData, PERSIST_MAX_AGE, persister, registerServiceWorker, sh
 import "./styles.css";
 
 const isPublicPath = (p: string) =>
-  p === "/" || p.startsWith("/login") || p.startsWith("/auth/") || p.startsWith("/invite") || p.startsWith("/q/") || p.startsWith("/f/");
+  p === "/" ||
+  p.startsWith("/login") ||
+  p.startsWith("/auth/") ||
+  p.startsWith("/invite") ||
+  p.startsWith("/q/") ||
+  p.startsWith("/f/") ||
+  p.startsWith("/book/") ||
+  p.startsWith("/legal/") ||
+  p === "/privacy" ||
+  p === "/terms";
 
 const onAuthError = (err: unknown) => {
   if (err instanceof ApiError && err.status === 401 && !isPublicPath(location.pathname)) {

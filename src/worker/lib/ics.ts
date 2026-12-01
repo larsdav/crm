@@ -11,6 +11,8 @@ export interface CalendarEvent {
   /** Either an ISO YYYY-MM-DD all-day date, or an epoch-ms timestamp. */
   allDayDate?: string;
   startMs?: number;
+  endMs?: number;
+  location?: string | null;
   updatedMs?: number;
 }
 
@@ -79,11 +81,12 @@ export function buildIcsFeed(calName: string, events: CalendarEvent[], now = Dat
       lines.push(`DTEND;VALUE=DATE:${nextDate(e.allDayDate)}`);
     } else if (e.startMs != null) {
       lines.push(`DTSTART:${fmtUtc(e.startMs)}`);
-      lines.push(`DTEND:${fmtUtc(e.startMs + 30 * 60_000)}`);
+      lines.push(`DTEND:${fmtUtc(e.endMs ?? e.startMs + 30 * 60_000)}`);
     } else {
       lines.push(`DTSTART:${stamp}`);
     }
     lines.push(`SUMMARY:${escapeIcs(e.summary)}`);
+    if (e.location) lines.push(`LOCATION:${escapeIcs(e.location)}`);
     if (e.description) lines.push(`DESCRIPTION:${escapeIcs(e.description)}`);
     if (e.url) lines.push(`URL:${e.url}`);
     lines.push("END:VEVENT");

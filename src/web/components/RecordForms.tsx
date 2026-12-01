@@ -4,7 +4,7 @@ import { type FormEvent, useEffect, useState } from "react";
 import { api, ApiError, type Page, type Rec } from "../lib/api";
 import { fromDateInput, personName, TYPE_LABEL } from "../lib/format";
 import { invalidateConfig, invalidateRecords, useDebounced, useMembers, useObjects, usePipelines } from "../lib/hooks";
-import { Button, Dialog, Field, Input, Select, Textarea, useToast } from "./ui";
+import { Button, cx, Dialog, Field, Input, Select, Textarea, useToast } from "./ui";
 
 export type CreateType = "people" | "companies" | "deals" | "tasks" | "records";
 
@@ -212,6 +212,31 @@ export function CreateDialog({
 
   return (
     <Dialog open={!!state} onClose={onClose} title={`New ${(objectDef?.singular ?? TYPE_LABEL[type].one).toLowerCase()}`}>
+      {type !== "records" && (
+        <div role="tablist" aria-label="Record type" className="mb-3 flex gap-1 rounded-md border border-border bg-surface p-0.5">
+          {(["people", "companies", "deals", "tasks"] as const).map((t) => (
+            <button
+              key={t}
+              type="button"
+              role="tab"
+              aria-selected={type === t}
+              onClick={() => {
+                if (type !== t) {
+                  setType(t);
+                  setValues({});
+                  setErrors({});
+                }
+              }}
+              className={cx(
+                "flex-1 rounded px-2 py-1 text-xs font-medium transition-colors",
+                type === t ? "bg-accent-soft text-accent" : "text-muted hover:text-fg",
+              )}
+            >
+              {TYPE_LABEL[t].one}
+            </button>
+          ))}
+        </div>
+      )}
       <form onSubmit={submit} className="space-y-3" noValidate autoComplete="off">
         {type === "people" && (
           <>
@@ -336,6 +361,17 @@ export function CreateDialog({
                 )}
               </Field>
             </div>
+            <Field label="Repeat">
+              {(p) => (
+                <Select {...p} value={(values.recurrence as string) ?? ""} onChange={(e) => set("recurrence")(e.target.value || null)}>
+                  <option value="">Does not repeat</option>
+                  <option value="daily">Daily</option>
+                  <option value="weekly">Weekly</option>
+                  <option value="biweekly">Every 2 weeks</option>
+                  <option value="monthly">Monthly</option>
+                </Select>
+              )}
+            </Field>
             <Field label="Notes">{(p) => <Textarea {...p} {...text("notes")} />}</Field>
           </>
         )}

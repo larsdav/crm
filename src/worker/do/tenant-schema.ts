@@ -492,4 +492,131 @@ export const TENANT_MIGRATIONS: string[] = [
   ALTER TABLE quotes ADD COLUMN accepted_ip TEXT;
   CREATE UNIQUE INDEX quotes_share_token ON quotes(share_token_hash) WHERE share_token_hash IS NOT NULL;
   `,
+  /* 15: stage rotting threshold, deal lost reason, recurring tasks, follow-up sequences */ `
+  ALTER TABLE stages ADD COLUMN rotting_days INTEGER NOT NULL DEFAULT 14;
+  ALTER TABLE deals ADD COLUMN lost_reason TEXT;
+  ALTER TABLE tasks ADD COLUMN recurrence TEXT CHECK (recurrence IS NULL OR recurrence IN ('daily', 'weekly', 'biweekly', 'monthly'));
+
+  CREATE TABLE sequences (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    steps TEXT NOT NULL DEFAULT '[]',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE sequence_enrollments (
+    id TEXT PRIMARY KEY,
+    sequence_id TEXT NOT NULL REFERENCES sequences(id) ON DELETE CASCADE,
+    person_id TEXT NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+    current_step INTEGER NOT NULL DEFAULT 0,
+    next_run_at INTEGER,
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused', 'replied', 'completed')),
+    created_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE INDEX seq_enroll_person ON sequence_enrollments(person_id, status);
+  CREATE INDEX seq_enroll_due ON sequence_enrollments(status, next_run_at);
+  `,
+  /* 16: auto-sequence schedule, revenue goals, global tags, notifications, booking links, Slack/Teams chat alerts */ `
+  ALTER TABLE sequences ADD COLUMN auto_send INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE sequences ADD COLUMN weekdays_only INTEGER NOT NULL DEFAULT 1;
+  ALTER TABLE sequences ADD COLUMN send_start_hour INTEGER NOT NULL DEFAULT 8;
+  ALTER TABLE sequences ADD COLUMN send_end_hour INTEGER NOT NULL DEFAULT 18;
+  ALTER TABLE sequences ADD COLUMN timezone TEXT NOT NULL DEFAULT 'UTC';
+
+  CREATE TABLE revenue_goals (
+    id TEXT PRIMARY KEY,
+    period TEXT NOT NULL,
+    owner_id TEXT,
+    currency TEXT NOT NULL DEFAULT 'USD',
+    target_minor INTEGER NOT NULL,
+    created_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE UNIQUE INDEX revenue_goals_scope ON revenue_goals(period, coalesce(owner_id, ''), currency);
+
+  CREATE TABLE tags (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    color TEXT NOT NULL DEFAULT 'indigo',
+    created_at INTEGER NOT NULL
+  );
+  CREATE UNIQUE INDEX tags_name_ci ON tags(lower(name));
+
+  CREATE TABLE record_tags (
+    object_type TEXT NOT NULL CHECK (object_type IN ('people', 'companies', 'deals')),
+    object_id TEXT NOT NULL,
+    tag_id TEXT NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (object_type, object_id, tag_id)
+  ) WITHOUT ROWID;
+  CREATE INDEX record_tags_tag ON record_tags(tag_id, object_type);
+
+  CREATE TABLE notifications (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    type TEXT NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    link TEXT,
+    read_at INTEGER,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX notifications_user ON notifications(user_id, read_at, created_at DESC);
+
+  CREATE TABLE booking_links (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    token_preview TEXT NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    duration_min INTEGER NOT NULL DEFAULT 30,
+    days_of_week TEXT NOT NULL DEFAULT '[1,2,3,4,5]',
+    start_hour INTEGER NOT NULL DEFAULT 9,
+    end_hour INTEGER NOT NULL DEFAULT 17,
+    timezone TEXT NOT NULL DEFAULT 'UTC',
+    location TEXT NOT NULL DEFAULT 'Video call',
+    create_deal INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    bookings_count INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE bookings (
+    id TEXT PRIMARY KEY,
+    link_id TEXT NOT NULL REFERENCES booking_links(id) ON DELETE CASCADE,
+    host_user_id TEXT NOT NULL,
+    person_id TEXT,
+    deal_id TEXT,
+    guest_name TEXT NOT NULL,
+    guest_email TEXT NOT NULL,
+    start_at INTEGER NOT NULL,
+    end_at INTEGER NOT NULL,
+    notes TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX bookings_link_time ON bookings(link_id, start_at);
+
+  CREATE TABLE chat_alerts (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    provider TEXT NOT NULL CHECK (provider IN ('slack', 'teams')),
+    url TEXT NOT NULL,
+    events TEXT NOT NULL DEFAULT '[]',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_status INTEGER,
+    last_at INTEGER,
+    created_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  `,
 ];

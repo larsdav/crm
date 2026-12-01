@@ -67,16 +67,19 @@ phase2.post("/api-keys", async (c) => {
   )
     .bind(id, wid, name, key.slice(0, 10), await sha256(key), role, c.get("user").id, Date.now())
     .run();
+  await stub(c).logSecurityEvent("api_key_created", "api_keys", id, c.get("user").id, { name, role });
   // The only time the full key is ever returned.
   return c.json({ id, name, role, key }, 201);
 });
 
 phase2.delete("/api-keys/:id", async (c) => {
   requireHumanAdmin(c);
+  const keyId = idParam(c);
   const res = await c.env.DB.prepare(`UPDATE api_keys SET revoked_at = ? WHERE id = ? AND workspace_id = ? AND revoked_at IS NULL`)
-    .bind(Date.now(), idParam(c), c.get("membership").workspace_id)
+    .bind(Date.now(), keyId, c.get("membership").workspace_id)
     .run();
   if (!res.meta.changes) throw new AppError("not_found", "API key not found");
+  await stub(c).logSecurityEvent("api_key_revoked", "api_keys", keyId, c.get("user").id, {});
   return c.body(null, 204);
 });
 

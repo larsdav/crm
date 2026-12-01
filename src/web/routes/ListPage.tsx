@@ -1,13 +1,23 @@
+import { Link } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ListFilter } from "../../shared/extras";
 import { BulkBar, FilterBar, type FilterFieldOption, type SavedView, SavedViewsBar } from "../components/ListControls";
 import { type Column, RecordTable } from "../components/RecordTable";
 import { useWorkspace } from "../components/Shell";
+import { TagBadge, TagFilterBar } from "../components/TagBadge";
 import { Button, EmptyState, Input, Select } from "../components/ui";
 import type { Rec } from "../lib/api";
-import { downloadCsv } from "../lib/exportCsv";
 import { personName, relative } from "../lib/format";
 import { useFields } from "../lib/hooks";
+
+function buildExportUrl(wid: string, type: string, params: Record<string, string | undefined>): string {
+  const qs = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v) qs.set(k, v);
+  }
+  const s = qs.toString();
+  return `/api/w/${wid}/export/${type}.csv${s ? `?${s}` : ""}`;
+}
 
 export function useDebouncedState(initial = "", ms = 200): [string, string, (v: string) => void] {
   const [value, setValue] = useState(initial);
@@ -108,6 +118,7 @@ export function PeoplePage() {
   const [q, dq, setQ] = useDebouncedState();
   const [sort, setSort] = useState("updated_desc");
   const [mine, setMine] = useState(false);
+  const [tagId, setTagId] = useState<string | undefined>(undefined);
   const [filters, setFilters] = useState<ListFilter[]>([]);
   const [activeView, setActiveView] = useState<string | null>(null);
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
@@ -140,27 +151,35 @@ export function PeoplePage() {
     setQ("");
     setSort("updated_desc");
     setMine(false);
+    setTagId(undefined);
     setFilters([]);
     setSelected(new Set());
   };
 
   const exportCsv = () => {
-    const customDefs = (fields.data ?? []).filter((f) => f.object_type === "people");
-    const headers = ["First name", "Last name", "Email", "Phone", "Title", "Company", ...customDefs.map((f) => f.label)];
-    const data = rowsRef.current.map((r) => [
-      r.first_name ?? "",
-      r.last_name ?? "",
-      r.email ?? "",
-      r.phone ?? "",
-      r.title ?? "",
-      r.company_name ?? "",
-      ...customDefs.map((f) => r.custom?.[f.key] ?? ""),
-    ]);
-    downloadCsv(`people-${new Date().toISOString().slice(0, 10)}.csv`, headers, data);
+    window.location.assign(
+      buildExportUrl(wid, "people", {
+        q: dq || undefined,
+        sort,
+        owner_id: mine ? userId : undefined,
+        tag_id: tagId,
+        filters: filters.length ? JSON.stringify(filters) : undefined,
+      }),
+    );
   };
 
   const columns: Column[] = [
-    { key: "name", label: "Name", width: "minmax(180px,2fr)", render: (r) => personName(r) },
+    {
+      key: "name",
+      label: "Name",
+      width: "minmax(180px,2fr)",
+      render: (r) => (
+        <span className="flex flex-wrap items-center gap-1.5">
+          <span>{personName(r)}</span>
+          {r.tags?.slice(0, 2).map((t) => <TagBadge key={t.id} tag={t} />)}
+        </span>
+      ),
+    },
     { key: "email", label: "Email", width: "minmax(180px,2fr)", render: (r) => (r.email as string) ?? "—" },
     { key: "title", label: "Title", width: "minmax(120px,1fr)", render: (r) => (r.title as string) ?? "—" },
     { key: "company", label: "Company", width: "minmax(120px,1fr)", render: (r) => (r.company_name as string) ?? "—" },
@@ -180,6 +199,16 @@ export function PeoplePage() {
             </option>
           ))}
         </Select>
+        {canEdit && (
+          <Link
+            to="/w/$wid/settings"
+            params={{ wid }}
+            search={{ section: "data" }}
+            className="inline-flex h-9 items-center rounded-md border border-border bg-bg px-3 text-sm font-medium text-fg hover:bg-surface-2"
+          >
+            Duplicates
+          </Link>
+        )}
         <Button onClick={exportCsv}>Export CSV</Button>
         {canEdit && (
           <Button variant="primary" onClick={() => openCreate("people")}>
@@ -196,6 +225,7 @@ export function PeoplePage() {
         onReset={resetView}
       />
       <FilterBar fields={filterFields} filters={filters} onChange={setFilters} />
+      <TagFilterBar wid={wid} activeTagId={tagId} onChange={setTagId} />
       {canEdit && <BulkBar wid={wid} type="people" selected={selected} onClear={() => setSelected(new Set())} />}
       <div className="min-h-0 flex-1">
         <RecordTable
@@ -205,6 +235,7 @@ export function PeoplePage() {
             q: dq || undefined,
             sort,
             owner_id: mine ? userId : undefined,
+            tag_id: tagId,
             filters: filters.length ? JSON.stringify(filters) : undefined,
           }}
           columns={columns}
@@ -230,6 +261,7 @@ export function CompaniesPage() {
   const fields = useFields(wid);
   const [q, dq, setQ] = useDebouncedState();
   const [sort, setSort] = useState("updated_desc");
+  const [tagId, setTagId] = useState<string | undefined>(undefined);
   const [filters, setFilters] = useState<ListFilter[]>([]);
   const [activeView, setActiveView] = useState<string | null>(null);
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
@@ -260,29 +292,34 @@ export function CompaniesPage() {
     setActiveView(null);
     setQ("");
     setSort("updated_desc");
+    setTagId(undefined);
     setFilters([]);
     setSelected(new Set());
   };
 
   const exportCsv = () => {
-    const customDefs = (fields.data ?? []).filter((f) => f.object_type === "companies");
-    const headers = ["Name", "Domain", "Industry", "Size", "City", "State", "People", "Deals", ...customDefs.map((f) => f.label)];
-    const data = rowsRef.current.map((r) => [
-      r.name ?? "",
-      r.domain ?? "",
-      r.industry ?? "",
-      r.size ?? "",
-      r.city ?? "",
-      r.state ?? "",
-      r.people_count ?? 0,
-      r.deals_count ?? 0,
-      ...customDefs.map((f) => r.custom?.[f.key] ?? ""),
-    ]);
-    downloadCsv(`companies-${new Date().toISOString().slice(0, 10)}.csv`, headers, data);
+    window.location.assign(
+      buildExportUrl(wid, "companies", {
+        q: dq || undefined,
+        sort,
+        tag_id: tagId,
+        filters: filters.length ? JSON.stringify(filters) : undefined,
+      }),
+    );
   };
 
   const columns: Column[] = [
-    { key: "name", label: "Name", width: "minmax(180px,2fr)", render: (r) => String(r.name) },
+    {
+      key: "name",
+      label: "Name",
+      width: "minmax(180px,2fr)",
+      render: (r) => (
+        <span className="flex flex-wrap items-center gap-1.5">
+          <span>{String(r.name)}</span>
+          {r.tags?.slice(0, 2).map((t) => <TagBadge key={t.id} tag={t} />)}
+        </span>
+      ),
+    },
     { key: "domain", label: "Domain", width: "minmax(140px,1fr)", render: (r) => (r.domain as string) ?? "—" },
     { key: "industry", label: "Industry", width: "minmax(120px,1fr)", render: (r) => (r.industry as string) ?? "—" },
     { key: "people", label: "People", width: "80px", render: (r) => String(r.people_count ?? 0) },
@@ -300,6 +337,16 @@ export function CompaniesPage() {
             </option>
           ))}
         </Select>
+        {canEdit && (
+          <Link
+            to="/w/$wid/settings"
+            params={{ wid }}
+            search={{ section: "data" }}
+            className="inline-flex h-9 items-center rounded-md border border-border bg-bg px-3 text-sm font-medium text-fg hover:bg-surface-2"
+          >
+            Duplicates
+          </Link>
+        )}
         <Button onClick={exportCsv}>Export CSV</Button>
         {canEdit && (
           <Button variant="primary" onClick={() => openCreate("companies")}>
@@ -316,6 +363,7 @@ export function CompaniesPage() {
         onReset={resetView}
       />
       <FilterBar fields={filterFields} filters={filters} onChange={setFilters} />
+      <TagFilterBar wid={wid} activeTagId={tagId} onChange={setTagId} />
       {canEdit && <BulkBar wid={wid} type="companies" selected={selected} onClear={() => setSelected(new Set())} />}
       <div className="min-h-0 flex-1">
         <RecordTable
@@ -324,6 +372,7 @@ export function CompaniesPage() {
           params={{
             q: dq || undefined,
             sort,
+            tag_id: tagId,
             filters: filters.length ? JSON.stringify(filters) : undefined,
           }}
           columns={columns}

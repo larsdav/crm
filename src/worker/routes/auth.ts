@@ -92,7 +92,7 @@ auth.post("/auth/logout-all", async (c) => {
   return c.json({ ok: true });
 });
 
-auth.get("/me", async (c) => {
+async function loadUserProfile(c: Ctx) {
   const user = c.get("user");
   const { results } = await c.env.DB.prepare(
     `SELECT w.id, w.name, w.inbound_alias, m.role FROM memberships m JOIN workspaces w ON w.id = m.workspace_id
@@ -101,7 +101,7 @@ auth.get("/me", async (c) => {
     .bind(user.id)
     .all<{ id: string; name: string; inbound_alias: string; role: string }>();
   const prefs = await c.env.DB.prepare(`SELECT timezone, digest FROM users WHERE id = ?`).bind(user.id).first<{ timezone: string | null; digest: number }>();
-  return c.json({
+  return {
     user: { ...user, timezone: prefs?.timezone ?? null, digest: !!prefs?.digest },
     workspaces: results.map((w) => ({
       id: w.id,
@@ -109,8 +109,16 @@ auth.get("/me", async (c) => {
       role: w.role,
       inbound_address: `${w.inbound_alias}@${c.env.INBOUND_DOMAIN}`,
     })),
-  });
+  };
+}
+
+/** Lightweight session probe for public pages (returns 200 whether signed in or not). */
+auth.get("/auth/session", async (c) => {
+  if (!c.get("user")) return c.json({ signed_in: false });
+  return c.json({ signed_in: true, ...(await loadUserProfile(c)) });
 });
+
+auth.get("/me", async (c) => c.json(await loadUserProfile(c)));
 
 auth.patch("/me", async (c) => {
   const { name } = parse(profileInput, await jsonBody(c, 10_000));

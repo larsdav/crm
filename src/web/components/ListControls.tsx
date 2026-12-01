@@ -4,6 +4,7 @@ import type { ListFilter, ListFilterOp, SavedViewConfig } from "../../shared/ext
 import { api } from "../lib/api";
 import { invalidateRecords, useMembers } from "../lib/hooks";
 import { useWorkspace } from "./Shell";
+import { useTags } from "./TagBadge";
 import { Button, cx, Dialog, Field, Input, Select, useConfirm, useToast } from "./ui";
 
 export interface SavedView {
@@ -286,7 +287,10 @@ export function BulkBar({
   const toast = useToast();
   const confirm = useConfirm();
   const members = useMembers(wid);
+  const supportsTags = type === "people" || type === "companies" || type === "deals";
+  const tags = useTags(wid);
   const [owner, setOwner] = useState("");
+  const [tagId, setTagId] = useState("");
 
   const bulk = useMutation({
     mutationFn: (body: Record<string, unknown>) => api<{ updated?: number; deleted?: number; failed: number }>(`/w/${wid}/bulk/${type}`, { body }),
@@ -294,6 +298,7 @@ export function BulkBar({
       invalidateRecords(qc, wid);
       onClear();
       setOwner("");
+      setTagId("");
       const msg = res.deleted !== undefined ? `Deleted ${res.deleted} record(s)` : `Updated ${res.updated ?? 0} record(s)`;
       toast({ message: res.failed ? `${msg} (${res.failed} skipped)` : msg, tone: "info" });
     },
@@ -325,6 +330,35 @@ export function BulkBar({
           Apply
         </Button>
       </div>
+      {supportsTags && (tags.data?.length ?? 0) > 0 && (
+        <div className="flex items-center gap-1.5">
+          <Select aria-label="Bulk tag" className="h-8 w-36 text-xs" value={tagId} onChange={(e) => setTagId(e.target.value)}>
+            <option value="">Tag…</option>
+            {tags.data!.map((t) => (
+              <option key={t.id} value={t.id}>
+                {t.name}
+              </option>
+            ))}
+          </Select>
+          <Button
+            size="sm"
+            disabled={!tagId}
+            loading={bulk.isPending}
+            onClick={() => bulk.mutate({ action: "tag", ids, tag_id: tagId, mode: "add" })}
+          >
+            + Tag
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={!tagId}
+            loading={bulk.isPending}
+            onClick={() => bulk.mutate({ action: "tag", ids, tag_id: tagId, mode: "remove" })}
+          >
+            Remove
+          </Button>
+        </div>
+      )}
       <Button
         size="sm"
         variant="ghost"
