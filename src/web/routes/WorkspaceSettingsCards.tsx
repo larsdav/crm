@@ -160,7 +160,7 @@ export function PipelineEditorCard() {
           </div>
 
           <div className="space-y-2">
-            <div className="grid grid-cols-[minmax(120px,1fr)_88px_72px_72px_76px] gap-2 px-1 text-[11px] font-medium text-muted">
+            <div className="hidden grid-cols-[minmax(120px,1fr)_88px_72px_72px_76px] gap-2 px-1 text-[11px] font-medium text-muted sm:grid">
               <span>Stage name</span>
               <span>Type</span>
               <span>Win %</span>
@@ -168,8 +168,13 @@ export function PipelineEditorCard() {
               <span className="text-right">Order</span>
             </div>
             {stages.map((st, idx) => (
-              <div key={st.id ?? `new-${idx}`} className="grid grid-cols-[minmax(120px,1fr)_88px_72px_72px_76px] items-center gap-2">
+              // Phones: the name gets its own line and the other settings sit under it.
+              <div
+                key={st.id ?? `new-${idx}`}
+                className="grid grid-cols-[88px_1fr_1fr_auto] items-center gap-2 border-b border-border pb-2 last:border-0 sm:grid-cols-[minmax(120px,1fr)_88px_72px_72px_76px] sm:border-0 sm:pb-0"
+              >
                 <Input
+                  className="col-span-4 sm:col-span-1"
                   aria-label={`Stage ${idx + 1} name`}
                   value={st.name}
                   maxLength={80}
@@ -195,6 +200,7 @@ export function PipelineEditorCard() {
                 </Select>
                 <Input
                   aria-label={`Stage ${idx + 1} win probability`}
+                  title="Win %"
                   type="number"
                   min={0}
                   max={100}
@@ -205,6 +211,7 @@ export function PipelineEditorCard() {
                 />
                 <Input
                   aria-label={`Stage ${idx + 1} stale days`}
+                  title="Days before a deal here counts as stale"
                   type="number"
                   min={1}
                   max={365}

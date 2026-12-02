@@ -83,15 +83,18 @@ export function TagFilterBar({
   wid,
   activeTagId,
   onChange,
+  inline,
 }: {
   wid: string;
   activeTagId: string | undefined;
   onChange: (tagId: string | undefined) => void;
+  /** Render just the chips, for a row that already exists (the filter bar), instead of a row of its own. */
+  inline?: boolean;
 }) {
   const tags = useTags(wid);
   if (!tags.data?.length) return null;
   return (
-    <div className="flex flex-wrap items-center gap-1.5 border-b border-border bg-surface/40 px-4 py-1.5 text-xs">
+    <div className={inline ? "ml-auto flex flex-wrap items-center gap-1.5 text-xs" : "flex flex-wrap items-center gap-1.5 border-b border-border bg-surface/40 px-4 py-1.5 text-xs"}>
       <span className="mr-1 text-muted">Tags:</span>
       <button
         type="button"
@@ -179,7 +182,7 @@ export function RecordTagsRow({
         {canEdit && (
           <button
             type="button"
-            className="text-xs font-medium text-accent hover:underline"
+            className="-my-1 min-h-6 rounded px-1 text-xs font-medium text-accent hover:underline"
             onClick={() => setAdding((v) => !v)}
           >
             {adding ? "Done" : "+ Edit tags"}

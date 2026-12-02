@@ -20,8 +20,8 @@ const BASE = process.env.E2E_BASE || "http://localhost:5173";
   const step = async (name, fn) => { try { await fn(); console.log("✓", name); } catch (e) { console.log("✗", name, e.message.split("\n")[0]); await page.screenshot({ path: `${OUT}/fail-${name.replace(/\W+/g, "_")}.png` }); throw e; } };
 
   await step("login page", async () => {
-    await page.goto(BASE + "/");
-    await page.waitForURL(/\/login/);
+    // "/" is the public landing page for signed-out visitors; sign in from /login.
+    await page.goto(BASE + "/login");
     await page.getByLabel("Work email").fill(`e2e${Date.now()}@acme.test`);
     const [resp] = await Promise.all([
       page.waitForResponse((r) => r.url().includes("/api/auth/magic-link")),
@@ -36,7 +36,7 @@ const BASE = process.env.E2E_BASE || "http://localhost:5173";
     await page.waitForURL(/\/onboarding/);
     await page.getByLabel("Company or team name").fill("Acme Sales");
     await page.getByRole("button", { name: "Create workspace" }).click();
-    await page.getByRole("heading", { name: "Today" }).waitFor();
+    await page.getByRole("heading", { name: "Today", exact: true }).waitFor();
     await page.screenshot({ path: `${OUT}/01-today-empty.png` });
   });
   await step("create company via shortcut + palette", async () => {
@@ -87,7 +87,7 @@ const BASE = process.env.E2E_BASE || "http://localhost:5173";
     await page.waitForTimeout(100);
     for (let i = 0; i < 2; i++) { await page.keyboard.press("ArrowRight"); await page.waitForTimeout(120); }
     await page.keyboard.press("Space");
-    await page.getByRole("region", { name: /Proposal, 1 deals/ }).waitFor({ timeout: 5000 });
+    await page.getByRole("region", { name: /^Proposal,/ }).getByText("Globex enterprise").waitFor({ timeout: 5000 });
     await page.screenshot({ path: `${OUT}/03-board.png` });
   });
   await step("drag deal with mouse", async () => {
@@ -98,7 +98,7 @@ const BASE = process.env.E2E_BASE || "http://localhost:5173";
     await page.mouse.move(a.x + 40, a.y + a.height - 12); await page.mouse.down();
     await page.mouse.move(a.x + 60, a.y + 60, { steps: 4 });
     await page.mouse.move(b.x + 100, b.y + 150, { steps: 12 }); await page.mouse.up();
-    await page.getByRole("region", { name: /Qualified, 1 deals/ }).waitFor({ timeout: 5000 });
+    await page.getByRole("region", { name: /^Qualified,/ }).getByText("Globex pilot").waitFor({ timeout: 5000 });
   });
   await step("search via palette", async () => {
     await page.keyboard.press("Control+k");
@@ -121,7 +121,7 @@ const BASE = process.env.E2E_BASE || "http://localhost:5173";
     await page.getByRole("link", { name: "People" }).click();
     await page.getByRole("cell", { name: "hank@globex.test" }).waitFor();
     await page.goto(page.url().replace("/people", "/deals?view=table"));
-    await page.getByRole("cell", { name: /Proposal/ }).waitFor();
+    await page.getByRole("cell", { name: /Proposal/ }).first().waitFor();
   });
   await step("settings: custom field + csv import", async () => {
     await openSettings("Customise");
@@ -233,7 +233,7 @@ const BASE = process.env.E2E_BASE || "http://localhost:5173";
     await openSettings("Your account");
     await page.getByRole("button", { name: "Add a passkey" }).click();
     await page.getByText("Passkey added").waitFor();
-    await page.getByRole("button", { name: "Sign out", exact: true }).click();
+    await page.locator("#app-nav").getByRole("button", { name: "Sign out", exact: true }).click();
     await page.waitForURL(/\/login/);
     await page.getByRole("button", { name: /Sign in with a passkey/ }).click();
     await page.getByRole("heading", { name: "Today", exact: true }).waitFor();
@@ -363,7 +363,8 @@ const BASE = process.env.E2E_BASE || "http://localhost:5173";
     await page.getByRole("heading", { name: "Globex pilot" }).waitFor();
     const card = page.locator("section", { has: page.getByRole("heading", { name: /^Quotes \(/ }) });
     await card.getByRole("button", { name: "New quote" }).click();
-    await page.getByRole("heading", { name: /^Q-1001/ }).waitFor();
+    // Numbering continues after any sample quotes the new workspace starts with.
+    await page.getByRole("heading", { name: /^Q-\d+/ }).waitFor();
     await page.getByLabel("Add from price book").selectOption({ label: "Seat licence · $480.00" });
     await page.getByLabel("Item 1 quantity").fill("10");
     await page.getByRole("button", { name: "+ Custom line" }).click();
@@ -421,13 +422,13 @@ const BASE = process.env.E2E_BASE || "http://localhost:5173";
     await page.waitForTimeout(2500);
     await page.context().setOffline(true);
     await page.reload();
-    await page.getByText("You're offline.").waitFor();
+    await page.getByText(/^You're offline/).waitFor();
     await page.getByRole("link", { name: "Hank Scorpio" }).first().waitFor();
     await page.screenshot({ path: `${OUT}/16-offline.png` });
     await page.context().setOffline(false);
     await page.reload();
     await page.getByRole("link", { name: "Hank Scorpio" }).first().waitFor();
-    if (await page.getByText("You're offline.").count()) throw new Error("offline banner still showing");
+    if (await page.getByText(/^You're offline/).count()) throw new Error("offline banner still showing");
   });
   await step("mobile layout", async () => {
     await page.setViewportSize({ width: 390, height: 844 });

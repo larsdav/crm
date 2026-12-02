@@ -81,15 +81,17 @@ const sized = (className?: string) => {
   if (className && /(^|\s)h-/.test(className)) cls = cls.replace(" h-9 ", " ");
   return cls;
 };
+// autoFocus also sets data-autofocus: a <dialog> opened with showModal() focuses its first
+// focusable element (often a tab or close button), and Dialog then moves focus to this.
 export function Input(props: ComponentProps<"input">) {
-  return <input {...props} className={cx(sized(props.className), props.className)} />;
+  return <input data-autofocus={props.autoFocus || undefined} {...props} className={cx(sized(props.className), props.className)} />;
 }
 /** The native arrow already reserves its own space, so the right padding stays small and labels aren't clipped. */
 export function Select(props: ComponentProps<"select">) {
-  return <select {...props} className={cx(sized(props.className).replace("px-2.5", "pl-2.5 pr-1"), props.className)} />;
+  return <select data-autofocus={props.autoFocus || undefined} {...props} className={cx(sized(props.className).replace("px-2.5", "pl-2.5 pr-1"), props.className)} />;
 }
 export function Textarea(props: ComponentProps<"textarea">) {
-  return <textarea {...props} className={cx(sized("h-auto"), "h-auto py-2 min-h-20", props.className)} />;
+  return <textarea data-autofocus={props.autoFocus || undefined} {...props} className={cx(sized("h-auto"), "h-auto py-2 min-h-20", props.className)} />;
 }
 
 /**

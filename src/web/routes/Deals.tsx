@@ -278,8 +278,7 @@ function DealsTable({
         onSelect={applyView}
         onReset={resetView}
       />
-      <FilterBar fields={filterFields} filters={filters} onChange={setFilters} />
-      <TagFilterBar wid={wid} activeTagId={tagId} onChange={onTagChange} />
+      <FilterBar fields={filterFields} filters={filters} onChange={setFilters} extra={<TagFilterBar inline wid={wid} activeTagId={tagId} onChange={onTagChange} />} />
       {canEdit && <BulkBar wid={wid} type="deals" selected={selected} onClear={() => setSelected(new Set())} />}
       <div className="min-h-0 flex-1">
         <RecordTable

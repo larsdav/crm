@@ -142,8 +142,8 @@ function assert(cond, message) {
   const settings = (section) => go(`/settings?section=${section}`);
 
   // ---------------------------------------------------------------- sign up + seed
-  await page.goto(BASE + "/");
-  await page.waitForURL(/\/login/);
+  // "/" is the public landing page for signed-out visitors; sign in from /login.
+  await page.goto(BASE + "/login");
   await page.getByLabel("Work email").fill(`reg${Date.now()}@acme.test`);
   const [linkResponse] = await Promise.all([
     page.waitForResponse((r) => r.url().includes("/api/auth/magic-link")),
@@ -155,7 +155,7 @@ function assert(cond, message) {
   await page.waitForURL(/\/onboarding/);
   await page.getByLabel("Company or team name").fill("Regression Co");
   await page.getByRole("button", { name: "Create workspace" }).click();
-  await page.getByRole("heading", { name: "Today" }).waitFor();
+  await page.getByRole("heading", { name: "Today", exact: true }).waitFor();
   wid = new URL(page.url()).pathname.split("/")[2];
 
   {
@@ -503,7 +503,8 @@ function assert(cond, message) {
       await delayApi(1500);
       await page.goto(W(typeof path === "function" ? path() : path));
       await page.locator("main [data-skeleton]").first().waitFor({ timeout: 1400 });
-      const count = await page.locator("main [data-skeleton]").count();
+      // Placeholders are [data-skeleton] blocks made of [data-skeleton-bar] pieces.
+      const count = await page.locator("main :is([data-skeleton], [data-skeleton-bar])").count();
       if (shape === "table-header") assert((await page.getByRole("columnheader").count()) >= 4, "table skeleton has no header row");
       if (shape === "board-columns") {
         const cols = await page.locator("main [data-skeleton].flex > div").count();
@@ -575,7 +576,7 @@ function assert(cond, message) {
       ],
       data: [["Import from CSV", () => card("Import from CSV").getByLabel("Import", { exact: true }), () => card("Import from CSV").getByLabel("CSV file")]],
       integrations: [["API keys", () => card("API keys").getByLabel("Key name"), () => card("API keys").getByRole("button", { name: "Create key" })]],
-      account: [["Your account", () => card("Your account").getByLabel("Display name"), () => card("Your account").getByRole("button", { name: "Save" })]],
+      account: [["Your account", () => card("Your account").getByLabel("Display name"), () => card("Your account").getByRole("button", { name: "Save" }).first()]],
     };
     const off = [];
     for (const [section, pairs] of Object.entries(sections)) {
@@ -823,7 +824,7 @@ function assert(cond, message) {
       await r.fulfill({ response: res, json: { ...json, items } });
     });
     await page.goto(W("/deals"));
-    const header = page.getByRole("region", { name: /^Lead, 2 deals/ }).locator("header");
+    const header = page.getByRole("region", { name: /^Lead, \d+ deals?/ }).locator("header");
     await header.waitFor();
     const text = await header.innerText();
     assert(/€/.test(text) && /\$/.test(text) && / \+ /.test(text), `Lead totals: ${JSON.stringify(text)}`);
@@ -1044,20 +1045,22 @@ function assert(cond, message) {
 
   // ---- 2. Virtualised board and tasks; memoised deal cards
   await check("board: a long stage renders only the cards in view, and scrolling reveals the rest", async () => {
+    let leadTotal = 0;
     await page.route("**/deals?*limit=200*", async (r) => {
       const res = await r.fetch();
       const json = await res.json();
       const lead = json.items.find((d) => d.stage_name === "Lead");
+      leadTotal = json.items.filter((d) => d.stage_name === "Lead").length + 150;
       const extra = Array.from({ length: 150 }, (_, i) => ({ ...lead, id: `01VIRTUAL${String(i).padStart(17, "0")}`, name: `Bulk deal ${i}`, version: 1 }));
       await r.fulfill({ response: res, json: { ...json, items: [...json.items, ...extra] } });
     });
     await page.goto(W("/deals"));
-    const lead = page.getByRole("region", { name: /^Lead, 152 deals/ });
+    const lead = page.getByRole("region", { name: /^Lead, \d+ deals/ });
     await lead.waitFor();
     const rendered = await lead.locator("li").count();
-    assert(rendered > 0 && rendered < 40, `${rendered} of 152 Lead cards are in the page`);
+    assert(rendered > 0 && rendered < 40, `${rendered} of ${leadTotal} Lead cards are in the page`);
     const setsize = await lead.locator("li").first().getAttribute("aria-setsize");
-    assert(setsize === "152", `aria-setsize is ${setsize}`);
+    assert(setsize === String(leadTotal), `aria-setsize is ${setsize}, expected ${leadTotal}`);
     await lead.locator("ul").evaluate((ul) => (ul.parentElement.scrollTop = ul.parentElement.scrollHeight));
     await lead.getByText("Bulk deal 149").waitFor();
   });
@@ -1378,7 +1381,7 @@ function assert(cond, message) {
     await delayApi(1500, "**/directory/search*");
     await page.goto(W("/find"));
     await page.locator("main [data-skeleton]").first().waitFor({ timeout: 1400 });
-    assert((await page.locator("main [data-skeleton]").count()) >= 8, "placeholder isn't shaped like the results");
+    assert((await page.locator("main :is([data-skeleton], [data-skeleton-bar])").count()) >= 8, "placeholder isn't shaped like the results");
   });
 
   for (const [name, pattern, title] of [

@@ -1,7 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
-import "../../lib/zod-jitless";
 import { renderEmailTemplate } from "../../../shared/extras";
 import { Button, Dialog, Field, Input, Select, Textarea, useToast } from "../ui";
 import { api, type Rec } from "../../lib/api";

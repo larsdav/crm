@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import type { ListFilter, ListFilterOp, SavedViewConfig } from "../../shared/extras";
 import { api } from "../lib/api";
 import { invalidateRecords, useMembers } from "../lib/hooks";
@@ -174,10 +174,13 @@ export function FilterBar({
   fields,
   filters,
   onChange,
+  extra,
 }: {
   fields: FilterFieldOption[];
   filters: ListFilter[];
   onChange: (next: ListFilter[]) => void;
+  /** Shown at the end of the same row (e.g. tag chips), so loading them doesn't add a row and shift the list. */
+  extra?: ReactNode;
 }) {
   const [adding, setAdding] = useState(false);
   const [field, setField] = useState(fields[0]?.key ?? "");
@@ -268,6 +271,7 @@ export function FilterBar({
           Clear filters
         </button>
       )}
+      {extra}
     </div>
   );
 }

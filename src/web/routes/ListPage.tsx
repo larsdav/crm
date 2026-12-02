@@ -241,8 +241,7 @@ export function PeoplePage() {
         onSelect={applyView}
         onReset={resetView}
       />
-      <FilterBar fields={filterFields} filters={filters} onChange={setFilters} />
-      <TagFilterBar wid={wid} activeTagId={tagId} onChange={setTagId} />
+      <FilterBar fields={filterFields} filters={filters} onChange={setFilters} extra={<TagFilterBar inline wid={wid} activeTagId={tagId} onChange={setTagId} />} />
       {canEdit && <BulkBar wid={wid} type="people" selected={selected} onClear={() => setSelected(new Set())} />}
       <div className="min-h-0 flex-1">
         <RecordTable
@@ -404,8 +403,7 @@ export function CompaniesPage() {
         onSelect={applyView}
         onReset={resetView}
       />
-      <FilterBar fields={filterFields} filters={filters} onChange={setFilters} />
-      <TagFilterBar wid={wid} activeTagId={tagId} onChange={setTagId} />
+      <FilterBar fields={filterFields} filters={filters} onChange={setFilters} extra={<TagFilterBar inline wid={wid} activeTagId={tagId} onChange={setTagId} />} />
       {canEdit && <BulkBar wid={wid} type="companies" selected={selected} onClear={() => setSelected(new Set())} />}
       <div className="min-h-0 flex-1">
         <RecordTable

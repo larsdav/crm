@@ -440,7 +440,7 @@ function ActivityItem({
             <>
               <button
                 type="button"
-                className="text-xs text-muted hover:text-accent"
+                className="text-xs text-muted hover:text-accent -my-1 min-h-6 rounded px-1 hover:bg-surface-2"
                 disabled={patch.isPending}
                 onClick={() => patch.mutate({ pinned: !isPinned })}
               >
@@ -449,7 +449,7 @@ function ActivityItem({
               {canEditBody && !editing && (
                 <button
                   type="button"
-                  className="text-xs text-muted hover:text-accent"
+                  className="text-xs text-muted hover:text-accent -my-1 min-h-6 rounded px-1 hover:bg-surface-2"
                   onClick={() => {
                     setDraft(a.body ?? "");
                     setEditing(true);
@@ -460,7 +460,7 @@ function ActivityItem({
               )}
               <button
                 type="button"
-                className="text-xs text-muted hover:text-danger"
+                className="text-xs text-muted hover:text-danger -my-1 min-h-6 rounded px-1 hover:bg-surface-2"
                 disabled={remove.isPending}
                 onClick={async () => {
                   if (await confirm({ title: `Delete this ${a.type}?`, body: "This removes it from the timeline.", action: "Delete", danger: true })) {

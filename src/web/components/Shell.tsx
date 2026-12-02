@@ -311,12 +311,16 @@ export function Shell() {
             <div role="status" className="flex items-center gap-2 border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-950 dark:text-amber-200">
               <span className="inline-block h-2 w-2 shrink-0 rounded-full bg-amber-500" aria-hidden />
               <span>
-                You're offline — browsing saved data on this device. Note drafts are saved locally and queued changes will sync when you reconnect.
+                You're offline — browsing saved data on this device. Note drafts are kept here; other changes are sent when you reconnect, as long as this tab stays open.
               </span>
             </div>
           )}
           {sampleQ.data?.has_sample_data && !bannerDismissed && (
-            <div role="status" className="flex flex-wrap items-center gap-2 border-b border-accent/25 bg-accent-soft/50 px-4 py-2 text-xs">
+            // Floats over the page rather than pushing it down: it appears after the page has drawn.
+            <div
+              role="status"
+              className="fixed bottom-4 left-1/2 z-30 flex w-[min(calc(100%-2rem),36rem)] -translate-x-1/2 flex-wrap items-center gap-2 rounded-[var(--radius-card)] border border-accent/25 bg-bg px-4 py-2 text-xs shadow-lg md:left-[calc(50%+120px)]"
+            >
               <span>Exploring with sample companies, deals, quotes &amp; tasks.</span>
               {ctx.isAdmin && (
                 <Button size="sm" loading={clearSample.isPending} onClick={() => clearSample.mutate()}>

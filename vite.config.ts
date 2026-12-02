@@ -1,12 +1,16 @@
 import { cloudflare } from "@cloudflare/vite-plugin";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
 
 export default defineConfig({
   // CRM_LOCAL_ONLY=1 keeps local dev/preview fully offline: Workers AI and
   // Vectorize (remote-only services) are left unbound and AI features switch off.
   plugins: [react(), tailwindcss(), cloudflare({ remoteBindings: !process.env.CRM_LOCAL_ONLY })],
+  // zod with its JIT off, set before any schema is defined (see src/web/lib/zod-jitless.ts).
+  // Workers already run zod without JIT, so the Worker build is unaffected.
+  resolve: { alias: [{ find: /^zod$/, replacement: fileURLToPath(new URL("./src/web/lib/zod-jitless.ts", import.meta.url)) }] },
   build: {
     // Hashed file names let static assets be cached forever (see public/_headers).
     assetsDir: "assets",
