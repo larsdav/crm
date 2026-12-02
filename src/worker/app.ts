@@ -20,6 +20,7 @@ import { mcp } from "./routes/mcp";
 import { sha256 } from "./lib/util";
 import { workspaceAdmin, workspaces } from "./routes/workspaces";
 import { publicRoutes } from "./routes/public";
+import { ssoAdmin, ssoAuth } from "./routes/sso";
 import { workspaceExtras } from "./routes/workspace-extras";
 
 export const app = new Hono<AppEnv>().basePath("/api");
@@ -33,9 +34,16 @@ const CSRF_EXEMPT = new Set(["/api/digest/unsubscribe"]);
 const isCsrfExempt = (path: string) =>
   CSRF_EXEMPT.has(path) ||
   /^\/api\/public\/forms\/[0-9A-HJKMNP-TV-Z]{26}\/[A-Za-z0-9_-]{16,120}\/submit$/.test(path) ||
-  /^\/api\/public\/unsubscribe\/[0-9A-HJKMNP-TV-Z]{26}\/[A-Za-z0-9_-]{16,120}$/.test(path);
+  /^\/api\/public\/unsubscribe\/[0-9A-HJKMNP-TV-Z]{26}\/[A-Za-z0-9_-]{16,120}$/.test(path) ||
+  // The identity provider posts the signed SAML response cross-site; the signature and the
+  // single-use request id are its proof, not a cookie.
+  /^\/api\/auth\/sso\/[0-9A-HJKMNP-TV-Z]{26}\/acs$/.test(path);
 const isPublic = (path: string) =>
-  PUBLIC.has(path) || path.startsWith("/api/public/") || /^\/api\/auth\/oauth\/[a-z]+\/(start|callback)$/.test(path);
+  PUBLIC.has(path) ||
+  path.startsWith("/api/public/") ||
+  /^\/api\/auth\/oauth\/[a-z]+\/(start|callback)$/.test(path) ||
+  path === "/api/auth/sso/start" ||
+  /^\/api\/auth\/sso\/[0-9A-HJKMNP-TV-Z]{26}\/(acs|metadata)$/.test(path);
 const WORKSPACE_PATH = /^\/api\/w\/([0-9A-HJKMNP-TV-Z]{26})(?:\/|$)/;
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
@@ -124,6 +132,7 @@ app.use("*", async (c, next) => {
 app.route("/public", publicRoutes);
 app.route("/", auth);
 app.route("/", authMethods);
+app.route("/", ssoAuth);
 app.route("/", workspaces);
 app.route("/", account);
 
@@ -140,6 +149,7 @@ app.route("/w/:wid", workspaceAdmin);
 app.route("/w/:wid", phase2);
 app.route("/w/:wid/mcp", mcp);
 app.route("/w/:wid", intel);
+app.route("/w/:wid", ssoAdmin);
 app.route("/w/:wid", data);
 app.route("/w/:wid", privacy);
 app.route("/w/:wid", importer);

@@ -270,6 +270,19 @@ npm run deploy
     - Under Token configuration, add the optional ID-token claims `email` and `xms_edov`. Microsoft sign-ins are refused unless Microsoft confirms the email's domain is verified; otherwise anyone could claim any address.
     - Create a client secret, then set `MICROSOFT_CLIENT_ID` and `MICROSOFT_CLIENT_SECRET` the same way.
   - A first Google/Microsoft sign-in links to an existing account with the same verified email.
+- **SAML single sign-on** (per workspace; Okta, Microsoft Entra ID, Google Workspace, OneLogin, JumpCloud). An admin sets it up in Settings → People:
+  1. Enter the company email domain and the IdP's sign-in URL, entity ID (issuer) and signing certificate.
+  2. In the IdP, create a SAML app using the entity ID, ACS URL or metadata URL shown on the card. Use the email-address NameID format.
+  3. Add the `_clearline-sso.<domain>` TXT record shown and press "Check DNS record". Only one workspace can hold a verified domain, and free mail domains are refused.
+  4. Sign out and use "Sign in with SSO" once. Then "Require SSO" can be switched on: email links, codes, passkeys and Google/Microsoft sign-in are then refused for that domain.
+  - Sign-in is SP-initiated only: every response must answer a request made in the last ten minutes, once. The assertion must be signed by the configured certificate for our audience, and the email must be at the verified domain.
+  - Changing the IdP details turns "Require SSO" off until a sign-in works again, so a bad certificate can't lock everyone out.
+  - Optionally, people from the domain join the workspace as members or viewers on their first SSO sign-in.
+
+## Roles and the audit log
+
+- **Roles:** owner, admin, member, viewer. In Settings → People, admins can switch individual powers off for members: exporting CSVs, deleting, bulk changes, sending email (one-off, quotes, sequence steps) and editing sequences and templates. The server enforces these (`requirePermission`), and the app hides the buttons. Owners and admins are never restricted.
+- **Audit log** (Settings → People, admins): every change, filterable by security and admin events, person, record type and period, paged on the server. "Download CSV" exports up to 10,000 matching rows, and the download is itself logged.
 
 ## Security notes
 

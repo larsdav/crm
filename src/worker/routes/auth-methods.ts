@@ -14,6 +14,7 @@ import { z } from "zod";
 import { type AppEnv, type Ctx, clientIp, jsonBody, parse } from "../lib/context";
 import { AppError } from "../lib/errors";
 import { createSession } from "../lib/session";
+import { assertSsoNotRequired, connectionForEmail } from "./sso";
 import { safeNextPath } from "../lib/net";
 import { base64url, randomToken, sha256, ulid } from "../lib/util";
 
@@ -144,6 +145,8 @@ authMethods.post("/auth/passkeys/login/verify", async (c) => {
     c.env.DB.prepare(`UPDATE passkeys SET counter = ?, last_used_at = ? WHERE id = ?`).bind(verified.authenticationInfo.newCounter, now, pk.id),
     c.env.DB.prepare(`UPDATE users SET last_login_at = ? WHERE id = ?`).bind(now, pk.user_id),
   ]);
+  const owner = await c.env.DB.prepare(`SELECT email FROM users WHERE id = ?`).bind(pk.user_id).first<{ email: string }>();
+  if (owner) await assertSsoNotRequired(c.env, owner.email);
   await createSession(c, pk.user_id);
   return c.json({ ok: true });
 });
@@ -151,7 +154,7 @@ authMethods.post("/auth/passkeys/login/verify", async (c) => {
 // ------------------------------------------------------------------ Google / Microsoft (OIDC)
 
 /** Fixed error codes sent to /login?error=…; the web app maps them to text (never free text in the URL). */
-export type OAuthError = "cancelled" | "expired" | "failed" | "unverified" | "email_unverified" | "no_email" | "not_enabled";
+export type OAuthError = "cancelled" | "expired" | "failed" | "unverified" | "email_unverified" | "no_email" | "not_enabled" | "sso_required";
 
 interface Provider {
   name: string;
@@ -277,6 +280,7 @@ authMethods.get("/auth/oauth/:provider/callback", async (c) => {
     const email = String(claims.email ?? "").toLowerCase();
     if (!email.includes("@")) return fail("no_email");
 
+    if ((await connectionForEmail(c.env, email))?.enforce) return fail("sso_required");
     const userId = await findOrCreateUser(c.env, provider, String(claims.sub), email, typeof claims.name === "string" ? claims.name : null);
     await createSession(c, userId);
     // Re-check on the way out too: rows written before this check existed are not trusted.

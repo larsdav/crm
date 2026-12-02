@@ -20,7 +20,7 @@ import { Timeline } from "../components/Timeline";
 import { Button, Card, cx, EmptyState, openRowLink, QueryError, ROW_LINK, Skeleton, SkeletonCard, useConfirm, useToast } from "../components/ui";
 import { api, ApiError, type FieldDef, type Rec } from "../lib/api";
 import { date, initials, money, personName, recordTitle, relative, TYPE_LABEL } from "../lib/format";
-import { invalidateConfig, invalidateRecords, useFields, useMembers, useObjects, usePipelines } from "../lib/hooks";
+import { invalidateConfig, invalidateRecords, useCan, useFields, useMembers, useObjects, usePipelines } from "../lib/hooks";
 import { OFFLINE_MUTATIONS, type PatchRecordVars } from "../lib/offlineMutations";
 import { type FullRecord, recordQuery } from "../lib/queries";
 import { DealQuotes } from "./DealQuotes";
@@ -42,7 +42,9 @@ export function RecordPage() {
 function RecordPageBody() {
   const { wid, type: rawType, id } = useParams({ from: "/w/$wid/$type/$id" });
   const type = (["people", "companies", "deals", "records"].includes(rawType) ? rawType : null) as RecordType | null;
-  const { canEdit, openCreate, isAdmin } = useWorkspace();
+  const { canEdit, openCreate, isAdmin, role } = useWorkspace();
+  const canDelete = useCan(wid, role, "delete") && canEdit;
+  const canSend = useCan(wid, role, "send_email") && canEdit;
   const qc = useQueryClient();
   const toast = useToast();
   const confirm = useConfirm();
@@ -151,7 +153,7 @@ function RecordPageBody() {
             {type === "deals" && <StageBadge kind={r.stage_kind as string} name={r.stage_name as string} />}
           </div>
         </header>
-        {type === "people" && canEdit && Boolean(r.email) && (
+        {type === "people" && canSend && Boolean(r.email) && (
           <SendEmailDialog
             key={id}
             wid={wid}
@@ -170,7 +172,7 @@ function RecordPageBody() {
             ]}
           />
         )}
-        {type === "deals" && canEdit && (() => {
+        {type === "deals" && canSend && (() => {
           const seen = new Set<string>();
           const recipients: EmailRecipient[] = [];
           if (r.person_id && r.person_email) {
@@ -300,7 +302,7 @@ function RecordPageBody() {
 
         {type === "companies" && <CompanyWebsite company={r} />}
         {type === "companies" && <PublicRecords company={r} />}
-        {type === "people" && <PersonSequencesCard wid={wid} personId={id} hasEmail={Boolean(r.email)} canEdit={canEdit} />}
+        {type === "people" && <PersonSequencesCard wid={wid} personId={id} hasEmail={Boolean(r.email)} canEdit={canSend} />}
         {type === "deals" && <DealPlaybookCard wid={wid} dealId={id} stageId={String(r.stage_id ?? "")} canEdit={canEdit} />}
         {type === "deals" && <DealContactsCard wid={wid} dealId={id} items={r.related.contacts ?? []} canEdit={canEdit} />}
         {type === "deals" && <DealQuotes wid={wid} deal={r} items={r.related.quotes ?? []} />}
@@ -344,7 +346,7 @@ function RecordPageBody() {
           )}
         </Card>
 
-        {canEdit && (
+        {canDelete && (
           // Asks first; the toast that follows still offers Undo.
           <Button
             variant="ghost"

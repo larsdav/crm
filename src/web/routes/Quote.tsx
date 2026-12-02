@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { invalidateRecords } from "../lib/hooks";
+import { invalidateRecords, useCan } from "../lib/hooks";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { type FormEvent, useEffect, useMemo, useState } from "react";
 // Before the shared quote schemas are created: zod's JIT probes eval(), which the CSP forbids.
@@ -115,7 +115,8 @@ const draftLines = (d: Draft): Line[] =>
 
 export function QuotePage() {
   const { wid, qid } = useParams({ from: "/w/$wid/quotes/$qid" });
-  const { canEdit } = useWorkspace();
+  const { canEdit, role } = useWorkspace();
+  const canSend = useCan(wid, role, "send_email") && canEdit;
   const qc = useQueryClient();
   const toast = useToast();
   const copy = useCopy();
@@ -304,7 +305,7 @@ export function QuotePage() {
           <Button onClick={() => download.mutate()} loading={download.isPending} disabled={!!pdfUnsaved} title={pdfUnsaved}>
             Download PDF
           </Button>
-          {canEdit && quote.status !== "accepted" && quote.status !== "declined" && (
+          {canSend && quote.status !== "accepted" && quote.status !== "declined" && (
             <Button variant="primary" onClick={() => setSending(true)} disabled={dirty || quote.lines.length === 0} title={dirty ? "Save your changes first" : undefined}>
               {quote.status === "sent" ? "Send again" : "Send to customer"}
             </Button>

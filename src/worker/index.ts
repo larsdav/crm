@@ -43,12 +43,13 @@ export async function purgeExpired(env: Env, now = Date.now()): Promise<Record<s
     env.DB.prepare(`DELETE FROM sessions WHERE expires_at < ?`).bind(now),
     env.DB.prepare(`DELETE FROM login_tokens WHERE expires_at < ?`).bind(now - DAY),
     env.DB.prepare(`DELETE FROM oauth_states WHERE expires_at < ?`).bind(now),
+    env.DB.prepare(`DELETE FROM saml_requests WHERE expires_at < ?`).bind(now),
     env.DB.prepare(`DELETE FROM webauthn_challenges WHERE expires_at < ?`).bind(now),
     // Expired or accepted invites are kept 30 days for reference, then dropped.
     env.DB.prepare(`DELETE FROM invites WHERE expires_at < ? OR accepted_at < ?`).bind(now - 30 * DAY, now - 30 * DAY),
     env.DB.prepare(`DELETE FROM daily_usage WHERE day < ?`).bind(new Date(now - 2 * DAY).toISOString().slice(0, 10)),
   ]);
-  const names = ["sessions", "login_tokens", "oauth_states", "webauthn_challenges", "invites", "daily_usage"];
+  const names = ["sessions", "login_tokens", "oauth_states", "saml_requests", "webauthn_challenges", "invites", "daily_usage"];
   return Object.fromEntries(names.map((n, i) => [n, res[i].meta.changes ?? 0]));
 }
 

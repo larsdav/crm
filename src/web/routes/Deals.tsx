@@ -25,7 +25,7 @@ import { TagBadge, TagFilterBar, useTags } from "../components/TagBadge";
 import { Badge, Button, cx, Dialog, EmptyState, Field, Input, QueryError, Select, Skeleton, useToast } from "../components/ui";
 import { api, type Page, type Rec, type Stage } from "../lib/api";
 import { date, money, relative } from "../lib/format";
-import { invalidateRecords, useFields, useMembers, usePipelines } from "../lib/hooks";
+import { invalidateRecords, useCan, useFields, useMembers, usePipelines } from "../lib/hooks";
 import { BOARD_LIMIT, boardQuery } from "../lib/queries";
 import { dealSignals } from "../../shared/health";
 import { StageBadge } from "../components/StageBadge";
@@ -171,7 +171,9 @@ const DEAL_FILTER_FIELDS: FilterFieldOption[] = [
 ];
 
 function DealsTable({ wid, pipelineId }: { wid: string; pipelineId: string }) {
-  const { canEdit, userId } = useWorkspace();
+  const { canEdit, userId, role } = useWorkspace();
+  const canExport = useCan(wid, role, "export");
+  const canBulk = useCan(wid, role, "bulk_edit") && canEdit;
   const fields = useFields(wid);
   const list = useListState({ userId });
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
@@ -237,9 +239,11 @@ function DealsTable({ wid, pipelineId }: { wid: string; pipelineId: string }) {
   return (
     <div className="flex h-full flex-col">
       <div className="flex flex-wrap items-center justify-end gap-2 border-b border-border px-4 py-2">
-        <Button size="sm" onClick={exportCsv}>
-          Export CSV
-        </Button>
+        {canExport && (
+          <Button size="sm" onClick={exportCsv}>
+            Export CSV
+          </Button>
+        )}
         <Select aria-label="Sort" value={list.sort} onChange={(e) => list.setSort(e.target.value)} className="w-44">
           <option value="updated_desc">Recently updated</option>
           <option value="close_date_asc">Close date</option>
@@ -258,7 +262,7 @@ function DealsTable({ wid, pipelineId }: { wid: string; pipelineId: string }) {
         onReset={list.reset}
       />
       <FilterBar fields={filterFields} filters={list.filters} onChange={list.setFilters} extra={<TagFilterBar inline wid={wid} activeTagId={list.tag} onChange={list.setTag} />} />
-      {canEdit && <BulkBar wid={wid} type="deals" selected={selected} onClear={() => setSelected(new Set())} />}
+      {canBulk && <BulkBar wid={wid} type="deals" selected={selected} onClear={() => setSelected(new Set())} />}
       <div className="min-h-0 flex-1">
         <RecordTable
           wid={wid}
@@ -269,7 +273,7 @@ function DealsTable({ wid, pipelineId }: { wid: string; pipelineId: string }) {
           columns={cols.columns}
           sort={list.sort}
           onSort={list.setSort}
-          selectable={canEdit}
+          selectable={canBulk}
           selected={selected}
           onToggle={toggleRow}
           onToggleAll={toggleAll}

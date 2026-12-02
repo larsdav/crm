@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { assertSsoNotRequired } from "./sso";
 import { z } from "zod";
 import { validTimeZone } from "../digest";
 import { magicLinkInput, notifyPrefsPatchSchema, parseNotifyPrefs, profileInput, tokenInput, verifyCodeInput } from "../../shared/schema";
@@ -17,6 +18,7 @@ const MAX_CODE_FAILURES_PER_HOUR = 10;
 const codeHashFor = (email: string, code: string) => sha256(`login-code:${email}:${code}`);
 
 async function signInEmail(c: Ctx, email: string, now: number): Promise<void> {
+  await assertSsoNotRequired(c.env, email);
   await c.env.DB.prepare(`INSERT OR IGNORE INTO users (id, email, created_at) VALUES (?, ?, ?)`).bind(ulid(), email, now).run();
   const user = await c.env.DB.prepare(`SELECT id FROM users WHERE email = ?`).bind(email).first<{ id: string }>();
   if (!user) throw new AppError("unavailable", "Could not sign in. Please try again.");
@@ -46,6 +48,7 @@ auth.post("/auth/magic-link", async (c) => {
   ]);
   if (!byIp.success || !byEmail.success) throw new AppError("rate_limited", "Too many attempts. Try again in a minute.");
   await verifyTurnstile(c.env, turnstile_token, ip);
+  await assertSsoNotRequired(c.env, email);
 
   const token = randomToken();
   const code = randomSixDigitCode();

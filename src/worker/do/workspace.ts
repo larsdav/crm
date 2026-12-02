@@ -60,6 +60,7 @@ import {
 import { createHash } from "node:crypto";
 import type { z } from "zod";
 import { isValidSlot } from "../../shared/booking";
+import { DEFAULT_MEMBER_PERMISSIONS, type MemberPermission, type MemberPermissions } from "../../shared/permissions";
 import {
   assertActivityVisibleTo,
   assertRecordVisibleTo,
@@ -192,6 +193,25 @@ const SELECT: Record<ObjectType, string> = {
             LEFT JOIN companies c ON c.id = t.company_id LEFT JOIN people p ON p.id = t.person_id LEFT JOIN deals d ON d.id = t.deal_id`,
 };
 export const AUTO_ENRICH_PER_DAY = 100;
+/** Events the audit log's "Security & admin" filter shows. */
+export const SECURITY_EVENT_TYPES = [
+  "member_invited",
+  "member_role_changed",
+  "member_removed",
+  "ownership_transferred",
+  "api_key_created",
+  "api_key_revoked",
+  "csv_exported",
+  "privacy_exported",
+  "privacy_erased",
+  "rewound",
+  "member_permissions_changed",
+  "visibility_mode_changed",
+  "sso_configured",
+  "sso_removed",
+  "trash_emptied",
+  "permanently_deleted",
+];
 const MAX_BOOKINGS_PER_LINK_PER_DAY = 40;
 /**
  * A quote "valid until 2 Dec" is valid until 2 Dec has ended everywhere, i.e. in the last time
@@ -700,14 +720,49 @@ export class WorkspaceDO extends DurableObject<Env> {
     return rows;
   }
 
-  async auditLog(limit = 100, before?: number): Promise<Values[]> {
-    return this.sql
-      .exec(
-        `SELECT * FROM events ${before ? "WHERE seq < ?" : ""} ORDER BY seq DESC LIMIT ?`,
-        ...(before ? [before, limit] : [limit]),
-      )
+  /**
+   * The audit log, newest first, filtered on the server (so security events aren't buried under
+   * record edits) and paged with `before` (an event seq).
+   */
+  async auditLog(
+    limit = 100,
+    before?: number,
+    f: { security?: boolean; actor_id?: string; object_type?: string; from?: number; to?: number } = {},
+  ): Promise<{ items: Values[]; next_before: number | null }> {
+    const where: string[] = [];
+    const args: SqlStorageValue[] = [];
+    if (before) where.push("seq < ?"), args.push(before);
+    // Security & admin: access, keys, exports, privacy, and changes to webhooks and automations.
+    if (f.security) {
+      where.push(`(type IN (${SECURITY_EVENT_TYPES.map(() => "?").join(",")}) OR object_type IN ('webhooks', 'automations'))`);
+      args.push(...SECURITY_EVENT_TYPES);
+    }
+    if (f.actor_id) where.push("actor_id = ?"), args.push(f.actor_id);
+    if (f.object_type) where.push("object_type = ?"), args.push(f.object_type);
+    if (f.from) where.push("at >= ?"), args.push(f.from);
+    if (f.to) where.push("at < ?"), args.push(f.to);
+    const items = this.sql
+      .exec(`SELECT * FROM events ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY seq DESC LIMIT ?`, ...args, limit + 1)
       .toArray()
       .map(parseRow);
+    const more = items.length > limit;
+    return { items: items.slice(0, limit), next_before: more ? (items[limit - 1].seq as number) : null };
+  }
+
+  /** What members may do (admins and owners always may). */
+  async memberPermissions(): Promise<MemberPermissions> {
+    const raw = this.sql.exec(`SELECT value FROM meta WHERE key = 'member_permissions'`).toArray()[0]?.value;
+    return { ...DEFAULT_MEMBER_PERMISSIONS, ...(raw ? (JSON.parse(raw as string) as Partial<MemberPermissions>) : {}) };
+  }
+
+  async setMemberPermissions(patch: Partial<MemberPermissions>, actor: Actor): Promise<MemberPermissions> {
+    const current = await this.memberPermissions();
+    const next = { ...current };
+    for (const k of Object.keys(DEFAULT_MEMBER_PERMISSIONS) as MemberPermission[]) if (typeof patch[k] === "boolean") next[k] = patch[k]!;
+    this.sql.exec(`INSERT OR REPLACE INTO meta (key, value) VALUES ('member_permissions', ?)`, JSON.stringify(next));
+    const changed = Object.fromEntries((Object.keys(next) as MemberPermission[]).filter((k) => next[k] !== current[k]).map((k) => [k, next[k]]));
+    if (Object.keys(changed).length) await this.logSecurityEvent("member_permissions_changed", "workspace", null, actor.id, changed);
+    return next;
   }
 
   // ---------------------------------------------------------------- privacy (GDPR / CCPA)

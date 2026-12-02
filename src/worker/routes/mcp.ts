@@ -118,13 +118,13 @@ const TOOLS: Record<string, Tool> = {
     description: "List quotes (number, status, total), optionally for one deal.",
     input: z.object({ deal_id: id.optional() }),
     run: async (c, a) =>
-      ((await stub(c).listQuotes(a.deal_id)) as Record<string, any>[]).map((q) => ({ id: q.id, number: `Q-${q.number}`, title: q.title, deal: q.deal_name, status: q.status, total: q.total_minor / 100, currency: q.currency })),
+      ((await stub(c).listQuotes(a.deal_id, viewerOf(c))) as Record<string, any>[]).map((q) => ({ id: q.id, number: `Q-${q.number}`, title: q.title, deal: q.deal_name, status: q.status, total: q.total_minor / 100, currency: q.currency })),
   },
   get_quote: {
     description: "Get one quote with its lines and totals (major currency units).",
     input: z.object({ id }),
     run: async (c, a) => {
-      const q = (await stub(c).getQuote(a.id)) as Record<string, any>;
+      const q = (await stub(c).getQuote(a.id, viewerOf(c))) as Record<string, any>;
       return {
         id: q.id,
         number: `Q-${q.number}`,
@@ -180,6 +180,7 @@ const TOOLS: Record<string, Tool> = {
           discount_bp: Math.round(l.discount_pct * 100),
         };
       });
+      await stub(c).assertVisible("deals", a.deal_id, viewerOf(c));
       const q = (await stub(c).createQuote(
         {
           deal_id: a.deal_id,

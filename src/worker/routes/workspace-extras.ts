@@ -32,7 +32,7 @@ import {
 import { listQuery, type ObjectType } from "../../shared/schema";
 import { aiEnabled, draftFollowUp } from "../ai";
 import { postChatAlert } from "../lib/chat-alerts";
-import { type AppEnv, type Ctx, hasRole, jsonBody, parse, requireRole, workspaceStub, viewerOf } from "../lib/context";
+import { type AppEnv, type Ctx, hasRole, jsonBody, parse, requireRole, workspaceStub, viewerOf, requirePermission } from "../lib/context";
 import { prepareTrackedEmail } from "../lib/email-tracking";
 import { AppError } from "../lib/errors";
 import { RecipientBlocked, replyAddress, sendToContact, withUnsubscribe } from "../lib/mail";
@@ -97,6 +97,7 @@ workspaceExtras.delete("/views/:id", async (c) => {
 
 workspaceExtras.post("/bulk/:type{people|companies|deals|tasks|records}", async (c) => {
   requireRole(c, "member");
+  await requirePermission(c, "bulk_edit");
   const type = c.req.param("type") as ObjectType;
   const input = parse(bulkActionInput, await jsonBody(c, 100_000));
   if (input.action === "delete") {
@@ -116,18 +117,21 @@ workspaceExtras.get("/email-templates", async (c) => {
 
 workspaceExtras.post("/email-templates", async (c) => {
   requireRole(c, "member");
+  await requirePermission(c, "manage_automations");
   const input = parse(emailTemplateInput, await jsonBody(c, 50_000));
   return c.json(await stub(c).saveEmailTemplate(input, actor(c)), 201);
 });
 
 workspaceExtras.put("/email-templates/:id", async (c) => {
   requireRole(c, "member");
+  await requirePermission(c, "manage_automations");
   const input = parse(emailTemplateInput, await jsonBody(c, 50_000));
   return c.json(await stub(c).saveEmailTemplate(input, actor(c), idParam(c, "id", "Template")));
 });
 
 workspaceExtras.delete("/email-templates/:id", async (c) => {
   requireRole(c, "member");
+  await requirePermission(c, "manage_automations");
   await stub(c).deleteEmailTemplate(idParam(c, "id", "Template"));
   return c.body(null, 204);
 });
@@ -304,6 +308,7 @@ workspaceExtras.delete("/sample-data", async (c) => {
 // ------------------------------------------------------------------ server-side full CSV export
 
 workspaceExtras.get("/export/:file", async (c) => {
+  await requirePermission(c, "export");
   const raw = c.req.param("file") ?? "";
   const maybeType = raw.endsWith(".csv") ? raw.slice(0, -4) : "";
   if (!["people", "companies", "deals", "tasks", "records"].includes(maybeType)) {
@@ -424,24 +429,28 @@ workspaceExtras.get("/sequences", async (c) => {
 
 workspaceExtras.post("/sequences", async (c) => {
   requireRole(c, "member");
+  await requirePermission(c, "manage_automations");
   const input = parse(sequenceInput, await jsonBody(c, 100_000));
   return c.json(await stub(c).createSequence(input, actor(c)), 201);
 });
 
 workspaceExtras.patch("/sequences/:id", async (c) => {
   requireRole(c, "member");
+  await requirePermission(c, "manage_automations");
   const patch = parse(sequencePatch, await jsonBody(c, 100_000));
   return c.json(await stub(c).updateSequence(idParam(c, "id", "Sequence"), patch));
 });
 
 workspaceExtras.delete("/sequences/:id", async (c) => {
   requireRole(c, "member");
+  await requirePermission(c, "manage_automations");
   await stub(c).deleteSequence(idParam(c, "id", "Sequence"));
   return c.body(null, 204);
 });
 
 workspaceExtras.post("/sequences/:id/enroll", async (c) => {
   requireRole(c, "member");
+  await requirePermission(c, "send_email");
   const { person_id } = parse(sequenceEnrollInput, await jsonBody(c, 5_000));
   await stub(c).assertVisible("people", person_id, viewerOf(c));
   return c.json(await stub(c).enrollInSequence(idParam(c, "id", "Sequence"), person_id, actor(c)), 201);
@@ -461,6 +470,7 @@ workspaceExtras.patch("/sequences/enrollments/:id", async (c) => {
 
 workspaceExtras.post("/sequences/enrollments/:id/send-next", async (c) => {
   requireRole(c, "member");
+  await requirePermission(c, "send_email");
   const eid = idParam(c, "id", "Enrollment");
   await requireEmailBudget(c);
   const doStub = stub(c);

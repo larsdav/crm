@@ -7,7 +7,7 @@ import { TagBadge, TagFilterBar } from "../components/TagBadge";
 import { Button, cx, EmptyState, Input, Select } from "../components/ui";
 import type { Rec } from "../lib/api";
 import { personName, relative } from "../lib/format";
-import { useFields } from "../lib/hooks";
+import { useCan, useFields } from "../lib/hooks";
 import { useColumnChoice, useListState } from "../lib/listState";
 
 function buildExportUrl(wid: string, type: string, params: Record<string, string | undefined>): string {
@@ -188,7 +188,9 @@ export function CompaniesPage() {
 /** People and Companies lists: search, filters, saved views, columns and sort all live in the URL or on this device. */
 function RecordList({ type }: { type: ListType }) {
   const cfg = LIST_CONFIG[type];
-  const { wid, openCreate, canEdit, userId } = useWorkspace();
+  const { wid, openCreate, canEdit, userId, role } = useWorkspace();
+  const canExport = useCan(wid, role, "export");
+  const canBulk = useCan(wid, role, "bulk_edit") && canEdit;
   const fields = useFields(wid);
   const list = useListState({ userId });
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
@@ -253,7 +255,7 @@ function RecordList({ type }: { type: ListType }) {
             Duplicates
           </Link>
         )}
-        <Button onClick={() => window.location.assign(buildExportUrl(wid, type, list.apiParams))}>Export CSV</Button>
+        {canExport && <Button onClick={() => window.location.assign(buildExportUrl(wid, type, list.apiParams))}>Export CSV</Button>}
         {canEdit && (
           <Button variant="primary" onClick={() => openCreate(type)}>
             New {cfg.one}
@@ -267,7 +269,7 @@ function RecordList({ type }: { type: ListType }) {
         onChange={list.setFilters}
         extra={<TagFilterBar inline wid={wid} activeTagId={list.tag} onChange={list.setTag} />}
       />
-      {canEdit && <BulkBar wid={wid} type={type} selected={selected} onClear={() => setSelected(new Set())} />}
+      {canBulk && <BulkBar wid={wid} type={type} selected={selected} onClear={() => setSelected(new Set())} />}
       <div className="min-h-0 flex-1">
         <RecordTable
           wid={wid}
@@ -278,7 +280,7 @@ function RecordList({ type }: { type: ListType }) {
           columns={cols.columns}
           sort={list.sort}
           onSort={list.setSort}
-          selectable={canEdit}
+          selectable={canBulk}
           selected={selected}
           onToggle={toggleRow}
           onToggleAll={toggleAll}

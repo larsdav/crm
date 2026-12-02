@@ -1,10 +1,11 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { MEMBER_PERMISSIONS, type MemberPermission, type MemberPermissions } from "../../shared/permissions";
 import { type FormEvent, useState } from "react";
 import { useWorkspace } from "../components/Shell";
-import { Badge, Button, Card, cx, Dialog, Field, Input, QueryError, Textarea, useConfirm, useCopy, useToast } from "../components/ui";
+import { Badge, Button, Card, cx, Dialog, Field, Input, QueryError, Select, Textarea, useConfirm, useCopy, useToast } from "../components/ui";
 import { api } from "../lib/api";
 import { dateTime, relative } from "../lib/format";
-import { invalidateRecords, useMembers } from "../lib/hooks";
+import { invalidateRecords, useCan, useMembers } from "../lib/hooks";
 
 // ------------------------------------------------------------------ Email templates
 
@@ -16,7 +17,8 @@ interface EmailTemplate {
 }
 
 export function EmailTemplatesCard() {
-  const { wid, canEdit } = useWorkspace();
+  const { wid, role } = useWorkspace();
+  const canEdit = useCan(wid, role, "manage_automations") && role !== "viewer";
   const qc = useQueryClient();
   const toast = useToast();
   const confirm = useConfirm();
@@ -434,7 +436,8 @@ const DEFAULT_STEPS: SequenceStep[] = [
 ];
 
 export function SequencesCard() {
-  const { wid, canEdit } = useWorkspace();
+  const { wid, role } = useWorkspace();
+  const canEdit = useCan(wid, role, "manage_automations") && role !== "viewer";
   const qc = useQueryClient();
   const toast = useToast();
   const confirm = useConfirm();
@@ -690,116 +693,211 @@ interface AuditEvent {
   at: number;
 }
 
-const SECURITY_EVENTS = new Set([
-  "member_invited",
-  "member_role_changed",
-  "member_removed",
-  "ownership_transferred",
-  "api_key_created",
-  "api_key_revoked",
-  "csv_exported",
-  "privacy_exported",
-  "privacy_erased",
-  "rewound",
-]);
-
 const EVENT_LABELS: Record<string, string> = {
-  member_invited: "Invited workspace member",
-  member_role_changed: "Changed member role",
-  member_removed: "Removed workspace member",
-  ownership_transferred: "Transferred workspace ownership",
-  api_key_created: "Created API key",
-  api_key_revoked: "Revoked API key",
-  csv_exported: "Exported CSV",
-  privacy_exported: "Exported privacy data (DSAR)",
-  privacy_erased: "Erased person data",
-  rewound: "Rewound workspace",
-  created: "Created record",
-  updated: "Updated record",
-  deleted: "Deleted record",
-  restored: "Restored record",
-  stage_changed: "Moved deal stage",
-  merged: "Merged records",
-  sequence_enrolled: "Enrolled in sequence",
+  member_invited: "Invited a member",
+  member_role_changed: "Changed a member's role",
+  member_removed: "Removed a member",
+  ownership_transferred: "Transferred ownership",
+  api_key_created: "Created an API key",
+  api_key_revoked: "Revoked an API key",
+  csv_exported: "Exported a CSV",
+  privacy_exported: "Exported a person's data",
+  privacy_erased: "Erased a person",
+  rewound: "Rewound the workspace",
+  member_permissions_changed: "Changed member permissions",
+  visibility_mode_changed: "Changed record visibility",
+  sso_configured: "Set up single sign-on",
+  sso_removed: "Removed single sign-on",
+  trash_emptied: "Emptied the trash",
+  permanently_deleted: "Permanently deleted a record",
+  created: "Created",
+  updated: "Updated",
+  deleted: "Deleted",
+  restored: "Restored",
+  stage_changed: "Moved a deal",
+  merged: "Merged duplicates",
+  sequence_enrolled: "Enrolled in a sequence",
+};
+const OBJECT_LABELS: Record<string, string> = {
+  people: "person",
+  companies: "company",
+  deals: "deal",
+  tasks: "task",
+  records: "record",
+  activities: "activity",
+  quotes: "quote",
+  webhooks: "webhook",
+  automations: "automation",
+  members: "member",
+  workspace: "workspace",
 };
 
+/** A short line saying what changed: "stage, amount" for updates; the key details otherwise. */
+function auditDetail(e: AuditEvent): string {
+  const d = e.data ?? {};
+  if (e.type === "updated") return Object.keys(d).join(", ");
+  for (const k of ["email", "name", "role", "visibility_mode", "rows"]) if (d[k] !== undefined && typeof d[k] !== "object") return `${k === "rows" ? "rows: " : ""}${String(d[k])}`;
+  const keys = Object.keys(d);
+  return keys.length ? keys.map((k) => `${k}: ${typeof d[k] === "object" ? "…" : String(d[k])}`).join(", ").slice(0, 120) : "";
+}
+
+/** The audit log: filtered and paged on the server, downloadable as CSV. Admins only. */
 export function AuditLogCard() {
   const { wid } = useWorkspace();
   const members = useMembers(wid);
-  const [filter, setFilter] = useState<"security" | "all">("security");
-  const q = useQuery({
-    queryKey: ["w", wid, "audit"],
-    queryFn: () => api<{ items: AuditEvent[] }>(`/w/${wid}/audit`).then((r) => r.items),
+  const [security, setSecurity] = useState(true);
+  const [actor, setActor] = useState("");
+  const [objectType, setObjectType] = useState("");
+  const [days, setDays] = useState("30");
+  const params = new URLSearchParams(
+    Object.entries({
+      security: security ? "1" : "",
+      actor_id: actor,
+      object_type: objectType,
+      from: days ? String(Date.now() - Number(days) * 86_400_000 - ((Date.now() % 3_600_000) as number)) : "",
+    }).filter(([, v]) => v) as [string, string][],
+  );
+  const q = useInfiniteQuery({
+    queryKey: ["w", wid, "audit", params.toString()],
+    queryFn: ({ pageParam }) =>
+      api<{ items: AuditEvent[]; next_before: number | null }>(`/w/${wid}/audit?${params}${pageParam ? `&before=${pageParam}` : ""}`),
+    initialPageParam: 0,
+    getNextPageParam: (last) => last.next_before ?? undefined,
   });
+  const events = q.data?.pages.flatMap((p) => p.items) ?? [];
 
   const actorLabel = (uid: string | null) => {
     if (!uid) return "System";
     if (uid.startsWith("apikey:")) return "API key";
     if (uid.startsWith("automation:")) return "Automation";
     const m = members.data?.members.find((x) => x.id === uid);
-    return m ? (m.name ?? m.email) : uid.slice(0, 10);
+    return m ? (m.name ?? m.email) : "Former member";
   };
-
-  const events = (q.data ?? []).filter((e) => filter === "all" || SECURITY_EVENTS.has(e.type));
 
   return (
     <Card
       title="Audit log"
       actions={
-        <div role="group" aria-label="Audit filter" className="flex rounded-md border border-border p-0.5 text-xs">
-          {(["security", "all"] as const).map((mode) => (
+        <a className="inline-flex h-8 items-center rounded-md border border-border px-2.5 text-xs font-medium hover:bg-surface-2" href={`/api/w/${wid}/audit?${params}&format=csv`}>
+          Download CSV
+        </a>
+      }
+    >
+      <p className="mb-3 text-sm text-muted">Who did what, and when. Kept for two years; it can't be edited.</p>
+      <div className="mb-3 flex flex-wrap items-center gap-2">
+        <div role="group" aria-label="Which events" className="flex rounded-md border border-border p-0.5 text-xs">
+          {([true, false] as const).map((sec) => (
             <button
-              key={mode}
+              key={String(sec)}
               type="button"
-              onClick={() => setFilter(mode)}
-              className={cx("rounded px-2.5 py-1 capitalize", filter === mode ? "bg-accent-soft text-accent" : "text-muted hover:text-fg")}
+              aria-pressed={security === sec}
+              onClick={() => setSecurity(sec)}
+              className={cx("rounded px-2.5 py-1", security === sec ? "bg-accent-soft text-accent" : "text-muted hover:text-fg")}
             >
-              {mode === "security" ? "Security & admin" : "All events"}
+              {sec ? "Security & admin" : "Everything"}
             </button>
           ))}
         </div>
-      }
-    >
-      <p className="mb-3 text-sm text-muted">
-        Append-only history of member access changes, API keys, data exports, privacy requests, and record activity.
-      </p>
+        <Select aria-label="By person" className="w-44" value={actor} onChange={(e) => setActor(e.target.value)}>
+          <option value="">Anyone</option>
+          {members.data?.members.map((m) => (
+            <option key={m.id} value={m.id}>
+              {m.name ?? m.email}
+            </option>
+          ))}
+        </Select>
+        {!security && (
+          <Select aria-label="Type of record" className="w-36" value={objectType} onChange={(e) => setObjectType(e.target.value)}>
+            <option value="">Any record</option>
+            {["people", "companies", "deals", "tasks", "records", "quotes", "activities"].map((t) => (
+              <option key={t} value={t}>
+                {t === "records" ? "Custom records" : t.charAt(0).toUpperCase() + t.slice(1)}
+              </option>
+            ))}
+          </Select>
+        )}
+        <Select aria-label="Period" className="w-36" value={days} onChange={(e) => setDays(e.target.value)}>
+          <option value="1">Last 24 hours</option>
+          <option value="7">Last 7 days</option>
+          <option value="30">Last 30 days</option>
+          <option value="365">Last year</option>
+          <option value="">All time</option>
+        </Select>
+      </div>
       {q.error ? (
-        <QueryError error={q.error} retry={() => q.refetch()} title="Couldn't load audit log" />
+        <QueryError error={q.error} retry={() => q.refetch()} title="Couldn't load the audit log" />
       ) : q.isLoading ? (
-        <p className="text-sm text-muted">Loading audit events…</p>
+        <p className="text-sm text-muted">Loading…</p>
       ) : events.length === 0 ? (
-        <p className="text-sm text-muted">
-          {filter === "security" ? "No security or admin events recorded yet." : "No audit events recorded yet."}
-        </p>
+        <p className="text-sm text-muted">Nothing matches these filters.</p>
       ) : (
-        <ul className="max-h-96 divide-y divide-border overflow-y-auto text-sm">
-          {events.slice(0, 60).map((e) => {
-            const label = EVENT_LABELS[e.type] ?? e.type.replace(/_/g, " ");
-            const detail =
-              typeof e.data?.email === "string"
-                ? e.data.email
-                : typeof e.data?.name === "string"
-                  ? e.data.name
-                  : typeof e.data?.role === "string"
-                    ? `role: ${e.data.role}`
-                    : e.object_type;
-            return (
-              <li key={e.seq} className="flex flex-wrap items-center justify-between gap-2 py-2">
+        <>
+          <ul className="max-h-[28rem] divide-y divide-border overflow-y-auto text-sm">
+            {events.map((e) => (
+              <li key={e.seq} className="flex flex-wrap items-start justify-between gap-2 py-2">
                 <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-medium">{label}</span>
-                    {SECURITY_EVENTS.has(e.type) && <Badge tone="accent">security</Badge>}
-                  </div>
+                  <span className="font-medium">
+                    {EVENT_LABELS[e.type] ?? e.type.replace(/_/g, " ")}
+                    {["created", "updated", "deleted", "restored"].includes(e.type) && ` ${OBJECT_LABELS[e.object_type] ?? e.object_type}`}
+                  </span>
                   <div className="text-xs text-muted">
-                    {actorLabel(e.actor_id)} · {detail}
+                    {actorLabel(e.actor_id)}
+                    {auditDetail(e) && ` · ${auditDetail(e)}`}
                   </div>
                 </div>
                 <time className="shrink-0 text-xs text-muted" dateTime={new Date(e.at).toISOString()} title={dateTime(e.at)}>
                   {relative(e.at)}
                 </time>
               </li>
-            );
-          })}
+            ))}
+          </ul>
+          {q.hasNextPage && (
+            <Button size="sm" className="mt-2" loading={q.isFetchingNextPage} onClick={() => q.fetchNextPage()}>
+              Show older
+            </Button>
+          )}
+        </>
+      )}
+    </Card>
+  );
+}
+
+/** What members may do; admins and owners always can. */
+export function MemberPermissionsCard() {
+  const { wid } = useWorkspace();
+  const qc = useQueryClient();
+  const toast = useToast();
+  const q = useQuery({ queryKey: ["w", wid, "member-permissions"], queryFn: () => api<MemberPermissions>(`/w/${wid}/member-permissions`) });
+  const save = useMutation({
+    mutationFn: (patch: Partial<MemberPermissions>) => api<MemberPermissions>(`/w/${wid}/member-permissions`, { method: "PUT", body: patch }),
+    onSuccess: (data) => {
+      qc.setQueryData(["w", wid, "member-permissions"], data);
+      void qc.invalidateQueries({ queryKey: ["w", wid, "audit"] });
+      toast({ message: "Member permissions saved", tone: "info" });
+    },
+    onError: (e) => toast({ message: e.message, tone: "error" }),
+  });
+  return (
+    <Card title="Member permissions">
+      <p className="mb-3 text-sm text-muted">What people with the Member role can do. Admins and owners can always do everything; viewers can only look.</p>
+      {q.error ? (
+        <QueryError error={q.error} retry={() => q.refetch()} title="Couldn't load member permissions" />
+      ) : (
+        <ul className="space-y-2">
+          {(Object.keys(MEMBER_PERMISSIONS) as MemberPermission[]).map((k) => (
+            <li key={k}>
+              <label className="flex items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  className="size-4 accent-[var(--color-accent)]"
+                  checked={q.data?.[k] ?? true}
+                  disabled={!q.data || save.isPending}
+                  onChange={(e) => save.mutate({ [k]: e.target.checked })}
+                />
+                {MEMBER_PERMISSIONS[k]}
+              </label>
+            </li>
+          ))}
         </ul>
       )}
     </Card>

@@ -1,4 +1,6 @@
 import { Hono } from "hono";
+import { neutralizeFormula } from "../../shared/csv-safe";
+import { MEMBER_PERMISSIONS, type MemberPermission } from "../../shared/permissions";
 import { z } from "zod";
 import {
   activityPatchInput,
@@ -18,7 +20,7 @@ import {
   recordInput,
   timelineFilterSchema,
 } from "../../shared/schema";
-import { type AppEnv, type Ctx, jsonBody, parse, parseIfMatch, requireRole, workspaceStub, viewerOf } from "../lib/context";
+import { type AppEnv, type Ctx, jsonBody, parse, parseIfMatch, requireRole, workspaceStub, viewerOf, requirePermission } from "../lib/context";
 import { dispatchChatAlerts } from "../lib/chat-alerts";
 import { AppError } from "../lib/errors";
 import { sendActionEmail } from "../lib/mail";
@@ -241,10 +243,49 @@ crm.delete("/activities/:id", async (c) => {
   return c.body(null, 204);
 });
 
+/** The audit log, filtered and paged on the server; `format=csv` downloads what the filters match (up to 10,000). */
 crm.get("/audit", async (c) => {
   requireRole(c, "admin");
-  const before = Number(c.req.query("before")) || undefined;
-  return c.json({ items: await stub(c).auditLog(100, before) });
+  const q = parse(
+    z.object({
+      before: z.coerce.number().int().positive().optional(),
+      security: z.enum(["1"]).optional(),
+      actor_id: z.string().max(64).optional(),
+      object_type: z.string().regex(/^[a-z_]{1,40}$/).optional(),
+      from: z.coerce.number().int().optional(),
+      to: z.coerce.number().int().optional(),
+      format: z.enum(["json", "csv"]).default("json"),
+    }),
+    c.req.query(),
+  );
+  const filters = { security: q.security === "1", actor_id: q.actor_id, object_type: q.object_type, from: q.from, to: q.to };
+  if (q.format === "json") return c.json(await stub(c).auditLog(100, q.before, filters));
+  const rows: Record<string, unknown>[] = [];
+  let before = q.before;
+  while (rows.length < 10_000) {
+    const page = (await stub(c).auditLog(1000, before, filters)) as unknown as { items: Record<string, unknown>[]; next_before: number | null };
+    rows.push(...page.items);
+    if (!page.next_before) break;
+    before = page.next_before;
+  }
+  const head = ["seq", "at", "type", "object_type", "object_id", "actor_id", "data"];
+  const cell = (v: unknown) => {
+    const s = neutralizeFormula(v === null || v === undefined ? "" : typeof v === "object" ? JSON.stringify(v) : String(v));
+    return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  const csv = [head.join(","), ...rows.map((r) => head.map((h) => (h === "at" ? new Date(Number(r.at)).toISOString() : cell(r[h]))).join(","))].join("\r\n");
+  await stub(c).logSecurityEvent("csv_exported", "audit", null, c.get("user").id, { rows: rows.length });
+  return new Response(`\uFEFF${csv}\r\n`, {
+    headers: { "content-type": "text/csv; charset=utf-8", "content-disposition": `attachment; filename="audit-log.csv"` },
+  });
+});
+
+/** What members may do (anyone in the workspace can read it, so the app can hide what's off). */
+crm.get("/member-permissions", async (c) => c.json(await stub(c).memberPermissions()));
+crm.put("/member-permissions", async (c) => {
+  requireRole(c, "admin");
+  const patch = parse(z.partialRecord(z.enum(Object.keys(MEMBER_PERMISSIONS) as [MemberPermission, ...MemberPermission[]]), z.boolean()), await jsonBody(c, 2_000));
+  return c.json(await stub(c).setMemberPermissions(patch, actor(c)));
 });
 
 /** Import pre-mapped rows (the browser parses CSV and maps columns). */
@@ -382,6 +423,7 @@ crm.patch("/:type/:id", async (c) => {
 
 crm.delete("/:type/:id", async (c) => {
   requireRole(c, "member");
+  await requirePermission(c, "delete");
   await stub(c).remove(objectType(c), recordId(c), actor(c), viewer(c));
   return c.body(null, 204);
 });

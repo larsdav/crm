@@ -4,7 +4,8 @@ import { useWorkspace } from "../../components/Shell";
 import { Badge, Button, Card, Field, FieldAction, Input, QueryError, Select, SkeletonList, useConfirm, useToast } from "../../components/ui";
 import { api, type Member } from "../../lib/api";
 import { useMembers } from "../../lib/hooks";
-import { AuditLogCard } from "../ExtrasSettings";
+import { AuditLogCard, MemberPermissionsCard } from "../ExtrasSettings";
+import { SsoCard } from "../SsoSettings";
 import { ReassignMemberDialog, VisibilitySettingsCard } from "../GrowthSettingsCards";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -14,7 +15,9 @@ export function PeopleTab() {
   return (
     <>
       <Members />
+      {isAdmin && <MemberPermissionsCard />}
       {isAdmin && <VisibilitySettingsCard />}
+      {isAdmin && <SsoCard />}
       {isAdmin && <AuditLogCard />}
     </>
   );

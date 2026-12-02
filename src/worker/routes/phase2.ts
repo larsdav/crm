@@ -21,7 +21,7 @@ import {
   webhookInput,
 } from "../../shared/schema";
 import { emailSettingsInput } from "../../shared/extras";
-import { type AppEnv, type Ctx, jsonBody, parse, requireRole, workspaceStub, viewerOf } from "../lib/context";
+import { type AppEnv, type Ctx, jsonBody, parse, requireRole, workspaceStub, viewerOf, requirePermission } from "../lib/context";
 import { prepareTrackedEmail } from "../lib/email-tracking";
 import { AppError } from "../lib/errors";
 import { isSafeOutboundUrl } from "../lib/net";
@@ -163,6 +163,7 @@ phase2.put("/email-settings", async (c) => {
 // ------------------------------------------------------------- send email
 phase2.post("/emails", async (c) => {
   requireRole(c, "member");
+  await requirePermission(c, "send_email");
   if (c.get("apiKey")) throw new AppError("forbidden", "Email can only be sent by a signed-in user");
   const input = parse(sendEmailInput, await jsonBody(c, 100_000));
   const user = c.get("user");
@@ -368,6 +369,32 @@ export function openApiDocument(appUrl: string) {
         },
       },
       "/w/{workspace_id}/companies/{id}/public-records/{source}": { delete: { summary: "Unlink a public record", responses: { 200: { description: "{ ok }" } } } },
+      "/w/{workspace_id}/audit": {
+        get: {
+          summary: "Audit log (admins). Newest first, 100 per page; follow next_before. format=csv downloads up to 10,000 matching rows",
+          parameters: [
+            { name: "before", in: "query", description: "next_before from the previous page" },
+            { name: "security", in: "query", description: "1 = only security and admin events (access, keys, exports, privacy, SSO, webhooks, automations)" },
+            { name: "actor_id", in: "query" },
+            { name: "object_type", in: "query" },
+            { name: "from", in: "query", description: "Unix ms, inclusive" },
+            { name: "to", in: "query", description: "Unix ms, exclusive" },
+            { name: "format", in: "query", schema: { enum: ["json", "csv"] } },
+          ],
+          responses: { 200: { description: "{ items, next_before } or text/csv" } },
+        },
+      },
+      "/w/{workspace_id}/member-permissions": {
+        get: { summary: "What members may do: export, delete, bulk_edit, send_email, manage_automations (admins and owners always may)", responses: { 200: { description: "{ export, delete, ... }" } } },
+        put: { summary: "Turn member powers on or off (admins); send only the ones to change", responses: { 200: { description: "The full set" } } },
+      },
+      "/w/{workspace_id}/sso": {
+        get: { summary: "SAML single sign-on settings (admins), with the entity ID, ACS URL and DNS record to add", responses: { 200: { description: "{ connection }" } } },
+        put: { summary: "Set up or change SSO (signed-in admins only, not API keys): domain, idp_entity_id, idp_sso_url, idp_cert, auto_join_role", responses: { 200: { description: "{ connection }" } } },
+        patch: { summary: "Require SSO for the domain ({ enforce }); needs a verified domain and one successful SSO sign-in", responses: { 200: { description: "{ connection }" } } },
+        delete: { summary: "Turn SSO off", responses: { 204: { description: "Removed" } } },
+      },
+      "/w/{workspace_id}/sso/verify": { post: { summary: "Check the DNS TXT record that proves the domain", responses: { 200: { description: "{ connection }" } } } },
       "/w/{workspace_id}/search": { get: { summary: "Full-text search", parameters: [{ name: "q", in: "query", required: true }], responses: { 200: { description: "Hits" } } } },
       "/w/{workspace_id}/pipelines": { get: { summary: "Pipelines and stages", responses: { 200: { description: "Pipelines" } } } },
       "/w/{workspace_id}/{type}/{id}/timeline": {

@@ -18,6 +18,10 @@ const SSO_ERRORS: Record<string, string> = {
   email_unverified: "That account's email address isn't verified with the provider. Verify it there, or use an email link instead.",
   no_email: "The provider didn't share an email address, so we can't sign you in that way. Use an email link instead.",
   not_enabled: "That sign-in method isn't enabled here.",
+  sso_required: "Your organization requires single sign-on. Enter your work email and choose \"Sign in with SSO\".",
+  sso_not_set_up: "Single sign-on isn't set up for that email's company. Use an email link instead.",
+  sso_failed: "Your company's sign-in service didn't confirm who you are. Try again, or ask your IT admin.",
+  sso_wrong_domain: "Your company's sign-in service sent an email address from a different domain. Ask your IT admin to check the setup.",
 };
 const SSO_ERROR_FALLBACK = "Sign-in didn't work. Please try again.";
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -99,6 +103,7 @@ export function LoginPage() {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const [email, setEmail] = useState("");
+  const [ssoHint, setSsoHint] = useState(false);
   const [code, setCode] = useState("");
   const [codeInvalid, setCodeInvalid] = useState<string | null>(null);
   const [token, setToken] = useState<string | null>(null);
@@ -363,6 +368,20 @@ export function LoginPage() {
             🔑 Sign in with a passkey
           </Button>
         )}
+        <Button
+          className="w-full"
+          onClick={() => {
+            const e = email.trim();
+            if (!EMAIL_RE.test(e)) {
+              setSsoHint(true);
+              return;
+            }
+            window.location.assign(`/api/auth/sso/start?email=${encodeURIComponent(e)}${next ? `&next=${encodeURIComponent(next)}` : ""}`);
+          }}
+        >
+          Sign in with SSO
+        </Button>
+        {ssoHint && !EMAIL_RE.test(email.trim()) && <p className="text-xs text-muted">Enter your work email above, then choose Sign in with SSO.</p>}
         {config.data?.sso.map((p) => (
           <a
             key={p.id}

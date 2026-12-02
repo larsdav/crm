@@ -1,3 +1,4 @@
+import { MEMBER_PERMISSIONS, type MemberPermission } from "../../shared/permissions";
 import type { Context } from "hono";
 import type { z } from "zod";
 import type { Role } from "../../shared/schema";
@@ -101,6 +102,19 @@ export function hasRole(role: Role, min: Role) {
 }
 export function requireRole(c: Ctx, min: Role) {
   if (!hasRole(c.get("membership").role, min)) throw new AppError("forbidden", "You don't have permission to do that");
+}
+
+/**
+ * Admins and owners can do everything; members only what the workspace allows them (Settings >
+ * People > Member permissions). Viewers are already stopped by requireRole on every write.
+ */
+export async function requirePermission(c: Ctx, permission: MemberPermission) {
+  const role = c.get("membership").role;
+  if (role === "owner" || role === "admin") return;
+  const perms = await workspaceStub(c.env, c.get("membership").workspace_id).memberPermissions();
+  if (!perms[permission]) {
+    throw new AppError("forbidden", `Your workspace admin has turned off "${MEMBER_PERMISSIONS[permission]}" for members`);
+  }
 }
 
 /** Who is looking, for owner-only visibility: admins and owners see everything. */

@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { z } from "zod";
 import { productInput, quoteInput, quotePatch, quoteSettingsInput, type QuoteSettings } from "../../shared/quotes";
-import { type AppEnv, type Ctx, jsonBody, parse, parseIfMatch, requireRole, viewerOf, workspaceStub } from "../lib/context";
+import { type AppEnv, type Ctx, jsonBody, parse, parseIfMatch, requireRole, viewerOf, workspaceStub, requirePermission } from "../lib/context";
 import { AppError } from "../lib/errors";
 import { ensureQuotePdf, PdfUnavailable, quoteFilename, quoteHtml, renderQuotePdfBytes, storeQuotePdf } from "../quote-pdf";
 import { replyAddress, sendToContact } from "../lib/mail";
@@ -133,6 +133,7 @@ quotes.get("/quotes/:id/pdf", async (c) => {
 /** Email the PDF to a person (the deal's contact by default), log it, and mark the quote sent. */
 quotes.post("/quotes/:id/send", async (c) => {
   requireRole(c, "member");
+  await requirePermission(c, "send_email");
   if (c.get("apiKey")) throw new AppError("forbidden", "Quotes can only be emailed by a signed-in user");
   const input = parse(
     z.object({

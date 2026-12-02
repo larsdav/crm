@@ -773,4 +773,8 @@ export const TENANT_MIGRATIONS: string[] = [
   -- A scheduled report's hour, weekday and month day are in this time zone (DST-aware). Existing ones stay UTC.
   ALTER TABLE report_schedules ADD COLUMN timezone TEXT NOT NULL DEFAULT 'UTC';
   `,
+  /* 23: audit log filters (security events by type, anyone's actions by person) */ `
+  CREATE INDEX events_type ON events(type, seq);
+  CREATE INDEX events_actor ON events(actor_id, seq);
+  `,
 ];

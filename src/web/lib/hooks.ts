@@ -1,6 +1,7 @@
 import { type QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { api } from "./api";
+import type { MemberPermission, MemberPermissions } from "../../shared/permissions";
 import { fieldsQuery, meQuery, membersQuery, objectsQuery, pipelinesQuery } from "./queries";
 
 export const useMe = () => useQuery(meQuery());
@@ -16,6 +17,22 @@ export const useFeatures = (wid: string) =>
   });
 
 export const useMembers = (wid: string) => useQuery(membersQuery(wid));
+
+/**
+ * Whether the current person may do something members can be restricted from. Admins and owners
+ * always may; until the setting loads, assume yes (the server has the final say).
+ */
+export function useCan(wid: string, role: string | undefined, permission: MemberPermission): boolean {
+  const q = useQuery({
+    queryKey: ["w", wid, "member-permissions"],
+    queryFn: () => api<MemberPermissions>(`/w/${wid}/member-permissions`),
+    staleTime: 5 * 60_000,
+    enabled: role === "member",
+  });
+  if (role === "owner" || role === "admin") return true;
+  if (role === "viewer") return false;
+  return q.data?.[permission] ?? true;
+}
 
 /** Debounced copy of a value: updates `ms` after the last change. */
 export function useDebounced<T>(value: T, ms: number): T {
@@ -34,7 +51,7 @@ export function useDebounced<T>(value: T, ms: number): T {
  * mutations leave them alone; they're refreshed by their own mutations (and by live
  * "fields"/"objects"/"pipelines" events).
  */
-const CONFIG_KEYS = new Set(["pipelines", "fields", "objects", "features", "members", "api-keys", "webhooks", "automations", "exports", "backups", "tags", "notifications"]);
+const CONFIG_KEYS = new Set(["pipelines", "fields", "objects", "features", "members", "member-permissions", "api-keys", "webhooks", "automations", "exports", "backups", "tags", "notifications"]);
 const isConfigKey = (key: readonly unknown[]) => CONFIG_KEYS.has(String(key[2])) || (key[2] === "reports" && key[3] !== "run");
 
 /** When this tab last refreshed after one of its own changes (used to skip the live-feed echo). */
