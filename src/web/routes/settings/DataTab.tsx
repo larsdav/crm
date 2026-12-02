@@ -36,7 +36,9 @@ function Import() {
   const [type, setType] = useState<string>("people");
   const [rows, setRows] = useState<string[][] | null>(null);
   const [mapping, setMapping] = useState<string[]>([]);
-  const [result, setResult] = useState<{ created: number; skipped: { index: number; reason: string }[] } | null>(null);
+  const [result, setResult] = useState<{ created: number; updated: number; skipped: { index: number; reason: string }[] } | null>(null);
+  // People match by email, companies by domain (or exact name): what to do with a row that's already in the CRM.
+  const [onMatch, setOnMatch] = useState<"fill" | "overwrite" | "skip">("fill");
   const [fileError, setFileError] = useState<string | null>(null);
   const [parsing, setParsing] = useState(false);
   const picked = useRef(0);
@@ -98,16 +100,18 @@ function Import() {
     mutationFn: async () => {
       const data = rows!.slice(1).map((r) => Object.fromEntries(mapping.map((k, i) => [k, r[i] ?? ""]).filter(([k]) => k)));
       let created = 0;
+      let updated = 0;
       const skipped: { index: number; reason: string }[] = [];
       for (let i = 0; i < data.length; i += 1000) {
-        const path = objectId ? `/w/${wid}/import/records?object_id=${objectId}` : `/w/${wid}/import/${type}`;
-        const res = await api<{ created: number; skipped: { index: number; reason: string }[] }>(path, {
+        const path = objectId ? `/w/${wid}/import/records?object_id=${objectId}` : `/w/${wid}/import/${type}?on_match=${onMatch}`;
+        const res = await api<{ created: number; updated?: number; skipped: { index: number; reason: string }[] }>(path, {
           body: { rows: data.slice(i, i + 1000) },
         });
         created += res.created;
+        updated += res.updated ?? 0;
         skipped.push(...res.skipped.map((s) => ({ ...s, index: s.index + i + 2 })));
       }
-      return { created, skipped };
+      return { created, updated, skipped };
     },
     onSuccess: (r) => {
       setResult(r);
@@ -172,6 +176,16 @@ function Import() {
               </label>
             ))}
           </div>
+          {!objectId && (
+            <label className="flex flex-wrap items-center gap-2 text-sm">
+              <span className="text-muted">{type === "people" ? "If someone's email is already in the CRM:" : "If a company's domain or name is already in the CRM:"}</span>
+              <Select aria-label="When a row matches an existing record" className="w-56" value={onMatch} onChange={(e) => setOnMatch(e.target.value as "fill" | "overwrite" | "skip")}>
+                <option value="fill">Fill in their blank fields</option>
+                <option value="overwrite">Update with the file's values</option>
+                <option value="skip">Skip the row</option>
+              </Select>
+            </label>
+          )}
           <Button variant="primary" loading={run.isPending} onClick={() => run.mutate()} disabled={!mapping.includes(required)}>
             Import {rows.length - 1} rows
           </Button>
@@ -185,7 +199,10 @@ function Import() {
       )}
       {result && (
         <div className="mt-4 text-sm" role="status">
-          <p>Imported {result.created} {many}.</p>
+          <p>
+            Imported {result.created} new {many}
+            {result.updated > 0 && `, updated ${result.updated} already in the CRM`}.
+          </p>
           {result.skipped.length > 0 && (
             <details className="mt-1">
               <summary className="cursor-pointer text-muted">{result.skipped.length} rows skipped</summary>

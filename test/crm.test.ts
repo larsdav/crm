@@ -188,9 +188,32 @@ describe("import and export", () => {
     });
     expect(res.status).toBe(200);
     expect(res.json.created).toBe(2);
-    expect(res.json.skipped.map((x: any) => x.index)).toEqual([2, 3]);
+    // The repeated email matches the person just imported: nothing blank to fill, so no duplicate and no change.
+    expect(res.json.skipped.map((x: any) => x.index)).toEqual([3]);
+    expect(res.json.updated).toBe(0);
     const cos = await api(w("/companies?q=wayne"), { session: s });
     expect(cos.json.items).toHaveLength(1);
+  });
+
+  it("re-importing updates people already in the CRM instead of duplicating them", async () => {
+    const first = await api(w("/import/people"), { body: { rows: [{ first_name: "Re", email: "reimport@wayne.example" }] }, session: s });
+    expect(first.json.created).toBe(1);
+    // Default: fill in blank fields only.
+    const fill = await api(w("/import/people"), { body: { rows: [{ first_name: "Changed", title: "CTO", email: "REIMPORT@wayne.example" }] }, session: s });
+    expect(fill.json).toMatchObject({ created: 0, updated: 1 });
+    let p = (await api(w("/people?q=reimport"), { session: s })).json.items;
+    expect(p).toHaveLength(1);
+    expect(p[0]).toMatchObject({ first_name: "Re", title: "CTO" });
+    // Overwrite takes the file's values; skip leaves the record alone.
+    expect((await api(w("/import/people?on_match=overwrite"), { body: { rows: [{ first_name: "Changed", email: "reimport@wayne.example" }] }, session: s })).json.updated).toBe(1);
+    const skip = await api(w("/import/people?on_match=skip"), { body: { rows: [{ first_name: "Other", email: "reimport@wayne.example" }] }, session: s });
+    expect(skip.json.skipped).toEqual([{ index: 0, reason: "Already in the CRM" }]);
+    p = (await api(w("/people?q=reimport"), { session: s })).json.items;
+    expect(p[0].first_name).toBe("Changed");
+    // Companies match by domain, then by exact name.
+    await api(w("/import/companies"), { body: { rows: [{ name: "Matchco", domain: "matchco.example" }] }, session: s });
+    const co = await api(w("/import/companies"), { body: { rows: [{ name: "MatchCo Inc", domain: "matchco.example", industry: "Steel" }, { name: "matchco" }] }, session: s });
+    expect(co.json).toMatchObject({ created: 0, updated: 1 });
   });
 
 });

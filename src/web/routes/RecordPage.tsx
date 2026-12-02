@@ -238,6 +238,13 @@ function RecordPageBody() {
                 disabled={!canEdit}
                 onSave={set("email")}
               />
+              {Boolean(r.email_blocked) && (
+                <p role="status" className="mb-1 ml-[118px] rounded-md bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-900 dark:text-amber-200">
+                  {r.email_blocked === "bounced"
+                    ? "Emails to this address bounce (or were reported as spam), so sequences are paused. Check the address."
+                    : "Unsubscribed from sequence emails."}
+                </p>
+              )}
               <EditableField label="Phone" kind="tel" value={r.phone as string} disabled={!canEdit} onSave={set("phone")} />
               <EditableField label="Title" value={r.title as string} disabled={!canEdit} onSave={set("title")} />
               <EditableField label="LinkedIn" kind="url" value={r.linkedin_url as string} disabled={!canEdit} onSave={set("linkedin_url")} />

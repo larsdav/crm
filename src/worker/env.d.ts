@@ -13,4 +13,6 @@ interface Env {
   SAM_API_KEY?: string;
   /** Contact address sent to SEC EDGAR with each lookup, as the SEC asks. Defaults to MAIL_FROM. */
   SEC_CONTACT_EMAIL?: string;
+  /** Where operational alerts go (backups failing, erasure clean-up stuck). Optional: they're always logged too. */
+  OPS_ALERT_EMAIL?: string;
 }

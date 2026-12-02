@@ -1,7 +1,7 @@
 import { renderEmailTemplate } from "../../shared/extras";
 import { workspaceStub } from "./context";
 import { prepareTrackedEmail } from "./email-tracking";
-import { replyAddress, withUnsubscribe } from "./mail";
+import { RecipientBlocked, replyAddress, sendToContact, withUnsubscribe } from "./mail";
 
 /** Check if `now` falls inside a sequence's configured local send window. */
 export function isWithinSendWindow(
@@ -93,7 +93,7 @@ export async function runWorkspaceSequences(env: Env, wid: string, now = Date.no
       let replyTo: Awaited<ReturnType<typeof replyAddress>>;
       try {
         replyTo = await replyAddress(env, ws.id, ws.inbound_alias, prep.person.id, sender);
-        sent = await env.EMAIL.send({
+        sent = await sendToContact(env, ws.id, {
           from: { email: env.MAIL_FROM, name: sender.name ?? ws.name },
           replyTo,
           to: prep.person.email,
@@ -103,8 +103,9 @@ export async function runWorkspaceSequences(env: Env, wid: string, now = Date.no
           headers: unsub.headers,
         });
       } catch (err) {
-        // Not sent: give the step back so the next run tries again.
-        await stub.releaseSequenceStep(item.enrollment_id, prep.step_index);
+        // Not sent: give the step back so the next run tries again (unless the address is blocked:
+        // the enrollment is already paused and retrying would only fail again).
+        if (!(err instanceof RecipientBlocked)) await stub.releaseSequenceStep(item.enrollment_id, prep.step_index);
         throw err;
       }
       sentCount++;

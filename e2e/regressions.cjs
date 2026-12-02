@@ -848,7 +848,7 @@ function assert(cond, message) {
     assert((await c.locator("label select").nth(2).inputValue()) === "name", "columns weren't re-matched for companies");
     await c.getByLabel("Import", { exact: true }).selectOption("people");
     await c.getByRole("button", { name: /Import 1 rows/ }).click();
-    await c.getByText("Imported 1 people.").waitFor();
+    await c.getByText(/^Imported 1 new people/).waitFor();
     // The same file can be chosen again straight away.
     await c.getByLabel("CSV file").setInputFiles({ name: "t.csv", mimeType: "text/csv", buffer: Buffer.from("First Name,Email,Company\nRe,re@pick.test,Pick Co\n") });
     await c.getByText("1 rows found").waitFor();

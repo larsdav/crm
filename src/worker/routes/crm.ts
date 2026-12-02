@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { z } from "zod";
 import {
   activityPatchInput,
   fieldDefInput,
@@ -280,8 +281,10 @@ crm.post("/import/:type", async (c) => {
     if (!r.success) skipped.push({ index, reason: r.error.issues[0]?.message ?? "Invalid row" });
     else valid.push({ index, data: r.data, company_name: typeof companyName === "string" ? companyName.trim() || null : null });
   });
-  const result = valid.length ? await stub(c).importRows(type, valid, actor(c)) : { created: 0, skipped: [] };
-  return c.json({ created: result.created, skipped: [...skipped, ...result.skipped].sort((a, b) => a.index - b.index) });
+  // What to do when a row matches an existing person (email) or company (domain, else name).
+  const onMatch = parse(z.enum(["fill", "overwrite", "skip"]).default("fill"), c.req.query("on_match"));
+  const result = valid.length ? await stub(c).importRows(type, valid, actor(c), onMatch) : { created: 0, updated: 0, skipped: [] };
+  return c.json({ created: result.created, updated: result.updated, skipped: [...skipped, ...result.skipped].sort((a, b) => a.index - b.index) });
 });
 
 // ------------------------------------------------------------- records

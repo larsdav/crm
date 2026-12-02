@@ -1,5 +1,5 @@
 import { workspaceStub } from "./context";
-import { sendActionEmail } from "./mail";
+import { RecipientBlocked, sendActionEmail, sendToContact } from "./mail";
 
 export interface ExpiringQuoteRow {
   id: string;
@@ -33,7 +33,7 @@ export async function runWorkspaceQuoteNudges(env: Env, wid: string, now = Date.
     if (!(await stub.markQuoteExpiryNudged(q.id, now))) continue;
     const owner = q.owner_id ? await env.DB.prepare(`SELECT email, name FROM users WHERE id = ?`).bind(q.owner_id).first<{ email: string; name: string | null }>() : null;
     try {
-      await env.EMAIL.send({
+      await sendToContact(env, wid, {
         from: { email: env.MAIL_FROM, name: ws.name },
         // "Please reply" has to reach a person, not the no-reply sender.
         ...(owner?.email ? { replyTo: { email: owner.email, name: owner.name ?? ws.name } } : {}),
@@ -42,7 +42,8 @@ export async function runWorkspaceQuoteNudges(env: Env, wid: string, now = Date.
         text: `Hi${q.recipient_name ? ` ${q.recipient_name}` : ""},\n\nJust a quick reminder that quote ${label} for ${total} is valid until ${q.valid_until}.\n\nPlease reply to this email if you have any questions or would like to move forward.\n\n— ${ws.name}`,
       });
     } catch (err) {
-      await stub.unmarkQuoteExpiryNudged(q.id);
+      // A blocked address won't work next hour either; anything else is retried.
+      if (!(err instanceof RecipientBlocked)) await stub.unmarkQuoteExpiryNudged(q.id);
       console.error(JSON.stringify({ level: "warn", where: "quote-nudges", wid, quote: q.id, error: String(err) }));
       continue;
     }

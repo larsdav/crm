@@ -1,5 +1,5 @@
 import { reportSpec } from "../../shared/reports";
-import { replyAddress } from "../lib/mail";
+import { replyAddress, sendToContact } from "../lib/mail";
 import { productInput, quoteInput, quotePatch } from "../../shared/quotes";
 import { Hono } from "hono";
 import { z } from "zod";
@@ -218,7 +218,7 @@ phase2.post("/emails", async (c) => {
 
   // Replies go to the rep's own inbox, or (with reply capture on) through the CRM, which logs them and passes them on.
   const replyTo = await replyAddress(c.env, m.workspace_id, m.inbound_alias, input.person_id, user);
-  const sent = await c.env.EMAIL.send({
+  const sent = await sendToContact(c.env, m.workspace_id, {
     from: { email: fromAddress, name: fromName },
     replyTo,
     to: person.email,

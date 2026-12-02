@@ -760,4 +760,17 @@ export const TENANT_MIGRATIONS: string[] = [
   CREATE INDEX deals_close_desc ON deals(coalesce(close_date, '0000-01-01'), id) WHERE deleted_at IS NULL;
   CREATE INDEX companies_name_live ON companies(lower(name), id) WHERE deleted_at IS NULL;
   `,
+  /* 22: erasure clean-up that ran out of queue retries is kept here and re-queued nightly until it succeeds */ `
+  CREATE TABLE pending_purges (
+    id TEXT PRIMARY KEY,
+    r2_keys TEXT NOT NULL,
+    vector_ids TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    requeued INTEGER NOT NULL DEFAULT 0
+  );
+  -- How many of a run's actions finished, so a retry resumes after them instead of redoing them.
+  ALTER TABLE automation_runs ADD COLUMN done_actions INTEGER NOT NULL DEFAULT 0;
+  -- A scheduled report's hour, weekday and month day are in this time zone (DST-aware). Existing ones stay UTC.
+  ALTER TABLE report_schedules ADD COLUMN timezone TEXT NOT NULL DEFAULT 'UTC';
+  `,
 ];

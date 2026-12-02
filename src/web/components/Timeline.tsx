@@ -590,17 +590,12 @@ function Composer({
     // Keyed so a note written offline is still sent after a reload (see lib/offlineMutations).
     mutationKey: OFFLINE_MUTATIONS.addNote,
     mutationFn: (v: AddNoteVars) => api(`/w/${v.wid}/notes`, { body: v.note }),
-    onSuccess: () => {
-      setBody("");
-      setBackdate(false);
-      try {
-        localStorage.removeItem(draftKey);
-      } catch {
-        // ignore
-      }
-      invalidateRecords(qc, wid, "activities");
+    onSuccess: () => invalidateRecords(qc, wid, "activities"),
+    // The box was cleared when the note was submitted; give the text back if it was refused.
+    onError: (e, v) => {
+      setBody((cur) => cur || v.note.body);
+      toast({ message: e.message, tone: "error" });
     },
-    onError: (e) => toast({ message: e.message, tone: "error" }),
   });
   const KINDS = ["note", "call", "meeting"] as const;
   const submit = () => {
@@ -608,8 +603,24 @@ function Composer({
     const occurredAt = backdate && (kind === "call" || kind === "meeting") && whenLocal ? new Date(whenLocal).getTime() : undefined;
     add.mutate({
       wid,
-      note: { target_type: type, target_id: id, body, type: kind, ...(occurredAt && Number.isFinite(occurredAt) ? { occurred_at: occurredAt } : {}) },
+      note: {
+        target_type: type,
+        target_id: id,
+        body,
+        type: kind,
+        // Same id on every retry (including after a reload offline), so it's only added once.
+        client_id: crypto.randomUUID().replace(/-/g, ""),
+        ...(occurredAt && Number.isFinite(occurredAt) ? { occurred_at: occurredAt } : {}),
+      },
     });
+    // Submitted (or queued while offline): clear the box and its saved draft now.
+    setBody("");
+    setBackdate(false);
+    try {
+      localStorage.removeItem(draftKey);
+    } catch {
+      // ignore
+    }
   };
   const quickTeammates = teammates.slice(0, 5);
 

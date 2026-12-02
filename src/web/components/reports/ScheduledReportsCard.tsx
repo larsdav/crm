@@ -20,6 +20,7 @@ interface ReportScheduleItem {
   cadence: "daily" | "weekly" | "monthly";
   day_of_week: number;
   hour_utc: number;
+  timezone?: string;
   enabled: boolean;
   last_sent_at: number | null;
 }
@@ -52,6 +53,8 @@ export function ScheduledReportsCard({
   const [cadence, setCadence] = useState<"daily" | "weekly" | "monthly">("weekly");
   const [dayOfWeek, setDayOfWeek] = useState(1);
   const [hourUtc, setHourUtc] = useState(8);
+  // The sender's own time zone: "8am" means 8am where they are, all year round.
+  const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
 
   useEffect(() => {
     if (activeReportId) setReportId(activeReportId);
@@ -74,6 +77,7 @@ export function ScheduledReportsCard({
           cadence,
           day_of_week: dayOfWeek,
           hour_utc: hourUtc,
+          timezone,
           enabled: true,
         },
       });
@@ -176,12 +180,12 @@ export function ScheduledReportsCard({
                 )}
               </Field>
             )}
-            <Field label="Send hour (UTC)">
+            <Field label="Send at" hint={`Your time zone (${timezone.replace(/_/g, " ")})`}>
               {(p) => (
                 <Select {...p} value={String(hourUtc)} onChange={(e) => setHourUtc(Number(e.target.value))}>
                   {Array.from({ length: 24 }, (_, h) => (
                     <option key={h} value={h}>
-                      {String(h).padStart(2, "0")}:00 UTC
+                      {String(h).padStart(2, "0")}:00
                     </option>
                   ))}
                 </Select>
@@ -214,7 +218,7 @@ export function ScheduledReportsCard({
                   <Badge tone={s.enabled ? "accent" : "neutral"}>{s.enabled ? "Active" : "Paused"}</Badge>
                   <Badge tone="neutral">
                     {s.cadence === "weekly" ? `Weekly · ${WEEKDAYS[s.day_of_week]}` : s.cadence === "monthly" ? "Monthly (1st)" : "Daily"} at{" "}
-                    {String(s.hour_utc).padStart(2, "0")}:00 UTC
+                    {String(s.hour_utc).padStart(2, "0")}:00 {(s.timezone ?? "UTC").replace(/_/g, " ")}
                   </Badge>
                 </div>
                 <p className="mt-0.5 text-xs text-muted">

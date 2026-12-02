@@ -35,7 +35,7 @@ import { postChatAlert } from "../lib/chat-alerts";
 import { type AppEnv, type Ctx, hasRole, jsonBody, parse, requireRole, workspaceStub, viewerOf } from "../lib/context";
 import { prepareTrackedEmail } from "../lib/email-tracking";
 import { AppError } from "../lib/errors";
-import { replyAddress, withUnsubscribe } from "../lib/mail";
+import { RecipientBlocked, replyAddress, sendToContact, withUnsubscribe } from "../lib/mail";
 import { requireEmailBudget } from "../lib/usage";
 import { isSafeOutboundUrl } from "../lib/net";
 import { deliverReportSchedule, memberEmails, type ReportScheduleRow } from "../lib/report-scheduler";
@@ -501,7 +501,7 @@ workspaceExtras.post("/sequences/enrollments/:id/send-next", async (c) => {
   const replyTo = await replyAddress(c.env, m.workspace_id, m.inbound_alias, prep.person.id, user);
   let messageId: string | null = null;
   try {
-    const sent = await c.env.EMAIL.send({
+    const sent = await sendToContact(c.env, m.workspace_id, {
       from: { email: c.env.MAIL_FROM, name: user.name ?? m.workspace_name },
       replyTo,
       to: prep.person.email,
@@ -512,6 +512,7 @@ workspaceExtras.post("/sequences/enrollments/:id/send-next", async (c) => {
     });
     messageId = (sent as { messageId?: string } | void)?.messageId ?? null;
   } catch (err) {
+    if (err instanceof RecipientBlocked) throw err; // enrollment paused; the message says why
     console.error("sequence email send failed", err);
     await doStub.releaseSequenceStep(eid, prep.step_index, Date.now());
     throw new AppError("unavailable", "Could not send email right now. Please try again.");

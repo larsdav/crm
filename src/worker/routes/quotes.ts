@@ -4,7 +4,7 @@ import { productInput, quoteInput, quotePatch, quoteSettingsInput, type QuoteSet
 import { type AppEnv, type Ctx, jsonBody, parse, parseIfMatch, requireRole, viewerOf, workspaceStub } from "../lib/context";
 import { AppError } from "../lib/errors";
 import { ensureQuotePdf, PdfUnavailable, quoteFilename, quoteHtml, renderQuotePdfBytes, storeQuotePdf } from "../quote-pdf";
-import { replyAddress } from "../lib/mail";
+import { replyAddress, sendToContact } from "../lib/mail";
 import { takeUserDaily } from "../lib/usage";
 
 /** Price book and quotes, mounted at /api/w/:wid. */
@@ -170,7 +170,7 @@ quotes.post("/quotes/:id/send", async (c) => {
   const fromAddress = `${m.inbound_alias}@${c.env.INBOUND_DOMAIN}`;
   const fromName = user.name ?? user.email;
   const replyTo = await replyAddress(c.env, m.workspace_id, m.inbound_alias, personId, user);
-  const sent = await c.env.EMAIL.send({
+  const sent = await sendToContact(c.env, m.workspace_id, {
     from: { email: fromAddress, name: fromName },
     replyTo,
     to: person.email,

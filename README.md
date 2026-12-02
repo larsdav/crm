@@ -243,6 +243,19 @@ npm run deploy
 - **Theme:** Settings → Your account → Appearance (system, light, dark), on this device.
 - **Keyboard shortcuts** (press `?`): `⌘K` or `/` search, `c` create, `g` then `t/p/c/d/k/h/r/s` to go to a page, `j`/`k` to move through a list, `Enter` to open, `x` to select.
 
+### Reliability follow-ups
+
+- **Bounces and complaints:** Email Service already suppresses hard-bounced and complaining addresses. When it refuses one (`E_RECIPIENT_SUPPRESSED`), the CRM records it on the workspace suppression list, pauses that person's sequences, shows "emails to this address bounce" on the person, and doesn't retry.
+- **Backups:** the newest seven successful backups are always kept, whatever their age; a workspace with no successful backup for two days raises an ops alert.
+- **Ops alerts** (`lib/ops.ts`) are logged at error level and, if the `OPS_ALERT_EMAIL` variable is set, emailed there.
+- **Erasure clean-up** that runs out of queue retries is kept (`pending_purges`, tenant migration 22) and re-queued every night until it succeeds, with an ops alert.
+- **Delayed automations** record each finished action, so a retry resumes after them (no duplicate tasks or emails).
+- **Scheduled reports** run in the sender's time zone (DST-aware); older schedules stay UTC. Quotes stay valid through the end of their date in every time zone.
+- **Background AI** has a per-workspace daily budget (3,000 indexings, 300 email extractions), and redelivered jobs can't add suggestions twice.
+- **Notifications** reach only their recipient's tabs and are pruned (read after 30 days, unread after 90).
+- **CSV import** matches people by email and companies by domain (or exact name): fill blank fields (default), overwrite, or skip (`?on_match=`).
+- **Offline notes** carry a client id, so a note replayed after a reload is only added once.
+
 ## Sign-in methods
 
 - **Email link** (always on) with Turnstile bot protection.

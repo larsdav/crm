@@ -21,7 +21,7 @@ export interface PatchRecordVars {
 }
 export interface AddNoteVars {
   wid: string;
-  note: { target_type: string; target_id: string; body: string; type: string; occurred_at?: number };
+  note: { target_type: string; target_id: string; body: string; type: string; occurred_at?: number; client_id?: string };
 }
 export interface TaskDoneVars {
   wid: string;

@@ -193,6 +193,11 @@ const SELECT: Record<ObjectType, string> = {
 };
 export const AUTO_ENRICH_PER_DAY = 100;
 const MAX_BOOKINGS_PER_LINK_PER_DAY = 40;
+/**
+ * A quote "valid until 2 Dec" is valid until 2 Dec has ended everywhere, i.e. in the last time
+ * zone (UTC-12). Comparing with the UTC date expired quotes up to a day early in the Americas.
+ */
+const latestDateOnEarth = (now = Date.now()) => new Date(now - 12 * 3_600_000).toISOString().slice(0, 10);
 /** Suppression-list key: a hash of the address, so opt-outs survive erasure without keeping the address. */
 const emailKey = (email: string) => createHash("sha256").update(email.trim().toLowerCase()).digest("hex");
 const RECORD_LINK_COL = { companies: "company_id", people: "person_id", deals: "deal_id" } as const;
@@ -223,7 +228,11 @@ export interface InboundEmail {
 }
 
 /** Daily caps per workspace (UTC day). Per-user email caps live in the control plane. */
-export const DAILY_LIMITS = { email: 500, enrich: 300, records: 300, invites: 50 } as const;
+/**
+ * Per-workspace daily caps. ai_embed/ai_extract bound background AI cost (indexing activities for
+ * search, suggesting tasks from emails); interactive AI has its own per-user rate limit.
+ */
+export const DAILY_LIMITS = { email: 500, enrich: 300, records: 300, invites: 50, ai_embed: 3000, ai_extract: 300 } as const;
 /** How long history that nobody reads any more is kept. The audit log (events) is kept longest. */
 export const RETENTION_DAYS = { events: 730, automation_runs: 90, suggestions: 90 } as const;
 
@@ -427,7 +436,11 @@ export class WorkspaceDO extends DurableObject<Env> {
     if (type === "people" || type === "companies" || type === "deals") {
       record.tags = this.tagsForRecords(type, [id]).get(id) ?? [];
     }
-    if (type === "people" && record.email) record.email_unsubscribed = this.isSuppressedSync(record.email as string);
+    if (type === "people" && record.email) {
+      const reason = this.suppressionReasonSync(record.email as string);
+      record.email_unsubscribed = reason !== null;
+      record.email_blocked = reason; // "unsubscribed" | "bounced" | null
+    }
     return { ...record, related };
   }
 
@@ -960,9 +973,39 @@ export class WorkspaceDO extends DurableObject<Env> {
       : this.rows(`SELECT * FROM exports ORDER BY created_at DESC LIMIT 50`);
   }
 
-  /** Jobs of a kind created before `before` (for retention clean-up). */
-  async expiredJobs(kind: string, before: number): Promise<Values[]> {
-    return this.rows(`SELECT id, r2_prefix FROM exports WHERE kind = ? AND created_at < ?`, kind, before);
+  /**
+   * Jobs of a kind created before `before` (for retention clean-up). The newest `keep` successful
+   * ones are never returned: if backups have been failing, old good ones must not be deleted.
+   */
+  async expiredJobs(kind: string, before: number, keep = 0): Promise<Values[]> {
+    return this.rows(
+      `SELECT id, r2_prefix FROM exports WHERE kind = ? AND created_at < ?
+         AND id NOT IN (SELECT id FROM exports WHERE kind = ? AND status = 'done' ORDER BY created_at DESC LIMIT ?)`,
+      kind,
+      before,
+      kind,
+      keep,
+    );
+  }
+
+  /** Keep erasure clean-up that the queue gave up on, so the nightly run can try again. */
+  async savePendingPurge(r2Keys: string[], vectorIds: string[]): Promise<void> {
+    this.sql.exec(`INSERT INTO pending_purges (id, r2_keys, vector_ids, created_at) VALUES (?, ?, ?, ?)`, ulid(), JSON.stringify(r2Keys), JSON.stringify(vectorIds), Date.now());
+  }
+
+  /** Take every pending clean-up (they're re-queued; if they fail again they come back here). */
+  async takePendingPurges(): Promise<{ r2_keys: string[]; vector_ids: string[]; created_at: number; requeued: number }[]> {
+    const rows = this.sql.exec(`SELECT * FROM pending_purges ORDER BY created_at LIMIT 200`).toArray();
+    for (const r of rows) this.sql.exec(`DELETE FROM pending_purges WHERE id = ?`, r.id);
+    return rows.map((r) => ({ r2_keys: JSON.parse(r.r2_keys as string), vector_ids: JSON.parse(r.vector_ids as string), created_at: Number(r.created_at), requeued: Number(r.requeued) }));
+  }
+
+  /** When the last job of a kind finished successfully, and when the workspace was created (for backup health). */
+  async jobHealth(kind: string): Promise<{ last_ok: number | null; created_at: number | null }> {
+    const ok = this.sql.exec(`SELECT max(finished_at) AS t FROM exports WHERE kind = ? AND status = 'done'`, kind).one().t as number | null;
+    const created = this.sql.exec(`SELECT value FROM meta WHERE key = 'created_at'`).toArray()[0]?.value;
+    const first = this.sql.exec(`SELECT min(created_at) AS t FROM exports WHERE kind = ?`, kind).one().t as number | null;
+    return { last_ok: ok, created_at: created ? Number(created) : first };
   }
 
   async deleteJob(id: string): Promise<void> {
@@ -1187,16 +1230,25 @@ export class WorkspaceDO extends DurableObject<Env> {
       body: string;
       type: "note" | "call" | "meeting";
       occurred_at?: number;
+      client_id?: string;
     },
     actor: Actor,
     viewer?: ViewerScope,
   ): Promise<Values> {
+    // The same note sent twice (an offline edit replayed after a reload) is only added once.
+    if (input.client_id) {
+      const existing = this.sql.exec(`SELECT * FROM activities WHERE source = 'app' AND external_id = ?`, `${actor.id}:${input.client_id}`).toArray()[0];
+      if (existing) return parseRow(existing);
+    }
     const id = this.ctx.storage.transactionSync(() => {
       const target = assertRecordVisibleTo(this.sql, input.target_type, input.target_id, viewer);
       const links: [string, string][] = [[input.target_type, input.target_id]];
       // Roll notes up to the account so the company timeline is complete.
       if (input.target_type !== "companies" && target.company_id) links.push(["companies", target.company_id as string]);
-      return this.insertActivity({ type: input.type, body: input.body, occurred_at: input.occurred_at, actor_id: actor.id }, links);
+      return this.insertActivity(
+        { type: input.type, body: input.body, occurred_at: input.occurred_at, actor_id: actor.id, ...(input.client_id ? { source: "app", external_id: `${actor.id}:${input.client_id}` } : {}) },
+        links,
+      );
     });
     this.broadcast({ type: "change", object_type: "activities", id, op: "create", actor_id: actor.id });
     return parseRow(this.sql.exec(`SELECT * FROM activities WHERE id = ?`, id).one());
@@ -1352,18 +1404,37 @@ export class WorkspaceDO extends DurableObject<Env> {
   }
 
   /** Bulk import with dedupe. Duplicates (same email/domain) are skipped and reported. */
+  /**
+   * CSV import. People are matched to existing ones by email, companies by domain or else exact
+   * name, so importing the same list again doesn't make duplicates. On a match, `onMatch` decides:
+   * "fill" blank fields (the default), "overwrite" with the file's non-empty values, or "skip".
+   */
   async importRows(
     type: "people" | "companies" | "records",
     rows: { index: number; data: Values; company_name?: string | null }[],
     actor: Actor,
-  ): Promise<{ created: number; skipped: { index: number; reason: string }[] }> {
+    onMatch: "fill" | "overwrite" | "skip" = "fill",
+  ): Promise<{ created: number; updated: number; skipped: { index: number; reason: string }[] }> {
     const skipped: { index: number; reason: string }[] = [];
     let created = 0;
+    let updated = 0;
     this.ctx.storage.transactionSync(() => {
       for (const row of rows) {
         try {
           const data = { ...row.data };
           if (type === "records" && data.custom) data.custom = this.coerceCustom(data.object_id as string, data.custom as Values);
+          const match = type === "records" ? null : this.findImportMatch(type, data);
+          if (match) {
+            if (onMatch === "skip") {
+              skipped.push({ index: row.index, reason: "Already in the CRM" });
+              continue;
+            }
+            if (type === "people" && row.company_name && !data.company_id && (onMatch === "overwrite" || !match.company_id)) {
+              data.company_id = this.findOrCreateCompanyByName(row.company_name, actor);
+            }
+            if (this.mergeImported(type as "people" | "companies", match, data, onMatch, actor)) updated++;
+            continue;
+          }
           if ((type === "people" || type === "records") && row.company_name && !data.company_id) {
             data.company_id = this.findOrCreateCompanyByName(row.company_name, actor);
           }
@@ -1374,8 +1445,58 @@ export class WorkspaceDO extends DurableObject<Env> {
         }
       }
     });
-    if (created > 0) this.broadcast({ type: "change", object_type: type, id: null, op: "create", actor_id: actor.id });
-    return { created, skipped };
+    if (created > 0 || updated > 0) this.broadcast({ type: "change", object_type: type, id: null, op: "create", actor_id: actor.id });
+    return { created, updated, skipped };
+  }
+
+  /** The existing record an imported row refers to: a person by email; a company by domain, else exact name. */
+  private findImportMatch(type: "people" | "companies", data: Values): Row | null {
+    if (type === "people") {
+      const email = typeof data.email === "string" ? data.email.trim() : "";
+      return email ? (this.sql.exec(`SELECT * FROM people WHERE lower(email) = lower(?) AND deleted_at IS NULL LIMIT 1`, email).toArray()[0] ?? null) : null;
+    }
+    const domain = typeof data.domain === "string" ? data.domain.trim().toLowerCase() : "";
+    if (domain) {
+      const byDomain = this.sql.exec(`SELECT * FROM companies WHERE domain = ? AND deleted_at IS NULL LIMIT 1`, domain).toArray()[0];
+      if (byDomain) return byDomain;
+    }
+    const name = typeof data.name === "string" ? data.name.trim() : "";
+    // Only an exact (case-insensitive) name, and only when that company has no other domain.
+    return name
+      ? (this.sql.exec(`SELECT * FROM companies WHERE lower(name) = lower(?) AND deleted_at IS NULL AND (domain IS NULL OR ? = '' OR domain = ?) LIMIT 1`, name, domain, domain).toArray()[0] ?? null)
+      : null;
+  }
+
+  /** Apply an imported row to its match. Returns whether anything changed. */
+  private mergeImported(type: "people" | "companies", current: Row, data: Values, onMatch: "fill" | "overwrite", actor: Actor): boolean {
+    const patch: Values = {};
+    const blank = (v: unknown) => v === null || v === undefined || v === "";
+    for (const [k, v] of Object.entries(data)) {
+      if (k === "custom" || blank(v)) continue;
+      if (onMatch === "overwrite" ? current[k] !== v : blank(current[k])) patch[k] = v;
+    }
+    if (data.custom && typeof data.custom === "object") {
+      const existing = JSON.parse((current.custom as string) || "{}") as Values;
+      const merged = { ...existing };
+      let changed = false;
+      for (const [k, v] of Object.entries(data.custom as Values)) {
+        if (blank(v) || (onMatch === "fill" && !blank(existing[k])) || existing[k] === v) continue;
+        merged[k] = v;
+        changed = true;
+      }
+      if (changed) patch.custom = merged;
+    }
+    const values = this.prepareValues(type, patch, current);
+    if (!Object.keys(values).length) return false;
+    this.sql.exec(
+      `UPDATE ${type} SET ${Object.keys(values).map((k) => `${k} = ?`).join(", ")}, updated_at = ?, version = version + 1 WHERE id = ?`,
+      ...(Object.values(values) as SqlStorageValue[]),
+      Date.now(),
+      current.id,
+    );
+    this.event("updated", type, current.id as string, actor.id, Object.fromEntries(Object.keys(values).map((k) => [k, { from: current[k], to: values[k] }])));
+    this.index(type, current.id as string);
+    return true;
   }
 
   // ---------------------------------------------------------------- import from other CRMs
@@ -1717,13 +1838,18 @@ export class WorkspaceDO extends DurableObject<Env> {
   }
 
   private async runAutomation(a: Values, e: Row, recheck: boolean): Promise<string> {
-    const claimed = this.sql.exec(
+    let claimed = this.sql.exec(
       `INSERT OR IGNORE INTO automation_runs (automation_id, event_seq, status, at) VALUES (?, ?, 'running', ?)`,
       a.id as string,
       e.seq,
       Date.now(),
-    );
-    if (claimed.rowsWritten === 0) return "skipped: already ran";
+    ).rowsWritten;
+    // A run that failed part-way is picked up again by its retry (and only by one retry at a time).
+    if (claimed === 0) {
+      claimed = this.sql.exec(`UPDATE automation_runs SET status = 'running', at = ? WHERE automation_id = ? AND event_seq = ? AND status = 'retry'`, Date.now(), a.id as string, e.seq).rowsWritten;
+    }
+    if (claimed === 0) return "skipped: already ran";
+    const alreadyDone = Number(this.sql.exec(`SELECT done_actions FROM automation_runs WHERE automation_id = ? AND event_seq = ?`, a.id as string, e.seq).one().done_actions);
     const finish = (status: string, detail: string | null) => {
       this.sql.exec(`UPDATE automation_runs SET status = ?, detail = ? WHERE automation_id = ? AND event_seq = ?`, status, detail, a.id as string, e.seq);
       this.sql.exec(
@@ -1746,8 +1872,12 @@ export class WorkspaceDO extends DurableObject<Env> {
 
     const actor = { id: `automation:${a.id}` };
     const title = recordTitle(type, record);
+    const actions = a.actions as AutomationAction[];
     try {
-      for (const action of a.actions as AutomationAction[]) {
+      for (let i = alreadyDone; i < actions.length; i++) {
+        const action = actions[i];
+        // Recorded after each action, so a retry never repeats one that worked (a second task, a second email).
+        const markDone = () => this.sql.exec(`UPDATE automation_runs SET done_actions = ? WHERE automation_id = ? AND event_seq = ?`, i + 1, a.id as string, e.seq);
         if (action.type === "create_task") {
           const assignee =
             action.assign_to === "owner" ? (record.owner_id as string | null) : action.assign_to === "actor" && !String(e.actor_id).includes(":") ? (e.actor_id as string) : null;
@@ -1765,8 +1895,10 @@ export class WorkspaceDO extends DurableObject<Env> {
             ),
           );
           this.broadcast({ type: "change", object_type: "tasks", id: null, op: "create", actor_id: actor.id });
+          markDone();
         } else if (action.type === "set_owner") {
           if (type !== "tasks") await this.update(type, record.id as string, { owner_id: action.user_id }, actor);
+          markDone();
         } else if (action.type === "notify_owner") {
           const owner = record.owner_id
             ? await this.env.DB.prepare(
@@ -1775,7 +1907,10 @@ export class WorkspaceDO extends DurableObject<Env> {
                 .bind(record.owner_id as string, this.workspaceId())
                 .first<{ email: string }>()
             : null;
-          if (!owner) continue; // No owner to notify: nothing to do.
+          if (!owner) {
+            markDone(); // No owner to notify: nothing to do.
+            continue;
+          }
           if (!(await this.reserveDaily("email"))) throw new AppError("rate_limited", "Daily workspace email limit reached");
           await this.env.EMAIL.send({
             from: { email: this.env.MAIL_FROM, name: "CRM automations" },
@@ -1783,13 +1918,16 @@ export class WorkspaceDO extends DurableObject<Env> {
             subject: fill(action.subject, title),
             text: `${fill(action.message, title)}\n\n${this.env.APP_URL}/w/${this.workspaceId()}/${type}/${record.id}`,
           });
+          markDone();
+        } else {
+          markDone();
         }
       }
       return finish("done", null);
     } catch (err) {
       if (recheck && !(err instanceof AppError)) {
-        // Release the run claim so AutomationWorkflow's retry policy can re-attempt transient failures.
-        this.sql.exec(`DELETE FROM automation_runs WHERE automation_id = ? AND event_seq = ?`, a.id as string, e.seq);
+        // Hand the run to AutomationWorkflow's retry, which resumes after the actions that already worked.
+        this.sql.exec(`UPDATE automation_runs SET status = 'retry' WHERE automation_id = ? AND event_seq = ?`, a.id as string, e.seq);
         this.sql.exec(`UPDATE automations SET last_run_at = ?, last_error = ? WHERE id = ?`, Date.now(), String(err).slice(0, 300), a.id as string);
         throw err;
       }
@@ -2840,6 +2978,8 @@ export class WorkspaceDO extends DurableObject<Env> {
   async addSuggestions(activityId: string, ex: { contacts: { email: string; title?: string | null; phone?: string | null }[]; tasks: { title: string; due_in_days?: number | null }[] }): Promise<number> {
     let added = 0;
     this.ctx.storage.transactionSync(() => {
+      // A redelivered job must not add the same suggestions twice.
+      if (this.sql.exec(`SELECT 1 FROM suggestions WHERE activity_id = ? LIMIT 1`, activityId).toArray().length) return;
       const now = Date.now();
       const insert = (objectType: string, objectId: string, kind: string, payload: Values) => {
         this.sql.exec(
@@ -3090,6 +3230,8 @@ export class WorkspaceDO extends DurableObject<Env> {
       suggestions: del(`DELETE FROM suggestions WHERE status <> 'open' AND resolved_at < ?`, now - RETENTION_DAYS.suggestions * DAY),
       events: del(`DELETE FROM events WHERE dispatched = 1 AND at < ?`, now - RETENTION_DAYS.events * DAY),
       ai_cache: del(`DELETE FROM ai_cache WHERE created_at < ?`, now - 30 * DAY),
+      // Read notifications go after 30 days, unread ones after 90.
+      notifications: del(`DELETE FROM notifications WHERE (read_at IS NOT NULL AND read_at < ?) OR created_at < ?`, now - 30 * DAY, now - 90 * DAY),
     };
   }
 
@@ -3135,11 +3277,15 @@ export class WorkspaceDO extends DurableObject<Env> {
     );
   }
 
-  private broadcast(event: ChangeEvent) {
+  /**
+   * Tell open tabs something changed. With `toUser`, only that person's tabs hear it (their own
+   * notifications); those changes also leave the dashboard cache alone, since no CRM data moved.
+   */
+  private broadcast(event: ChangeEvent, toUser?: string) {
     // Every write path announces itself here, including ones that add no audit event (imports).
-    this.dashboardCache.clear();
+    if (!toUser) this.dashboardCache.clear();
     const msg = JSON.stringify(event);
-    for (const ws of this.ctx.getWebSockets()) {
+    for (const ws of this.ctx.getWebSockets(toUser ? `user:${toUser}` : undefined)) {
       try {
         ws.send(msg);
       } catch {
@@ -3660,7 +3806,7 @@ export class WorkspaceDO extends DurableObject<Env> {
 
   /** A reason a customer can no longer accept this quote, or null if they can. */
   private publicQuoteBlock(q: Row): string | null {
-    const today = new Date().toISOString().slice(0, 10);
+    const today = latestDateOnEarth();
     if (q.valid_until && String(q.valid_until) < today) return "This quote has expired. Ask the sender for an updated quote.";
     if (q.revision_group_id) {
       const newer = this.sql
@@ -4651,6 +4797,27 @@ export class WorkspaceDO extends DurableObject<Env> {
     return true;
   }
 
+  /**
+   * Remember that an address can't be emailed (it bounced or reported spam: Email Service refused
+   * it), and pause every sequence enrollment for it.
+   */
+  async suppressEmail(email: string, reason: "bounced" | "unsubscribed"): Promise<void> {
+    const key = emailKey(email);
+    this.ctx.storage.transactionSync(() => {
+      const now = Date.now();
+      this.sql.exec(`INSERT INTO email_suppressions (email_hash, reason, created_at) VALUES (?, ?, ?) ON CONFLICT(email_hash) DO UPDATE SET reason = excluded.reason`, key, reason, now);
+      for (const p of this.sql.exec(`SELECT id, email FROM people WHERE email IS NOT NULL AND deleted_at IS NULL AND lower(email) = lower(?)`, email.trim()).toArray()) {
+        this.sql.exec(`UPDATE sequence_enrollments SET status = 'paused', next_run_at = NULL, updated_at = ? WHERE person_id = ? AND status = 'active'`, now, p.id);
+        this.insertActivity({ type: "system", subject: reason === "bounced" ? `Emails to ${p.email} are bouncing (or were reported as spam): sequences paused` : "Unsubscribed from sequence emails", actor_id: null, metadata: {} }, [["people", p.id as string]]);
+      }
+    });
+  }
+
+  /** Why emails to this address are blocked ("unsubscribed" or "bounced"), or null. */
+  private suppressionReasonSync(email: string): string | null {
+    return (this.sql.exec(`SELECT reason FROM email_suppressions WHERE email_hash = ?`, emailKey(email)).toArray()[0]?.reason as string) ?? null;
+  }
+
   /** Whether sequence emails to this person are blocked because they unsubscribed. */
   async isUnsubscribed(personId: string): Promise<boolean> {
     const p = this.sql.exec(`SELECT email FROM people WHERE id = ?`, personId).toArray()[0];
@@ -5000,7 +5167,7 @@ export class WorkspaceDO extends DurableObject<Env> {
       input.link ?? null,
       now,
     );
-    this.broadcast({ type: "change", object_type: "notifications", id, op: "create", actor_id: null });
+    this.broadcast({ type: "change", object_type: "notifications", id, op: "create", actor_id: null }, input.user_id);
     return { id, ...input, read_at: null, created_at: now };
   }
 
@@ -5023,7 +5190,7 @@ export class WorkspaceDO extends DurableObject<Env> {
     } else {
       this.sql.exec(`UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL`, now, userId);
     }
-    this.broadcast({ type: "change", object_type: "notifications", id: id ?? null, op: "update", actor_id: userId });
+    this.broadcast({ type: "change", object_type: "notifications", id: id ?? null, op: "update", actor_id: userId }, userId);
   }
 
   // ---------------------------------------------------------------- meeting booking links
@@ -5892,7 +6059,7 @@ export class WorkspaceDO extends DurableObject<Env> {
   }
 
   async listExpiringQuotes(now = Date.now(), withinDays = 3): Promise<Values[]> {
-    const today = new Date(now).toISOString().slice(0, 10);
+    const today = latestDateOnEarth(now);
     const until = new Date(now + withinDays * DAY).toISOString().slice(0, 10);
     const rows = this.rows(
       `SELECT q.id, q.number, q.title, q.valid_until, q.currency, q.total_minor, q.sent_to, q.share_enabled, q.created_by,
@@ -5955,6 +6122,7 @@ export class WorkspaceDO extends DurableObject<Env> {
       cadence: r.cadence,
       day_of_week: r.day_of_week,
       hour_utc: r.hour_utc,
+      timezone: r.timezone ?? "UTC",
       enabled: Boolean(r.enabled),
       last_sent_at: r.last_sent_at,
       created_by: r.created_by,
@@ -5969,8 +6137,8 @@ export class WorkspaceDO extends DurableObject<Env> {
     const id = ulid();
     const now = Date.now();
     this.sql.exec(
-      `INSERT INTO report_schedules (id, report_id, name, recipients, cadence, day_of_week, hour_utc, enabled, created_by, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO report_schedules (id, report_id, name, recipients, cadence, day_of_week, hour_utc, timezone, enabled, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
       input.report_id,
       input.name,
@@ -5978,6 +6146,7 @@ export class WorkspaceDO extends DurableObject<Env> {
       input.cadence,
       input.day_of_week,
       input.hour_utc,
+      input.timezone,
       input.enabled ? 1 : 0,
       actor.id,
       now,
@@ -5993,6 +6162,7 @@ export class WorkspaceDO extends DurableObject<Env> {
       cadence: input.cadence,
       day_of_week: input.day_of_week,
       hour_utc: input.hour_utc,
+      timezone: input.timezone,
       enabled: Boolean(input.enabled),
       last_sent_at: null,
       created_by: actor.id,
@@ -6010,14 +6180,16 @@ export class WorkspaceDO extends DurableObject<Env> {
     const cadence = patch.cadence ?? (cur.cadence as string);
     const day_of_week = patch.day_of_week ?? (cur.day_of_week as number);
     const hour_utc = patch.hour_utc ?? (cur.hour_utc as number);
+    const timezone = patch.timezone ?? (cur.timezone as string);
     const enabled = patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : (cur.enabled as number);
     this.sql.exec(
-      `UPDATE report_schedules SET name = ?, recipients = ?, cadence = ?, day_of_week = ?, hour_utc = ?, enabled = ?, updated_at = ? WHERE id = ?`,
+      `UPDATE report_schedules SET name = ?, recipients = ?, cadence = ?, day_of_week = ?, hour_utc = ?, timezone = ?, enabled = ?, updated_at = ? WHERE id = ?`,
       name,
       recipients,
       cadence,
       day_of_week,
       hour_utc,
+      timezone,
       enabled,
       now,
       id,

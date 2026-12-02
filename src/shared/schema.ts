@@ -173,6 +173,8 @@ export const noteInput = z.object({
   body: trimmed(20000).min(1, "Note can't be empty"),
   type: z.enum(["note", "call", "meeting"]).default("note"),
   occurred_at: z.number().int().min(946_684_800_000).max(4_102_444_800_000).optional(),
+  /** Chosen by the app when the note is written: sending the same note again (an offline retry) doesn't add it twice. */
+  client_id: z.string().regex(/^[A-Za-z0-9_-]{8,64}$/).optional(),
 });
 
 export const activityPatchInput = z

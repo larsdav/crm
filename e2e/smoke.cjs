@@ -135,7 +135,7 @@ const BASE = process.env.E2E_BASE || "http://localhost:5173";
     const csv = "First Name,Last Name,Email,Company\nAda,Lovelace,ada@engine.test,Analytical Engines\nGrace,Hopper,grace@navy.test,US Navy\nDup,Person,ada@engine.test,X\n";
     await page.getByLabel("CSV file").setInputFiles({ name: "contacts.csv", mimeType: "text/csv", buffer: Buffer.from(csv) });
     await page.getByRole("button", { name: /Import 3 rows/ }).click();
-    await page.getByText("Imported 2 people.").waitFor();
+    await page.getByText(/^Imported 2 new people/).waitFor();
     await page.screenshot({ path: `${OUT}/05-settings.png`, fullPage: true });
   });
   await step("phase 2: automation, API key, duplicates, send email", async () => {

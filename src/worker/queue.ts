@@ -7,6 +7,7 @@ import { chunk, embed, extractFromEmail, vectorsEnabled, aiEnabled } from "./ai"
 import { isSafeOutboundUrl, signPayload } from "./lib/net";
 import { retryInboundEmail } from "./email/inbound";
 import { lookupCompany } from "./enrich";
+import { opsAlert } from "./lib/ops";
 import { runWorkspaceQuoteNudges } from "./lib/quote-nudges";
 import { runWorkspaceReportSchedules } from "./lib/report-scheduler";
 import { runWorkspaceSequences } from "./lib/sequence-runner";
@@ -61,6 +62,17 @@ export async function handleQueue(batch: MessageBatch<QueueMessage>, env: Env): 
   if (batch.queue.endsWith("-dlq")) {
     for (const msg of batch.messages) {
       console.error(JSON.stringify({ level: "error", where: "queue-dlq", message: describeForLog(msg.body) }));
+      // Erasure clean-up must eventually happen: keep it for the nightly run instead of dropping it.
+      if (msg.body.kind === "purge") {
+        try {
+          await env.WORKSPACE.getByName(msg.body.workspace_id).savePendingPurge(msg.body.r2_keys, msg.body.vector_ids);
+          await opsAlert(env, "Erasure clean-up ran out of retries; kept and retried nightly", { workspace_id: msg.body.workspace_id, files: msg.body.r2_keys.length, vectors: msg.body.vector_ids.length });
+        } catch (err) {
+          console.error(JSON.stringify({ level: "error", where: "queue-dlq-purge", error: String(err).slice(0, 300) }));
+          msg.retry();
+          continue;
+        }
+      }
       msg.ack();
     }
     return;
@@ -161,6 +173,10 @@ export async function runPurge(env: Env, m: Extract<QueueMessage, { kind: "purge
 /** Queue the clean-up that follows an erasure, in messages small enough to always fit. */
 export async function enqueuePurge(env: Env, workspaceId: string, r2Keys: string[], activityIds: string[]): Promise<number> {
   const vectorIds = activityIds.flatMap((a) => Array.from({ length: MAX_CHUNKS }, (_, i) => `${a}:${i}`));
+  return enqueuePurgeKeys(env, workspaceId, r2Keys, vectorIds);
+}
+
+async function enqueuePurgeKeys(env: Env, workspaceId: string, r2Keys: string[], vectorIds: string[]): Promise<number> {
   const messages: { body: QueueMessage }[] = [];
   for (let i = 0; i < Math.max(r2Keys.length, 1); i += 200) {
     if (r2Keys.length) messages.push({ body: { kind: "purge", workspace_id: workspaceId, r2_keys: r2Keys.slice(i, i + 200), vector_ids: [] } });
@@ -187,13 +203,26 @@ export async function backupWorkspace(env: Env, workspaceId: string, date: strin
   } catch (err) {
     if (!/already exists/i.test(String(err))) throw err;
   }
-  for (const [kind, days] of [["backup", 30], ["export", 7]] as const) {
-    for (const j of (await stub.expiredJobs(kind, now - days * 86_400_000)) as unknown as { id: string; r2_prefix: string }[]) {
+  // Backup health: alert when a workspace has had no successful backup for two days (its first
+  // backups run at least two nights before this can fire).
+  const health = (await stub.jobHealth("backup")) as unknown as { last_ok: number | null; created_at: number | null };
+  const since = health.last_ok ?? health.created_at;
+  if (since !== null && now - since > 2 * 86_400_000) {
+    await opsAlert(env, "Backups are failing for a workspace", { workspace_id: workspaceId, last_successful_backup: health.last_ok ? new Date(health.last_ok).toISOString() : null });
+  }
+  // Retention: backups older than 30 days and exports older than 7 are removed, but the newest
+  // seven successful backups are always kept, however old.
+  for (const [kind, days, keep] of [["backup", 30, 7], ["export", 7, 0]] as const) {
+    for (const j of (await stub.expiredJobs(kind, now - days * 86_400_000, keep)) as unknown as { id: string; r2_prefix: string }[]) {
       await deletePrefix(env.FILES, `${j.r2_prefix}/`);
       await stub.deleteJob(j.id);
     }
   }
   await stub.prune(now);
+  // Erasure clean-up the queue gave up on goes round again until it works.
+  for (const p of await stub.takePendingPurges()) {
+    await enqueuePurgeKeys(env, workspaceId, p.r2_keys, p.vector_ids);
+  }
   const purged = await stub.purgeExpiredTrash(now);
   if (purged.r2_keys.length || purged.activity_ids.length) {
     await enqueuePurge(env, workspaceId, purged.r2_keys, purged.activity_ids);
@@ -255,7 +284,11 @@ export async function runAiJob(m: Extract<QueueMessage, { kind: "embed" | "unemb
     return;
   }
   if (!aiEnabled(env)) return;
-  const a = await env.WORKSPACE.getByName(m.workspace_id).activityForAi(m.activity_id);
+  const stub = env.WORKSPACE.getByName(m.workspace_id);
+  // Background AI has a daily budget per workspace; past it, activities just aren't indexed or
+  // mined for suggestions until tomorrow (search still finds them by keyword).
+  if (!(await stub.reserveDaily(m.kind === "embed" ? "ai_embed" : "ai_extract"))) return;
+  const a = await stub.activityForAi(m.activity_id);
   if (!a) return;
   if (m.kind === "embed") {
     if (!vectorsEnabled(env)) return;

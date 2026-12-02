@@ -1,3 +1,4 @@
+import { zonedParts } from "../../shared/booking";
 import type { ReportSpec } from "../../shared/report-core";
 import { workspaceStub } from "./context";
 
@@ -11,6 +12,7 @@ export interface ReportScheduleRow {
   cadence: "daily" | "weekly" | "monthly";
   day_of_week: number;
   hour_utc: number;
+  timezone?: string;
   enabled: boolean;
   last_sent_at: number | null;
   created_by?: string;
@@ -23,17 +25,20 @@ export interface ReportRunSummary {
   currency: string | null;
 }
 
-/** Check whether a report schedule should fire during this UTC hour. */
+/**
+ * Whether a report schedule should fire during this hour: its hour, weekday and month day are
+ * read in its own time zone, so "9am Monday" stays 9am Monday across daylight-saving changes.
+ */
 export function isScheduleDue(
-  s: Pick<ReportScheduleRow, "enabled" | "cadence" | "day_of_week" | "hour_utc" | "last_sent_at">,
+  s: Pick<ReportScheduleRow, "enabled" | "cadence" | "day_of_week" | "hour_utc" | "last_sent_at" | "timezone">,
   nowMs: number,
 ): boolean {
   if (!s.enabled) return false;
   if (s.last_sent_at && nowMs - s.last_sent_at < 20 * 3600_000) return false;
-  const d = new Date(nowMs);
-  if (d.getUTCHours() !== s.hour_utc) return false;
-  if (s.cadence === "weekly" && d.getUTCDay() !== s.day_of_week) return false;
-  if (s.cadence === "monthly" && d.getUTCDate() !== 1) return false;
+  const local = zonedParts(nowMs, s.timezone || "UTC");
+  if (local.h !== s.hour_utc) return false;
+  if (s.cadence === "weekly" && local.dow !== s.day_of_week) return false;
+  if (s.cadence === "monthly" && local.d !== 1) return false;
   return true;
 }
 

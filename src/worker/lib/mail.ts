@@ -1,3 +1,4 @@
+import { AppError } from "./errors";
 import { escapeHtml } from "./util";
 
 /** Send a simple transactional email with a call-to-action link and optional one-time code. */
@@ -61,4 +62,30 @@ export function withUnsubscribe(env: Env, workspaceId: string, token: string, bo
     body: `${body}\n\n--\nDon't want these emails? Unsubscribe: ${url}`,
     headers: { "List-Unsubscribe": `<${url}>`, "List-Unsubscribe-Post": "List-Unsubscribe=One-Click" },
   };
+}
+
+/** Cloudflare refused the recipient: it bounced, reported spam, or is otherwise on the sending suppression list. */
+export class RecipientBlocked extends AppError {
+  constructor(public address: string) {
+    super("validation", `Emails to ${address} are blocked: it bounced or reported spam before. Check the address, or reach them another way.`);
+  }
+}
+
+/**
+ * Send to a contact (a person record). If Email Service refuses the address because it's
+ * suppressed (bounces, spam complaints), the workspace remembers that, stops sequences to it,
+ * and a RecipientBlocked error explains why instead of a generic failure. Callers must not
+ * retry a RecipientBlocked send.
+ */
+export async function sendToContact(env: Env, workspaceId: string, message: Parameters<SendEmail["send"]>[0]): Promise<EmailSendResult> {
+  try {
+    return await env.EMAIL.send(message);
+  } catch (err) {
+    if ((err as { code?: string } | null)?.code === "E_RECIPIENT_SUPPRESSED") {
+      const to = typeof message.to === "string" ? message.to : Array.isArray(message.to) ? String(message.to[0]) : String((message.to as { email?: string })?.email ?? "");
+      await env.WORKSPACE.getByName(workspaceId).suppressEmail(to, "bounced");
+      throw new RecipientBlocked(to);
+    }
+    throw err;
+  }
 }

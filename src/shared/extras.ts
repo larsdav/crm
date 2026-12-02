@@ -283,7 +283,20 @@ export const reportScheduleInput = z.object({
   recipients: z.array(z.string().trim().email("Enter valid recipient emails").max(254)).min(1, "Add at least one recipient").max(25),
   cadence: z.enum(["daily", "weekly", "monthly"]).default("weekly"),
   day_of_week: z.number().int().min(0).max(6).default(1),
+  /** The hour of day in `timezone` (named hour_utc for compatibility: it was UTC before time zones). */
   hour_utc: z.number().int().min(0).max(23).default(8),
+  timezone: z
+    .string()
+    .max(64)
+    .refine((tz) => {
+      try {
+        new Intl.DateTimeFormat("en-US", { timeZone: tz });
+        return true;
+      } catch {
+        return false;
+      }
+    }, "Unknown time zone")
+    .default("UTC"),
   enabled: z.boolean().default(true),
 });
 export const reportSchedulePatch = reportScheduleInput.omit({ report_id: true }).partial();
