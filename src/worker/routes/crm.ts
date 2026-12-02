@@ -22,6 +22,7 @@ import { dispatchChatAlerts } from "../lib/chat-alerts";
 import { AppError } from "../lib/errors";
 import { sendActionEmail } from "../lib/mail";
 import { hybridSearch } from "../lib/search";
+import { enqueuePurge } from "../queue";
 
 /** Tenant-scoped CRM routes, mounted at /api/w/:wid. Membership is verified upstream. */
 export const crm = new Hono<AppEnv>();
@@ -114,77 +115,131 @@ crm.get("/trash", async (c) => {
   return c.json({ items: await stub(c).listDeleted(viewer(c)) });
 });
 
-crm.post("/notes", async (c) => {
-  requireRole(c, "member");
-  const input = parse(noteInput, await jsonBody(c));
-  const note = await stub(c).addNote(input, actor(c));
-  const rawMentions = [...input.body.matchAll(/(?:^|[\s(])@([A-Za-z0-9._%+-]+(?:@[A-Za-z0-9.-]+\.[A-Za-z]{2,})?)/g)].map((m) => m[1].toLowerCase());
-  if (rawMentions.length > 0) {
-    const wid = c.get("membership").workspace_id;
-    const me = c.get("user");
-    const { results: members } = await c.env.DB.prepare(
-      `SELECT u.id, u.email, u.name, u.notify_prefs FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.workspace_id = ?`,
-    )
-      .bind(wid)
-      .all<{ id: string; email: string; name: string | null; notify_prefs: string | null }>();
-    const targets = new Map<string, { email: string; name: string | null; sendEmail: boolean }>();
-    for (const token of rawMentions) {
-      for (const m of members) {
-        if (m.id === me.id) continue;
-        const emailLower = m.email.toLowerCase();
-        const localPart = emailLower.split("@")[0];
-        const firstName = (m.name ?? "").trim().split(/\s+/)[0]?.toLowerCase() ?? "";
-        const handle = (m.name ?? "").trim().toLowerCase().replace(/\s+/g, "");
-        if (token === emailLower || token === localPart || (firstName && token === firstName) || (handle && token === handle)) {
-          targets.set(m.id, { email: m.email, name: m.name, sendEmail: parseNotifyPrefs(m.notify_prefs).mention_email });
-        }
-      }
-    }
-    if (targets.size > 0) {
-      const linkPath = `/w/${wid}/${input.target_type}/${input.target_id}`;
-      const url = `${c.env.APP_URL}${linkPath}`;
-      const who = me.name ?? me.email;
-      const snippet = input.body.length > 240 ? `${input.body.slice(0, 240)}…` : input.body;
-      const doStub = stub(c);
-      for (const targetUserId of targets.keys()) {
-        await doStub.createNotification({
-          user_id: targetUserId,
-          type: "mention",
-          title: `${who} mentioned you`,
-          body: snippet,
-          link: linkPath,
-        });
-      }
-      const emailTargets = [...targets.values()].filter((t) => t.sendEmail);
-      if (emailTargets.length > 0) {
-        c.executionCtx.waitUntil(
-          Promise.allSettled(
-            emailTargets.map((t) =>
-              sendActionEmail(c.env, {
-                to: t.email,
-                subject: `${who} mentioned you in Clearline`,
-                intro: `${who} mentioned you in a ${input.type}: "${snippet}"`,
-                cta: "Open record",
-                url,
-              }),
-            ),
-          ),
-        );
+crm.delete("/trash", async (c) => {
+  requireRole(c, "admin");
+  const res = await stub(c).emptyTrash(actor(c));
+  if (res.r2_keys.length || res.activity_ids.length) {
+    await enqueuePurge(c.env, c.get("membership").workspace_id, res.r2_keys, res.activity_ids);
+  }
+  return c.json({ ok: true, deleted: res.deleted });
+});
+
+crm.delete("/trash/:type/:id", async (c) => {
+  requireRole(c, "admin");
+  const res = await stub(c).permanentlyDelete(objectType(c), recordId(c), actor(c));
+  if (res.r2_keys.length || res.activity_ids.length) {
+    await enqueuePurge(c.env, c.get("membership").workspace_id, res.r2_keys, res.activity_ids);
+  }
+  return c.body(null, 204);
+});
+
+function extractMentionTokens(body: string): string[] {
+  return [...body.matchAll(/(?:^|[\s(])@([A-Za-z0-9._%+-]+(?:@[A-Za-z0-9.-]+\.[A-Za-z]{2,})?)/g)].map((m) => m[1].toLowerCase());
+}
+
+async function notifyMentions(
+  c: Ctx,
+  opts: { target_type: string; target_id: string; activityType: string; body: string; excludeTokens?: Set<string> },
+) {
+  const rawMentions = extractMentionTokens(opts.body).filter((t) => !opts.excludeTokens?.has(t));
+  if (rawMentions.length === 0) return;
+  const wid = c.get("membership").workspace_id;
+  const me = c.get("user");
+  const { results: members } = await c.env.DB.prepare(
+    `SELECT u.id, u.email, u.name, u.notify_prefs FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.workspace_id = ?`,
+  )
+    .bind(wid)
+    .all<{ id: string; email: string; name: string | null; notify_prefs: string | null }>();
+  const targets = new Map<string, { email: string; name: string | null; sendEmail: boolean }>();
+  for (const token of rawMentions) {
+    for (const m of members) {
+      if (m.id === me.id) continue;
+      const emailLower = m.email.toLowerCase();
+      const localPart = emailLower.split("@")[0];
+      const firstName = (m.name ?? "").trim().split(/\s+/)[0]?.toLowerCase() ?? "";
+      const handle = (m.name ?? "").trim().toLowerCase().replace(/\s+/g, "");
+      if (token === emailLower || token === localPart || (firstName && token === firstName) || (handle && token === handle)) {
+        targets.set(m.id, { email: m.email, name: m.name, sendEmail: parseNotifyPrefs(m.notify_prefs).mention_email });
       }
     }
   }
+  if (targets.size === 0) return;
+  const linkPath = `/w/${wid}/${opts.target_type}/${opts.target_id}`;
+  const url = `${c.env.APP_URL}${linkPath}`;
+  const who = me.name ?? me.email;
+  const snippet = opts.body.length > 240 ? `${opts.body.slice(0, 240)}…` : opts.body;
+  const doStub = stub(c);
+  for (const targetUserId of targets.keys()) {
+    await doStub.createNotification({
+      user_id: targetUserId,
+      type: "mention",
+      title: `${who} mentioned you`,
+      body: snippet,
+      link: linkPath,
+    });
+  }
+  const emailTargets = [...targets.values()].filter((t) => t.sendEmail);
+  if (emailTargets.length > 0) {
+    c.executionCtx.waitUntil(
+      Promise.allSettled(
+        emailTargets.map((t) =>
+          sendActionEmail(c.env, {
+            to: t.email,
+            subject: `${who} mentioned you in Clearline`,
+            intro: `${who} mentioned you in a ${opts.activityType}: "${snippet}"`,
+            cta: "Open record",
+            url,
+          }),
+        ),
+      ),
+    );
+  }
+}
+
+crm.post("/notes", async (c) => {
+  requireRole(c, "member");
+  const input = parse(noteInput, await jsonBody(c));
+  const note = await stub(c).addNote(input, actor(c), viewer(c));
+  await notifyMentions(c, {
+    target_type: input.target_type,
+    target_id: input.target_id,
+    activityType: input.type,
+    body: input.body,
+  });
   return c.json(note, 201);
 });
 
 crm.patch("/activities/:id", async (c) => {
   requireRole(c, "member");
+  const id = recordId(c);
   const patch = parse(activityPatchInput, await jsonBody(c, 50_000));
-  return c.json(await stub(c).updateActivity(recordId(c), patch, actor(c), viewer(c)));
+  const prev =
+    patch.body !== undefined
+      ? ((await stub(c).getActivity(id, viewer(c))) as unknown as {
+          body?: string | null;
+          type?: string;
+          links: { object_type: string; object_id: string }[];
+        })
+      : null;
+  const updated = await stub(c).updateActivity(id, patch, actor(c), viewer(c));
+  if (prev && patch.body !== undefined) {
+    const primary = prev.links.find((l) => l.object_type !== "companies") ?? prev.links[0];
+    if (primary) {
+      await notifyMentions(c, {
+        target_type: primary.object_type,
+        target_id: primary.object_id,
+        activityType: prev.type ?? "note",
+        body: patch.body,
+        excludeTokens: new Set(extractMentionTokens(String(prev.body ?? ""))),
+      });
+    }
+  }
+  return c.json(updated);
 });
 
 crm.delete("/activities/:id", async (c) => {
   requireRole(c, "member");
-  await stub(c).deleteActivity(recordId(c), actor(c));
+  await stub(c).deleteActivity(recordId(c), actor(c), viewer(c));
   return c.body(null, 204);
 });
 

@@ -56,6 +56,8 @@ export const bulkActionInput = z.discriminatedUnion("action", [
       stage_id: id.optional(),
       company_id: id.nullable().optional(),
       assignee_id: id.nullable().optional(),
+      done: z.boolean().optional(),
+      due_at: z.number().int().nullable().optional(),
       custom: z.record(z.string().max(40), z.union([z.string().max(2000), z.number().finite(), z.boolean(), z.null()])).optional(),
     }),
   }),

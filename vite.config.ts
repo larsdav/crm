@@ -14,7 +14,22 @@ export default defineConfig({
     sourcemap: true,
   },
   environments: {
-    // Don't publish browser source maps.
-    client: { build: { sourcemap: false } },
+    // Don't publish browser source maps; split stable vendor libraries into cacheable chunks.
+    client: {
+      build: {
+        sourcemap: false,
+        rollupOptions: {
+          output: {
+            manualChunks(id) {
+              if (!id.includes("node_modules")) return undefined;
+              if (id.includes("/react/") || id.includes("/react-dom/") || id.includes("/scheduler/")) return "vendor-react";
+              if (id.includes("/@tanstack/")) return "vendor-tanstack";
+              if (id.includes("/zod/")) return "vendor-zod";
+              return undefined;
+            },
+          },
+        },
+      },
+    },
   },
 });

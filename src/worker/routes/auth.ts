@@ -7,7 +7,7 @@ import { AppError } from "../lib/errors";
 import { sendActionEmail } from "../lib/mail";
 import { enabledProviders } from "./auth-methods";
 import { createSession, destroySession } from "../lib/session";
-import { escapeHtml, randomSixDigitCode, randomToken, sha256, ulid } from "../lib/util";
+import { DAY, escapeHtml, randomSixDigitCode, randomToken, sha256, ulid } from "../lib/util";
 
 const LINK_TTL = 15 * 60 * 1000;
 const MAX_CODE_ATTEMPTS = 5;
@@ -149,15 +149,16 @@ async function loadUserProfile(c: Ctx) {
   )
     .bind(user.id)
     .all<{ id: string; name: string; inbound_alias: string; role: string }>();
-  const prefs = await c.env.DB.prepare(`SELECT timezone, digest, notify_prefs FROM users WHERE id = ?`)
+  const prefs = await c.env.DB.prepare(`SELECT timezone, digest, notify_prefs, email_signature FROM users WHERE id = ?`)
     .bind(user.id)
-    .first<{ timezone: string | null; digest: number; notify_prefs: string | null }>();
+    .first<{ timezone: string | null; digest: number; notify_prefs: string | null; email_signature: string | null }>();
   return {
     user: {
       ...user,
       timezone: prefs?.timezone ?? null,
       digest: !!prefs?.digest,
       notify_prefs: parseNotifyPrefs(prefs?.notify_prefs),
+      email_signature: prefs?.email_signature ?? null,
     },
     workspaces: results.map((w) => ({
       id: w.id,
@@ -182,26 +183,110 @@ auth.patch("/me", async (c) => {
   return c.json({ ok: true });
 });
 
-/** Timezone (set automatically from the browser), daily summary, and per-event email notifications. */
+/** Timezone (set automatically from the browser), daily summary, email signature, and per-event email notifications. */
 auth.patch("/me/preferences", async (c) => {
   const input = parse(
     z.object({
       timezone: z.string().max(64).optional(),
       digest: z.boolean().optional(),
       notify_prefs: notifyPrefsPatchSchema.optional(),
+      email_signature: z.string().trim().max(1000).nullable().optional(),
     }),
-    await jsonBody(c, 4_000),
+    await jsonBody(c, 8_000),
   );
   const uid = c.get("user").id;
   if (input.timezone !== undefined && !validTimeZone(input.timezone)) throw new AppError("validation", "Unknown timezone");
   if (input.timezone !== undefined) await c.env.DB.prepare(`UPDATE users SET timezone = ? WHERE id = ?`).bind(input.timezone, uid).run();
   if (input.digest !== undefined) await c.env.DB.prepare(`UPDATE users SET digest = ? WHERE id = ?`).bind(+input.digest, uid).run();
+  if (input.email_signature !== undefined) {
+    const sig = input.email_signature && input.email_signature.length > 0 ? input.email_signature : null;
+    await c.env.DB.prepare(`UPDATE users SET email_signature = ? WHERE id = ?`).bind(sig, uid).run();
+  }
   if (input.notify_prefs !== undefined) {
     const existing = await c.env.DB.prepare(`SELECT notify_prefs FROM users WHERE id = ?`).bind(uid).first<{ notify_prefs: string | null }>();
     const merged = { ...parseNotifyPrefs(existing?.notify_prefs), ...input.notify_prefs };
     await c.env.DB.prepare(`UPDATE users SET notify_prefs = ? WHERE id = ?`).bind(JSON.stringify(merged), uid).run();
   }
   return c.json({ ok: true });
+});
+
+const sessionRef = async (idHash: string) => (await sha256(`session-ref:${idHash}`)).slice(0, 24);
+
+function describeUserAgent(ua: string | null): string {
+  const s = (ua ?? "").trim();
+  if (!s) return "Unknown device";
+  const browser = /Edg\//.test(s)
+    ? "Edge"
+    : /Chrome\//.test(s) && !/Chromium\//.test(s)
+      ? "Chrome"
+      : /Firefox\//.test(s)
+        ? "Firefox"
+        : /Safari\//.test(s)
+          ? "Safari"
+          : "Browser";
+  const os = /iPhone|iPad|iPod/.test(s)
+    ? "iOS"
+    : /Android/.test(s)
+      ? "Android"
+      : /Mac OS X|Macintosh/.test(s)
+        ? "macOS"
+        : /Windows/.test(s)
+          ? "Windows"
+          : /Linux/.test(s)
+            ? "Linux"
+            : null;
+  return os ? `${browser} on ${os}` : browser;
+}
+
+/** Active browser sessions for the signed-in user (never exposes raw session hashes). */
+auth.get("/me/sessions", async (c) => {
+  if (c.get("apiKey")) throw new AppError("forbidden", "Sessions can only be managed from a browser sign-in");
+  const now = Date.now();
+  const idleCutoff = now - 7 * DAY;
+  const currentHash = c.get("sessionHash");
+  const { results } = await c.env.DB.prepare(
+    `SELECT id_hash, created_at, expires_at, last_seen_at, user_agent
+     FROM sessions
+     WHERE user_id = ? AND expires_at > ? AND last_seen_at > ?
+     ORDER BY last_seen_at DESC`,
+  )
+    .bind(c.get("user").id, now, idleCutoff)
+    .all<{ id_hash: string; created_at: number; expires_at: number; last_seen_at: number; user_agent: string | null }>();
+  const items = await Promise.all(
+    results.map(async (r) => ({
+      id: await sessionRef(r.id_hash),
+      device: describeUserAgent(r.user_agent),
+      user_agent: (r.user_agent ?? "").slice(0, 160),
+      created_at: r.created_at,
+      last_seen_at: r.last_seen_at,
+      expires_at: r.expires_at,
+      current: r.id_hash === currentHash,
+    })),
+  );
+  return c.json({ items });
+});
+
+/** Revoke one active session belonging to the signed-in user. */
+auth.delete("/me/sessions/:id", async (c) => {
+  if (c.get("apiKey")) throw new AppError("forbidden", "Sessions can only be managed from a browser sign-in");
+  const targetRef = c.req.param("id");
+  if (!/^[a-f0-9]{24}$/.test(targetRef)) throw new AppError("not_found", "Session not found");
+  const uid = c.get("user").id;
+  const { results } = await c.env.DB.prepare(`SELECT id_hash FROM sessions WHERE user_id = ?`)
+    .bind(uid)
+    .all<{ id_hash: string }>();
+  let matchedHash: string | null = null;
+  for (const row of results) {
+    if ((await sessionRef(row.id_hash)) === targetRef) {
+      matchedHash = row.id_hash;
+      break;
+    }
+  }
+  if (!matchedHash) throw new AppError("not_found", "Session not found");
+  await c.env.DB.prepare(`DELETE FROM sessions WHERE id_hash = ? AND user_id = ?`).bind(matchedHash, uid).run();
+  const current = matchedHash === c.get("sessionHash");
+  if (current) await destroySession(c, matchedHash);
+  return c.json({ ok: true, revoked_current: current });
 });
 
 const unsubscribePage = (title: string, body: string) =>

@@ -34,6 +34,10 @@ interface Tool {
 
 const stub = (c: Ctx) => workspaceStub(c.env, c.get("membership").workspace_id);
 const actor = (c: Ctx) => ({ id: c.get("user").id });
+const viewer = (c: Ctx) => {
+  const r = c.get("membership").role;
+  return { userId: c.get("user").id, isAdmin: r === "owner" || r === "admin" };
+};
 /** Drop nulls and internal bookkeeping so agents get compact records. */
 const slim = (r: Record<string, unknown>) =>
   Object.fromEntries(
@@ -48,14 +52,15 @@ const TOOLS: Record<string, Tool> = {
   search_crm: {
     description: "Search people, companies, deals, tasks, notes and emails by keyword or meaning. Returns ids to use with get_record.",
     input: z.object({ query: z.string().min(1).max(200) }),
-    run: async (c, a) => hybridSearch(c.env, c.get("membership").workspace_id, a.query, 15),
+    run: async (c, a) => hybridSearch(c.env, c.get("membership").workspace_id, a.query, 15, viewer(c)),
   },
   get_record: {
     description: "Get a person, company, deal or custom-object record ('records') with related records, deal health signals and its 15 most recent timeline items.",
     input: z.object({ type: z.enum(["people", "companies", "deals", "records"]), id }),
     run: async (c, a) => {
-      const r = (await stub(c).get(a.type, a.id)) as Record<string, unknown>;
-      const timeline = (await stub(c).timeline(a.type, a.id, undefined, 15)) as unknown as { items: Record<string, unknown>[] };
+      const v = viewer(c);
+      const r = (await stub(c).get(a.type, a.id, v)) as Record<string, unknown>;
+      const timeline = (await stub(c).timeline(a.type, a.id, undefined, 15, undefined, v)) as unknown as { items: Record<string, unknown>[] };
       return {
         record: slim(r),
         ...(a.type === "deals" ? { health: dealSignals(r) } : {}),
@@ -78,7 +83,7 @@ const TOOLS: Record<string, Tool> = {
       status: z.enum(["open", "done", "all"]).optional(),
       limit: z.number().int().min(1).max(50).default(20),
     }),
-    run: async (c, a) => ((await stub(c).list(a.type, { q: a.query, status: a.status, limit: a.limit, object_id: a.object_id })) as unknown as { items: Record<string, unknown>[] }).items.map(slim),
+    run: async (c, a) => ((await stub(c).list(a.type, { q: a.query, status: a.status, limit: a.limit, object_id: a.object_id }, viewer(c))) as unknown as { items: Record<string, unknown>[] }).items.map(slim),
   },
   run_report: {
     description:
@@ -259,7 +264,7 @@ const TOOLS: Record<string, Tool> = {
       kind: z.enum(["note", "call", "meeting"]).default("note"),
     }),
     write: true,
-    run: async (c, a) => slim(await stub(c).addNote({ target_type: a.target_type, target_id: a.target_id, body: a.body, type: a.kind }, actor(c))),
+    run: async (c, a) => slim(await stub(c).addNote({ target_type: a.target_type, target_id: a.target_id, body: a.body, type: a.kind }, actor(c), viewer(c))),
   },
   create_task: {
     description: "Create a task, optionally due on a date (YYYY-MM-DD) and linked to a person, company or deal.",
@@ -302,9 +307,10 @@ const TOOLS: Record<string, Tool> = {
     }),
     write: true,
     run: async (c, a) => {
+      const v = viewer(c);
       const patch: Record<string, unknown> = {};
       if (a.stage) {
-        const deal = (await stub(c).get("deals", a.id)) as Record<string, unknown>;
+        const deal = (await stub(c).get("deals", a.id, v)) as Record<string, unknown>;
         const pipelines = (await stub(c).pipelines()) as { id: string; stages: { id: string; name: string }[] }[];
         const stages = pipelines.find((p) => p.id === deal.pipeline_id)?.stages ?? [];
         const stage = stages.find((s) => s.name.toLowerCase() === a.stage.toLowerCase());
@@ -315,7 +321,7 @@ const TOOLS: Record<string, Tool> = {
       if (a.close_date) patch.close_date = a.close_date;
       if (a.name) patch.name = a.name;
       if (!Object.keys(patch).length) throw new AppError("validation", "Nothing to update");
-      return slim(await stub(c).update("deals", a.id, patch, actor(c)));
+      return slim(await stub(c).update("deals", a.id, patch, actor(c), undefined, v));
     },
   },
 };

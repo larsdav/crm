@@ -4,6 +4,7 @@ import { productInput, quoteInput, quotePatch } from "../../shared/quotes";
 import { Hono } from "hono";
 import { z } from "zod";
 import {
+  activityPatchInput,
   apiKeyInput,
   automationInput,
   companyInput,
@@ -32,6 +33,11 @@ export const phase2 = new Hono<AppEnv>();
 
 const stub = (c: Ctx) => workspaceStub(c.env, c.get("membership").workspace_id);
 const actor = (c: Ctx) => ({ id: c.get("user").id });
+const viewer = (c: Ctx) => {
+  const r = c.get("membership").role;
+  return { userId: c.get("user").id, isAdmin: r === "owner" || r === "admin" };
+};
+const MAX_EMAIL_ATTACHMENTS_BYTES = 10 * 1024 * 1024;
 const ID = /^[0-9A-HJKMNP-TV-Z]{26}$/;
 const idParam = (c: Ctx, name = "id") => {
   const v = c.req.param(name) ?? "";
@@ -143,7 +149,7 @@ phase2.post("/:type{people|companies}/:id/merge", async (c) => {
   requireRole(c, "member");
   const type = c.req.param("type") as "people" | "companies";
   const { duplicate_id } = parse(mergeInput, await jsonBody(c, 1000));
-  return c.json(await stub(c).merge(type, idParam(c), duplicate_id, actor(c)));
+  return c.json(await stub(c).merge(type, idParam(c), duplicate_id, actor(c), viewer(c)));
 });
 
 // ------------------------------------------------------------- email settings
@@ -160,19 +166,48 @@ phase2.post("/emails", async (c) => {
   if (c.get("apiKey")) throw new AppError("forbidden", "Email can only be sent by a signed-in user");
   const input = parse(sendEmailInput, await jsonBody(c, 100_000));
   const user = c.get("user");
+  const v = viewer(c);
   const rl = await c.env.RL_EMAIL.limit({ key: `user:${user.id}` });
   if (!rl.success) throw new AppError("rate_limited", "You're sending a lot of email. Wait a minute and try again.");
-  const person = (await stub(c).get("people", input.person_id)) as { email?: string | null; first_name?: string };
+  const doStub = stub(c);
+  const person = (await doStub.get("people", input.person_id, v)) as { email?: string | null; first_name?: string };
   if (!person.email) throw new AppError("validation", "This person has no email address");
+  if (input.deal_id) await doStub.get("deals", input.deal_id, v);
+
+  // Resolve any attached CRM files (enforcing visibility and 10 MB combined limit).
+  const emailAttachments: { disposition: "attachment"; filename: string; type: string; content: ArrayBuffer }[] = [];
+  const attachedNames: string[] = [];
+  if (input.attachment_ids?.length) {
+    const seenIds = [...new Set(input.attachment_ids)];
+    let totalBytes = 0;
+    for (const aid of seenIds) {
+      const att = await doStub.getAttachment(aid, v);
+      if (!att) throw new AppError("not_found", "Attachment not found");
+      totalBytes += Number(att.size_bytes ?? 0);
+      if (totalBytes > MAX_EMAIL_ATTACHMENTS_BYTES) {
+        throw new AppError("validation", "Email attachments cannot exceed 10 MB total");
+      }
+      const obj = await c.env.FILES.get(att.r2_key);
+      if (!obj) throw new AppError("not_found", `Attachment "${att.filename}" could not be loaded`);
+      emailAttachments.push({
+        disposition: "attachment",
+        filename: att.filename.replace(/["\\\r\n]/g, "_"),
+        type: att.content_type || "application/octet-stream",
+        content: await obj.arrayBuffer(),
+      });
+      attachedNames.push(att.filename);
+    }
+  }
+
   // Daily caps on top of the per-minute limit: mail goes out under our domain,
   // so one account must not be able to use the CRM as a bulk sender.
   if (!(await takeUserDaily(c.env.DB, user.id, "email"))) throw new AppError("rate_limited", "You've reached today's limit for emails sent from the CRM. It resets at midnight UTC.");
-  if (!(await stub(c).reserveDaily("email"))) throw new AppError("rate_limited", "This workspace has reached today's limit for emails sent from the CRM. It resets at midnight UTC.");
+  if (!(await doStub.reserveDaily("email"))) throw new AppError("rate_limited", "This workspace has reached today's limit for emails sent from the CRM. It resets at midnight UTC.");
 
   const m = c.get("membership");
   const fromAddress = `${m.inbound_alias}@${c.env.INBOUND_DOMAIN}`;
   const fromName = user.name ?? user.email;
-  const emailCfg = await stub(c).emailSettings();
+  const emailCfg = await doStub.emailSettings();
   const track = emailCfg.track_opens || emailCfg.track_clicks;
   const prepared = track
     ? prepareTrackedEmail(c.env.APP_URL, m.workspace_id, input.body, {
@@ -190,14 +225,25 @@ phase2.post("/emails", async (c) => {
     subject: input.subject,
     text: input.body,
     ...(prepared ? { html: prepared.html } : {}),
+    ...(emailAttachments.length ? { attachments: emailAttachments } : {}),
   });
   const messageId = (sent as { messageId?: string } | undefined)?.messageId?.replace(/^<|>$/g, "") ?? null;
-  const activity = (await stub(c).logOutboundEmail(
-    { person_id: input.person_id, deal_id: input.deal_id ?? null, subject: input.subject, body: input.body, message_id: messageId, from: { email: fromAddress, name: fromName }, to: person.email, reply_to: typeof replyTo === "string" ? replyTo : replyTo.email },
+  const activity = (await doStub.logOutboundEmail(
+    {
+      person_id: input.person_id,
+      deal_id: input.deal_id ?? null,
+      subject: input.subject,
+      body: input.body,
+      message_id: messageId,
+      from: { email: fromAddress, name: fromName },
+      to: person.email,
+      reply_to: typeof replyTo === "string" ? replyTo : replyTo.email,
+      ...(attachedNames.length ? { attachments: attachedNames } : {}),
+    },
     actor(c),
   )) as unknown as Record<string, unknown>;
   if (prepared && typeof activity.id === "string") {
-    await stub(c).createEmailTracking({
+    await doStub.createEmailTracking({
       open_token: prepared.openToken,
       activity_id: activity.id,
       person_id: input.person_id,
@@ -215,7 +261,18 @@ export function openApiDocument(appUrl: string) {
   const schema = (s: z.ZodType) => z.toJSONSchema(s, { io: "input", unrepresentable: "any" });
   const record = (name: string, input: z.ZodObject) => ({
     [`/w/{workspace_id}/${name}`]: {
-      get: { summary: `List ${name}`, parameters: [{ name: "cursor", in: "query" }, { name: "limit", in: "query" }, { name: "q", in: "query" }, { name: "sort", in: "query" }], responses: { 200: { description: "A page of records: { items, next_cursor }" } } },
+      get: {
+        summary: `List ${name}`,
+        parameters: [
+          { name: "cursor", in: "query" },
+          { name: "limit", in: "query" },
+          { name: "q", in: "query" },
+          { name: "sort", in: "query" },
+          { name: "owner_id", in: "query", description: "User ID or 'unassigned'" },
+          { name: "stale_days", in: "query", description: "Records with no activity for N+ days" },
+        ],
+        responses: { 200: { description: "A page of records: { items, next_cursor }" } },
+      },
       post: { summary: `Create`, requestBody: { content: { "application/json": { schema: schema(input) } } }, responses: { 201: { description: "Created" }, 409: { description: "Duplicate" }, 422: { description: "Validation error" } } },
     },
     [`/w/{workspace_id}/${name}/{id}`]: {
@@ -248,7 +305,21 @@ export function openApiDocument(appUrl: string) {
         patch: { summary: "Rename or change links (admin)", requestBody: { content: { "application/json": { schema: schema(objectDefPatch) } } }, responses: { 200: { description: "Updated" } } },
         delete: { summary: "Remove the object type; its records are soft-deleted (admin)", responses: { 200: { description: "{ records }" } } },
       },
-      "/w/{workspace_id}/notes": { post: { summary: "Log a note, call or meeting on a record", requestBody: { content: { "application/json": { schema: schema(noteInput) } } }, responses: { 201: { description: "Activity" } } } },
+      "/w/{workspace_id}/notes": { post: { summary: "Log a note, call or meeting on a record (supports optional backdated occurred_at)", requestBody: { content: { "application/json": { schema: schema(noteInput) } } }, responses: { 201: { description: "Activity" } } } },
+      "/w/{workspace_id}/activities/{id}": {
+        patch: { summary: "Edit a note/call/meeting body or pin/unpin an activity", requestBody: { content: { "application/json": { schema: schema(activityPatchInput) } } }, responses: { 200: { description: "Updated activity" } } },
+        delete: { summary: "Delete a non-system activity", responses: { 204: { description: "Deleted" } } },
+      },
+      "/w/{workspace_id}/emails": {
+        post: { summary: "Send and log an outbound email to a person (browser session only, optional CRM attachment_ids)", requestBody: { content: { "application/json": { schema: schema(sendEmailInput) } } }, responses: { 201: { description: "Logged email activity" } } },
+      },
+      "/w/{workspace_id}/trash": {
+        get: { summary: "List soft-deleted records (auto-purged after 30 days)", responses: { 200: { description: "{ items }" } } },
+        delete: { summary: "Permanently empty Trash (admin)", responses: { 200: { description: "{ ok, deleted }" } } },
+      },
+      "/w/{workspace_id}/trash/{type}/{id}": {
+        delete: { summary: "Permanently delete one trashed record (admin)", responses: { 204: { description: "Permanently deleted" } } },
+      },
       "/w/{workspace_id}/reports/catalog": { get: { summary: "Objects and fields reports can use", responses: { 200: { description: "{ catalog, currencies }" } } } },
       "/w/{workspace_id}/reports/run": {
         post: { summary: "Run a report spec", requestBody: { content: { "application/json": { schema: schema(z.object({ spec: reportSpec })) } } }, responses: { 200: { description: "{ rows, total, value_type, currency }" }, 422: { description: "Field not in the catalog" } } },
@@ -299,7 +370,16 @@ export function openApiDocument(appUrl: string) {
       "/w/{workspace_id}/companies/{id}/public-records/{source}": { delete: { summary: "Unlink a public record", responses: { 200: { description: "{ ok }" } } } },
       "/w/{workspace_id}/search": { get: { summary: "Full-text search", parameters: [{ name: "q", in: "query", required: true }], responses: { 200: { description: "Hits" } } } },
       "/w/{workspace_id}/pipelines": { get: { summary: "Pipelines and stages", responses: { 200: { description: "Pipelines" } } } },
-      "/w/{workspace_id}/{type}/{id}/timeline": { get: { summary: "Activity timeline for a person, company or deal", responses: { 200: { description: "Activities" } } } },
+      "/w/{workspace_id}/{type}/{id}/timeline": {
+        get: {
+          summary: "Activity timeline for a person, company, deal or custom record",
+          parameters: [
+            { name: "cursor", in: "query" },
+            { name: "type", in: "query", description: "Filter by type: note, email, call, meeting, calls_meetings, or system" },
+          ],
+          responses: { 200: { description: "{ items, pinned_items, next_cursor }" } },
+        },
+      },
     },
     "x-webhooks": {
       description:

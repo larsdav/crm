@@ -1,6 +1,6 @@
 import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { type Activity, api, type TimelinePage } from "../lib/api";
+import { type Activity, api, type Member, type TimelinePage } from "../lib/api";
 import { dateTime, initials, relative } from "../lib/format";
 import { invalidateRecords, useMembers } from "../lib/hooks";
 import { useWorkspace } from "./Shell";
@@ -16,11 +16,21 @@ const FILTERS: { value: TimelineFilter; label: string }[] = [
   { value: "system", label: "System" },
 ];
 
+function toLocalDateTimeInput(ms: number): string {
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 export function Timeline({ type, id }: { type: "people" | "companies" | "deals" | "records"; id: string }) {
-  const { wid, canEdit } = useWorkspace();
+  const { wid, canEdit, userId } = useWorkspace();
   const members = useMembers(wid);
   const [filter, setFilter] = useState<TimelineFilter>("");
   const [searchText, setSearchText] = useState("");
+  const allTeammates = useMemo(
+    () => (members.data?.members ?? []).filter((m) => m.id !== userId),
+    [members.data?.members, userId],
+  );
   const memberName = (uid: string | null) => {
     if (uid?.startsWith("automation:")) return "an automation";
     if (uid?.startsWith("apikey:")) return "the API";
@@ -57,7 +67,7 @@ export function Timeline({ type, id }: { type: "people" | "companies" | "deals" 
 
   return (
     <section aria-label="Activity" className="space-y-4">
-      {canEdit && <Composer type={type} id={id} />}
+      {canEdit && <Composer type={type} id={id} teammates={allTeammates} membersLoading={members.isLoading} />}
       <div className="flex flex-wrap items-center gap-2">
         <div role="group" aria-label="Filter activity" className="flex flex-wrap items-center gap-1">
           {FILTERS.map((f) => (
@@ -85,7 +95,6 @@ export function Timeline({ type, id }: { type: "people" | "companies" | "deals" 
         />
       </div>
       {q.isLoading && (
-        // Same rail and cards as real entries.
         <div aria-hidden data-skeleton className="space-y-4 border-l border-border pl-5">
           {[0, 1, 2].map((i) => (
             <div key={i} className="space-y-2 rounded-[var(--radius-card)] border border-border p-3">
@@ -103,7 +112,7 @@ export function Timeline({ type, id }: { type: "people" | "companies" | "deals" 
           <ul className="space-y-2">
             {pinnedItems.map((a) => (
               <li key={a.id}>
-                <ActivityItem wid={wid} a={a} who={memberName(a.actor_id)} canEdit={canEdit} pinnedSection />
+                <ActivityItem wid={wid} a={a} who={memberName(a.actor_id)} canEdit={canEdit} teammates={allTeammates} membersLoading={members.isLoading} pinnedSection />
               </li>
             ))}
           </ul>
@@ -128,7 +137,7 @@ export function Timeline({ type, id }: { type: "people" | "companies" | "deals" 
                   {a.subject} · {memberName(a.actor_id)} · <time dateTime={new Date(a.occurred_at).toISOString()}>{relative(a.occurred_at)}</time>
                 </p>
               ) : (
-                <ActivityItem wid={wid} a={a} who={memberName(a.actor_id)} canEdit={canEdit} />
+                <ActivityItem wid={wid} a={a} who={memberName(a.actor_id)} canEdit={canEdit} teammates={allTeammates} membersLoading={members.isLoading} />
               )}
             </li>
           ))}
@@ -157,17 +166,211 @@ function renderWithMentions(text: string) {
   );
 }
 
+function findMentionAtCaret(text: string, caret: number): { start: number; end: number; query: string } | null {
+  const before = text.slice(0, caret);
+  const match = /(?:^|[\s(])@([A-Za-z0-9._%+-]*)$/.exec(before);
+  if (!match) return null;
+  const query = match[1];
+  return { start: caret - query.length - 1, end: caret, query };
+}
+
+/** Textarea with interactive @mention teammate autocomplete (shared by Composer and inline edit). */
+function MentionTextarea({
+  value,
+  onChange,
+  teammates,
+  membersLoading,
+  ariaLabel,
+  placeholder,
+  autoFocus,
+  onSubmitShortcut,
+  onEscape,
+  textareaRef: externalRef,
+}: {
+  value: string;
+  onChange: (next: string) => void;
+  teammates: Member[];
+  membersLoading: boolean;
+  ariaLabel: string;
+  placeholder?: string;
+  autoFocus?: boolean;
+  onSubmitShortcut?: () => void;
+  onEscape?: () => void;
+  textareaRef?: React.RefObject<HTMLTextAreaElement | null>;
+}) {
+  const innerRef = useRef<HTMLTextAreaElement>(null);
+  const ref = externalRef ?? innerRef;
+  const [mention, setMention] = useState<{ start: number; end: number; query: string } | null>(null);
+  const [activeIndex, setActiveIndex] = useState(0);
+
+  const mentionMatches = useMemo(() => {
+    if (!mention) return [];
+    const q = mention.query.toLowerCase();
+    return teammates
+      .filter((m) => {
+        if (!q) return true;
+        const emailLower = m.email.toLowerCase();
+        const localPart = emailLower.split("@")[0];
+        const nameLower = (m.name ?? "").toLowerCase();
+        const compactName = nameLower.replace(/\s+/g, "");
+        return nameLower.includes(q) || compactName.includes(q) || localPart.includes(q) || emailLower.includes(q);
+      })
+      .slice(0, 8);
+  }, [teammates, mention]);
+
+  useEffect(() => {
+    setActiveIndex(0);
+  }, [mention?.query, mentionMatches.length]);
+
+  const syncMention = (nextBody: string, caret: number | null) => {
+    if (caret === null) return setMention(null);
+    setMention(findMentionAtCaret(nextBody, caret));
+  };
+
+  const applyMention = (handle: string) => {
+    if (!mention) return;
+    const prefix = value.slice(0, mention.start);
+    const suffix = value.slice(mention.end);
+    const insertion = `@${handle} `;
+    const nextBody = `${prefix}${insertion}${suffix.startsWith(" ") ? suffix.slice(1) : suffix}`;
+    const nextCaret = prefix.length + insertion.length;
+    onChange(nextBody);
+    setMention(null);
+    requestAnimationFrame(() => {
+      const el = ref.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(nextCaret, nextCaret);
+    });
+  };
+
+  const showPopover = Boolean(mention && (mentionMatches.length > 0 || (teammates.length === 0 && !membersLoading)));
+
+  return (
+    <div className="relative">
+      <Textarea
+        ref={ref}
+        autoFocus={autoFocus}
+        aria-label={ariaLabel}
+        aria-expanded={showPopover}
+        aria-autocomplete="list"
+        placeholder={placeholder}
+        value={value}
+        onChange={(e) => {
+          const nextVal = e.target.value;
+          onChange(nextVal);
+          syncMention(nextVal, e.target.selectionStart);
+        }}
+        onClick={(e) => syncMention(e.currentTarget.value, e.currentTarget.selectionStart)}
+        onKeyUp={(e) => {
+          if (["ArrowDown", "ArrowUp", "Enter", "Tab", "Escape"].includes(e.key)) return;
+          syncMention(e.currentTarget.value, e.currentTarget.selectionStart);
+        }}
+        onBlur={() => setMention(null)}
+        onKeyDown={(e) => {
+          if (showPopover && mentionMatches.length > 0) {
+            if (e.key === "ArrowDown") {
+              e.preventDefault();
+              setActiveIndex((i) => (i + 1) % mentionMatches.length);
+              return;
+            }
+            if (e.key === "ArrowUp") {
+              e.preventDefault();
+              setActiveIndex((i) => (i - 1 + mentionMatches.length) % mentionMatches.length);
+              return;
+            }
+            if ((e.key === "Enter" && !e.metaKey && !e.ctrlKey) || e.key === "Tab") {
+              e.preventDefault();
+              const picked = mentionMatches[activeIndex] ?? mentionMatches[0];
+              if (picked) applyMention(picked.email.split("@")[0]);
+              return;
+            }
+            if (e.key === "Escape") {
+              e.preventDefault();
+              setMention(null);
+              return;
+            }
+          }
+          if (e.key === "Escape") {
+            if (mention) {
+              e.preventDefault();
+              setMention(null);
+            } else if (onEscape) {
+              onEscape();
+            }
+            return;
+          }
+          if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && onSubmitShortcut) {
+            e.preventDefault();
+            onSubmitShortcut();
+          }
+        }}
+      />
+      {showPopover && (
+        <div
+          role="listbox"
+          aria-label="Teammates to mention"
+          className="absolute left-0 right-0 z-30 mt-1 max-h-56 overflow-y-auto rounded-md border border-border bg-bg py-1 shadow-lg"
+        >
+          {mentionMatches.length > 0 ? (
+            mentionMatches.map((m, idx) => {
+              const handle = m.email.split("@")[0];
+              const label = m.name ?? handle;
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  role="option"
+                  aria-selected={idx === activeIndex}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    applyMention(handle);
+                  }}
+                  onMouseEnter={() => setActiveIndex(idx)}
+                  className={cx(
+                    "flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm transition-colors",
+                    idx === activeIndex ? "bg-accent-soft text-fg" : "hover:bg-surface",
+                  )}
+                >
+                  <span
+                    aria-hidden
+                    className="flex size-6 shrink-0 items-center justify-center rounded-full bg-surface-2 text-[11px] font-semibold text-muted"
+                  >
+                    {initials(label)}
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate font-medium">{label}</span>
+                    <span className="block truncate text-xs text-muted">
+                      @{handle} · {m.email}
+                    </span>
+                  </span>
+                </button>
+              );
+            })
+          ) : (
+            <p className="px-3 py-2 text-xs text-muted">No other teammates in this workspace yet. Invite teammates in Settings to @mention them.</p>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ActivityItem({
   wid,
   a,
   who,
   canEdit,
+  teammates,
+  membersLoading,
   pinnedSection,
 }: {
   wid: string;
   a: Activity;
   who: string;
   canEdit: boolean;
+  teammates: Member[];
+  membersLoading: boolean;
   pinnedSection?: boolean;
 }) {
   const qc = useQueryClient();
@@ -180,11 +383,12 @@ function ActivityItem({
   const canEditBody = canEdit && (a.type === "note" || a.type === "call" || a.type === "meeting");
   const long = (a.body?.length ?? 0) > 400;
   const label = a.type === "email" ? (a.direction === "outbound" ? "Email sent" : "Email received") : a.type[0].toUpperCase() + a.type.slice(1);
+  const attachedFiles = a.metadata?.attachments ?? [];
 
   const patch = useMutation({
     mutationFn: (body: { body?: string; pinned?: boolean }) => api(`/w/${wid}/activities/${a.id}`, { method: "PATCH", body }),
     onSuccess: (_d, vars) => {
-      invalidateRecords(qc, wid);
+      invalidateRecords(qc, wid, "activities");
       if (vars.body !== undefined) {
         setEditing(false);
         toast({ message: "Activity updated", tone: "info" });
@@ -198,7 +402,7 @@ function ActivityItem({
   const remove = useMutation({
     mutationFn: () => api(`/w/${wid}/activities/${a.id}`, { method: "DELETE" }),
     onSuccess: () => {
-      invalidateRecords(qc, wid);
+      invalidateRecords(qc, wid, "activities");
       toast({ message: "Activity deleted", tone: "info" });
     },
     onError: (e) => toast({ message: e.message, tone: "error" }),
@@ -274,6 +478,15 @@ function ActivityItem({
         </div>
       </header>
       {a.subject && <p className="text-sm font-medium">{a.subject}</p>}
+      {attachedFiles.length > 0 && (
+        <div className="my-1.5 flex flex-wrap gap-1.5">
+          {attachedFiles.map((name, idx) => (
+            <Badge key={`${name}-${idx}`} tone="neutral">
+              📎 {name}
+            </Badge>
+          ))}
+        </div>
+      )}
       {editing ? (
         <form
           className="mt-2 space-y-2"
@@ -282,25 +495,28 @@ function ActivityItem({
             if (draft.trim() && !patch.isPending) patch.mutate({ body: draft.trim() });
           }}
         >
-          <Textarea
-            aria-label={`Edit ${a.type}`}
+          <MentionTextarea
+            ariaLabel={`Edit ${a.type}`}
             value={draft}
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={setDraft}
+            teammates={teammates}
+            membersLoading={membersLoading}
             autoFocus
-            onKeyDown={(e) => {
-              if (e.key === "Escape") setEditing(false);
-              if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && draft.trim() && !patch.isPending) {
-                patch.mutate({ body: draft.trim() });
-              }
+            onEscape={() => setEditing(false)}
+            onSubmitShortcut={() => {
+              if (draft.trim() && !patch.isPending) patch.mutate({ body: draft.trim() });
             }}
           />
-          <div className="flex justify-end gap-2">
-            <Button size="sm" variant="ghost" onClick={() => setEditing(false)}>
-              Cancel
-            </Button>
-            <Button size="sm" variant="primary" type="submit" loading={patch.isPending} disabled={!draft.trim()}>
-              Save
-            </Button>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] text-muted">Newly added @mentions will be notified</span>
+            <div className="flex gap-2">
+              <Button size="sm" variant="ghost" onClick={() => setEditing(false)}>
+                Cancel
+              </Button>
+              <Button size="sm" variant="primary" type="submit" loading={patch.isPending} disabled={!draft.trim()}>
+                Save
+              </Button>
+            </div>
           </div>
         </form>
       ) : (
@@ -322,30 +538,76 @@ function ActivityItem({
   );
 }
 
-function findMentionAtCaret(text: string, caret: number): { start: number; end: number; query: string } | null {
-  const before = text.slice(0, caret);
-  const match = /(?:^|[\s(])@([A-Za-z0-9._%+-]*)$/.exec(before);
-  if (!match) return null;
-  const query = match[1];
-  return { start: caret - query.length - 1, end: caret, query };
-}
-
-function Composer({ type, id }: { type: "people" | "companies" | "deals" | "records"; id: string }) {
-  const { wid, userId } = useWorkspace();
-  const members = useMembers(wid);
+function Composer({
+  type,
+  id,
+  teammates,
+  membersLoading,
+}: {
+  type: "people" | "companies" | "deals" | "records";
+  id: string;
+  teammates: Member[];
+  membersLoading: boolean;
+}) {
+  const { wid } = useWorkspace();
   const qc = useQueryClient();
   const toast = useToast();
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const draftKey = `clearline-draft:${wid}:${type}:${id}`;
   const [kind, setKind] = useState<"note" | "call" | "meeting">("note");
-  const [body, setBody] = useState("");
-  const [mention, setMention] = useState<{ start: number; end: number; query: string } | null>(null);
-  const [activeIndex, setActiveIndex] = useState(0);
+  const [body, setBody] = useState(() => {
+    try {
+      return localStorage.getItem(draftKey) ?? "";
+    } catch {
+      return "";
+    }
+  });
+  const [backdate, setBackdate] = useState(false);
+  const [whenLocal, setWhenLocal] = useState(() => toLocalDateTimeInput(Date.now()));
+
+  // Reload draft if the user navigates directly between two records.
+  useEffect(() => {
+    try {
+      setBody(localStorage.getItem(draftKey) ?? "");
+    } catch {
+      setBody("");
+    }
+    setBackdate(false);
+  }, [draftKey]);
+
+  // Persist draft locally so offline interruptions or accidental refreshes never lose notes.
+  useEffect(() => {
+    try {
+      if (body.trim()) localStorage.setItem(draftKey, body);
+      else localStorage.removeItem(draftKey);
+    } catch {
+      // Ignore private-mode / quota errors.
+    }
+  }, [draftKey, body]);
+
   const add = useMutation({
-    mutationFn: () => api(`/w/${wid}/notes`, { body: { target_type: type, target_id: id, body, type: kind } }),
+    mutationFn: () => {
+      const occurredAt =
+        backdate && (kind === "call" || kind === "meeting") && whenLocal ? new Date(whenLocal).getTime() : undefined;
+      return api(`/w/${wid}/notes`, {
+        body: {
+          target_type: type,
+          target_id: id,
+          body,
+          type: kind,
+          ...(occurredAt && Number.isFinite(occurredAt) ? { occurred_at: occurredAt } : {}),
+        },
+      });
+    },
     onSuccess: () => {
       setBody("");
-      setMention(null);
-      invalidateRecords(qc, wid);
+      setBackdate(false);
+      try {
+        localStorage.removeItem(draftKey);
+      } catch {
+        // ignore
+      }
+      invalidateRecords(qc, wid, "activities");
     },
     onError: (e) => toast({ message: e.message, tone: "error" }),
   });
@@ -353,57 +615,12 @@ function Composer({ type, id }: { type: "people" | "companies" | "deals" | "reco
   const submit = () => {
     if (body.trim() && !add.isPending) add.mutate();
   };
-  const allTeammates = useMemo(
-    () => (members.data?.members ?? []).filter((m) => m.id !== userId),
-    [members.data?.members, userId],
-  );
-  const quickTeammates = allTeammates.slice(0, 5);
-  const mentionMatches = useMemo(() => {
-    if (!mention) return [];
-    const q = mention.query.toLowerCase();
-    return allTeammates
-      .filter((m) => {
-        if (!q) return true;
-        const emailLower = m.email.toLowerCase();
-        const localPart = emailLower.split("@")[0];
-        const nameLower = (m.name ?? "").toLowerCase();
-        const compactName = nameLower.replace(/\s+/g, "");
-        return nameLower.includes(q) || compactName.includes(q) || localPart.includes(q) || emailLower.includes(q);
-      })
-      .slice(0, 8);
-  }, [allTeammates, mention]);
+  const quickTeammates = teammates.slice(0, 5);
 
-  useEffect(() => {
-    setActiveIndex(0);
-  }, [mention?.query, mentionMatches.length]);
-
-  const syncMention = (nextBody: string, caret: number | null) => {
-    if (caret === null) return setMention(null);
-    setMention(findMentionAtCaret(nextBody, caret));
-  };
-
-  const applyMention = (handle: string) => {
-    if (mention) {
-      const prefix = body.slice(0, mention.start);
-      const suffix = body.slice(mention.end);
-      const insertion = `@${handle} `;
-      const nextBody = `${prefix}${insertion}${suffix.startsWith(" ") ? suffix.slice(1) : suffix}`;
-      const nextCaret = prefix.length + insertion.length;
-      setBody(nextBody);
-      setMention(null);
-      requestAnimationFrame(() => {
-        const el = textareaRef.current;
-        if (!el) return;
-        el.focus();
-        el.setSelectionRange(nextCaret, nextCaret);
-      });
-      return;
-    }
+  const insertQuickMention = (handle: string) => {
     setBody((prev) => `${prev}${prev && !/\s$/.test(prev) ? " " : ""}@${handle} `);
     requestAnimationFrame(() => textareaRef.current?.focus());
   };
-
-  const showMentionPopover = Boolean(mention && (mentionMatches.length > 0 || (allTeammates.length === 0 && !members.isLoading)));
 
   return (
     <form
@@ -413,128 +630,71 @@ function Composer({ type, id }: { type: "people" | "companies" | "deals" | "reco
       }}
       className="rounded-[var(--radius-card)] border border-border bg-surface p-3"
     >
-      <div role="radiogroup" aria-label="Activity type" className="mb-2 flex gap-1">
-        {KINDS.map((k, i) => (
-          <button
-            key={k}
-            type="button"
-            role="radio"
-            aria-checked={kind === k}
-            // Radio group keyboard pattern: one tab stop, arrows move the selection.
-            tabIndex={kind === k ? 0 : -1}
-            onKeyDown={(e) => {
-              const step = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 0;
-              if (!step) return;
-              e.preventDefault();
-              const next = KINDS[(i + step + KINDS.length) % KINDS.length];
-              setKind(next);
-              (e.currentTarget.parentElement?.children[KINDS.indexOf(next)] as HTMLElement | undefined)?.focus();
-            }}
-            onClick={() => setKind(k)}
-            className={cx("h-8 rounded px-2.5 text-xs capitalize", kind === k ? "bg-accent-soft text-accent" : "text-muted hover:bg-surface-2")}
-          >
-            {ICON[k]} {k}
-          </button>
-        ))}
-      </div>
-      <div className="relative">
-        <Textarea
-          ref={textareaRef}
-          aria-label={`Log a ${kind}`}
-          aria-expanded={showMentionPopover}
-          aria-autocomplete="list"
-          placeholder={kind === "note" ? "Write a note… Type @ to tag a teammate" : `What happened on the ${kind}? Type @ to tag a teammate`}
-          value={body}
-          onChange={(e) => {
-            const nextVal = e.target.value;
-            setBody(nextVal);
-            syncMention(nextVal, e.target.selectionStart);
-          }}
-          onClick={(e) => syncMention(e.currentTarget.value, e.currentTarget.selectionStart)}
-          onKeyUp={(e) => {
-            if (["ArrowDown", "ArrowUp", "Enter", "Tab", "Escape"].includes(e.key)) return;
-            syncMention(e.currentTarget.value, e.currentTarget.selectionStart);
-          }}
-          onBlur={() => setMention(null)}
-          onKeyDown={(e) => {
-            if (showMentionPopover && mentionMatches.length > 0) {
-              if (e.key === "ArrowDown") {
+      <div className="mb-2 flex flex-wrap items-center gap-1">
+        <div role="radiogroup" aria-label="Activity type" className="flex gap-1">
+          {KINDS.map((k, i) => (
+            <button
+              key={k}
+              type="button"
+              role="radio"
+              aria-checked={kind === k}
+              tabIndex={kind === k ? 0 : -1}
+              onKeyDown={(e) => {
+                const step = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 0;
+                if (!step) return;
                 e.preventDefault();
-                setActiveIndex((i) => (i + 1) % mentionMatches.length);
-                return;
-              }
-              if (e.key === "ArrowUp") {
-                e.preventDefault();
-                setActiveIndex((i) => (i - 1 + mentionMatches.length) % mentionMatches.length);
-                return;
-              }
-              if ((e.key === "Enter" && !e.metaKey && !e.ctrlKey) || e.key === "Tab") {
-                e.preventDefault();
-                const picked = mentionMatches[activeIndex] ?? mentionMatches[0];
-                if (picked) applyMention(picked.email.split("@")[0]);
-                return;
-              }
-              if (e.key === "Escape") {
-                e.preventDefault();
-                setMention(null);
-                return;
-              }
-            }
-            if (e.key === "Escape" && mention) {
-              e.preventDefault();
-              setMention(null);
-              return;
-            }
-            if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) submit();
-          }}
-        />
-        {showMentionPopover && (
-          <div
-            role="listbox"
-            aria-label="Teammates to mention"
-            className="absolute left-0 right-0 z-30 mt-1 max-h-56 overflow-y-auto rounded-md border border-border bg-bg py-1 shadow-lg"
-          >
-            {mentionMatches.length > 0 ? (
-              mentionMatches.map((m, idx) => {
-                const handle = m.email.split("@")[0];
-                const label = m.name ?? handle;
-                return (
-                  <button
-                    key={m.id}
-                    type="button"
-                    role="option"
-                    aria-selected={idx === activeIndex}
-                    onMouseDown={(e) => {
-                      e.preventDefault();
-                      applyMention(handle);
-                    }}
-                    onMouseEnter={() => setActiveIndex(idx)}
-                    className={cx(
-                      "flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm transition-colors",
-                      idx === activeIndex ? "bg-accent-soft text-fg" : "hover:bg-surface",
-                    )}
-                  >
-                    <span
-                      aria-hidden
-                      className="flex size-6 shrink-0 items-center justify-center rounded-full bg-surface-2 text-[11px] font-semibold text-muted"
-                    >
-                      {initials(label)}
-                    </span>
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate font-medium">{label}</span>
-                      <span className="block truncate text-xs text-muted">
-                        @{handle} · {m.email}
-                      </span>
-                    </span>
-                  </button>
-                );
-              })
+                const next = KINDS[(i + step + KINDS.length) % KINDS.length];
+                setKind(next);
+                (e.currentTarget.parentElement?.children[KINDS.indexOf(next)] as HTMLElement | undefined)?.focus();
+              }}
+              onClick={() => setKind(k)}
+              className={cx("h-8 rounded px-2.5 text-xs capitalize", kind === k ? "bg-accent-soft text-accent" : "text-muted hover:bg-surface-2")}
+            >
+              {ICON[k]} {k}
+            </button>
+          ))}
+        </div>
+        {(kind === "call" || kind === "meeting") && (
+          <div className="ml-auto flex items-center gap-1.5">
+            {backdate ? (
+              <>
+                <Input
+                  type="datetime-local"
+                  aria-label="Date and time occurred"
+                  className="h-8 w-auto text-xs"
+                  value={whenLocal}
+                  max={toLocalDateTimeInput(Date.now() + 365 * 86_400_000)}
+                  onChange={(e) => setWhenLocal(e.target.value)}
+                />
+                <button type="button" className="text-xs text-muted hover:text-fg" onClick={() => setBackdate(false)}>
+                  Now
+                </button>
+              </>
             ) : (
-              <p className="px-3 py-2 text-xs text-muted">No other teammates in this workspace yet. Invite teammates in Settings to @mention them.</p>
+              <button
+                type="button"
+                className="rounded px-2 py-1 text-xs text-muted hover:bg-surface-2 hover:text-fg"
+                onClick={() => {
+                  setWhenLocal(toLocalDateTimeInput(Date.now()));
+                  setBackdate(true);
+                }}
+              >
+                Backdate…
+              </button>
             )}
           </div>
         )}
       </div>
+      <MentionTextarea
+        textareaRef={textareaRef}
+        ariaLabel={`Log a ${kind}`}
+        placeholder={kind === "note" ? "Write a note… Type @ to tag a teammate" : `What happened on the ${kind}? Type @ to tag a teammate`}
+        value={body}
+        onChange={setBody}
+        teammates={teammates}
+        membersLoading={membersLoading}
+        onSubmitShortcut={submit}
+      />
       {quickTeammates.length > 0 && (
         <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs">
           <span className="text-muted">Mention:</span>
@@ -544,7 +704,7 @@ function Composer({ type, id }: { type: "people" | "companies" | "deals" | "reco
               <button
                 key={m.id}
                 type="button"
-                onClick={() => applyMention(handle)}
+                onClick={() => insertQuickMention(handle)}
                 className="rounded-full border border-border bg-bg px-2 py-0.5 text-xs text-muted hover:border-accent hover:text-accent"
               >
                 @{m.name ? m.name.split(/\s+/)[0] : handle}
@@ -554,7 +714,9 @@ function Composer({ type, id }: { type: "people" | "companies" | "deals" | "reco
         </div>
       )}
       <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
-        <span className="text-xs text-muted">⌘↵ to save · @mention notifies by email</span>
+        <span className="text-xs text-muted">
+          ⌘↵ to save · @mention notifies by email{body.trim() ? " · Draft saved locally" : ""}
+        </span>
         <Button type="submit" size="sm" variant="primary" loading={add.isPending} disabled={!body.trim()}>
           Log {kind}
         </Button>

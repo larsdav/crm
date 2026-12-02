@@ -156,6 +156,7 @@ export const noteInput = z.object({
   target_id: id,
   body: trimmed(20000).min(1, "Note can't be empty"),
   type: z.enum(["note", "call", "meeting"]).default("note"),
+  occurred_at: z.number().int().min(946_684_800_000).max(4_102_444_800_000).optional(),
 });
 
 export const activityPatchInput = z
@@ -212,7 +213,8 @@ export const listQuery = z.object({
   cursor: z.string().max(200).optional(),
   limit: z.coerce.number().int().min(1).max(200).default(50),
   q: z.string().trim().max(200).optional(),
-  owner_id: id.optional(),
+  owner_id: z.union([id, z.literal("unassigned")]).optional(),
+  stale_days: z.coerce.number().int().min(1).max(365).optional(),
   company_id: id.optional(),
   pipeline_id: id.optional(),
   stage_id: id.optional(),
@@ -352,4 +354,5 @@ export const sendEmailInput = z.object({
   deal_id: optionalId,
   subject: trimmed(300).min(1, "Subject is required"),
   body: trimmed(20000).min(1, "Message can't be empty"),
+  attachment_ids: z.array(id).max(5).optional(),
 });

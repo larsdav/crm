@@ -58,15 +58,42 @@ import {
   type tagInput,
 } from "../../shared/extras";
 import type { z } from "zod";
+import {
+  assertActivityVisibleTo,
+  assertRecordVisibleTo,
+  assertVisibleTo as assertRowVisibleTo,
+  getVisibilityMode,
+  isOwnerOnly as isOwnerOnlyMode,
+  type ViewerScope,
+} from "./visibility";
+import {
+  applyListFilters,
+  decodeCursor,
+  encodeCursor,
+  fill,
+  ftsQuery,
+  HAS_CUSTOM,
+  parseRow,
+  recordTitle,
+  searchDoc,
+  slugify,
+  splitName,
+} from "./filters";
+import {
+  listDeletedRecords,
+  purgeOneDeletedRecord,
+  purgeTrashRecords,
+  trashRetentionCutoff,
+  type TrashItem,
+  type TrashPurgeResult,
+} from "./trash";
+
+export { ftsQuery, type ViewerScope };
 
 type Row = Record<string, SqlStorageValue>;
 type Values = Record<string, unknown>;
 export interface Actor {
   id: string;
-}
-export interface ViewerScope {
-  userId: string;
-  isAdmin: boolean;
 }
 
 /** Tables included in exports/backups, with their primary-key columns (for keyset paging). */
@@ -119,7 +146,6 @@ const WRITABLE: Record<ObjectType, readonly string[]> = {
   tasks: ["title", "notes", "due_at", "recurrence", "assignee_id", "related_type", "related_id"],
   records: ["object_id", "name", "company_id", "person_id", "deal_id", "owner_id"],
 };
-const HAS_CUSTOM: Record<ObjectType, boolean> = { people: true, companies: true, deals: true, tasks: false, records: true };
 
 /** SQL expressions used for sorting, keyed by sort option. Fixed strings only. */
 const NAME_EXPR: Record<ObjectType, string> = {
@@ -255,8 +281,13 @@ export class WorkspaceDO extends DurableObject<Env> {
       }
     }
     if (q.owner_id) {
-      where.push(type === "tasks" ? "t.assignee_id = ?" : "t.owner_id = ?");
-      args.push(q.owner_id);
+      const ownerCol = type === "tasks" ? "t.assignee_id" : "t.owner_id";
+      if (q.owner_id === "unassigned") {
+        where.push(`${ownerCol} IS NULL`);
+      } else {
+        where.push(`${ownerCol} = ?`);
+        args.push(q.owner_id);
+      }
     }
     if (type === "records") {
       // Records of deleted object types stay hidden.
@@ -279,6 +310,11 @@ export class WorkspaceDO extends DurableObject<Env> {
     if (q.tag_id && (type === "people" || type === "companies" || type === "deals")) {
       where.push(`EXISTS (SELECT 1 FROM record_tags rt WHERE rt.object_type = ? AND rt.object_id = t.id AND rt.tag_id = ?)`);
       args.push(type, q.tag_id);
+    }
+    if (q.stale_days && type !== "tasks") {
+      const cutoff = Date.now() - q.stale_days * DAY;
+      where.push(`coalesce(t.last_activity_at, t.created_at) < ?`);
+      args.push(cutoff);
     }
     if (q.filters?.length) {
       applyListFilters(type, q.filters, where, args);
@@ -1057,113 +1093,80 @@ export class WorkspaceDO extends DurableObject<Env> {
     return this.get(type, id, viewer);
   }
 
-  async listDeleted(
-    viewer?: ViewerScope,
-    limit = 100,
-  ): Promise<{ type: ObjectType; id: string; title: string; subtitle: string | null; deleted_at: number }[]> {
-    const ownerOnly = this.isOwnerOnly(viewer);
-    const ownerFilter = ownerOnly ? "AND owner_id = ?" : "";
-    const taskOwnerFilter = ownerOnly ? "AND assignee_id = ?" : "";
-    const ownerArgs: SqlStorageValue[] = ownerOnly ? [viewer!.userId] : [];
-    const perTable = Math.min(limit, 100);
-    const items: { type: ObjectType; id: string; title: string; subtitle: string | null; deleted_at: number }[] = [];
+  async listDeleted(viewer?: ViewerScope, limit = 100): Promise<TrashItem[]> {
+    return listDeletedRecords(this.sql, viewer, limit);
+  }
 
-    for (const r of this.sql
-      .exec(
-        `SELECT id, first_name, last_name, email, deleted_at FROM people WHERE deleted_at IS NOT NULL ${ownerFilter} ORDER BY deleted_at DESC LIMIT ?`,
-        ...ownerArgs,
-        perTable,
-      )
-      .toArray()) {
-      const name = [r.first_name, r.last_name].filter(Boolean).join(" ").trim() || "Unnamed person";
-      items.push({ type: "people", id: r.id as string, title: name, subtitle: (r.email as string | null) ?? null, deleted_at: Number(r.deleted_at) });
-    }
-    for (const r of this.sql
-      .exec(
-        `SELECT id, name, domain, deleted_at FROM companies WHERE deleted_at IS NOT NULL ${ownerFilter} ORDER BY deleted_at DESC LIMIT ?`,
-        ...ownerArgs,
-        perTable,
-      )
-      .toArray()) {
-      items.push({ type: "companies", id: r.id as string, title: String(r.name), subtitle: (r.domain as string | null) ?? null, deleted_at: Number(r.deleted_at) });
-    }
-    for (const r of this.sql
-      .exec(
-        `SELECT d.id, d.name, s.name AS stage_name, d.deleted_at FROM deals d LEFT JOIN stages s ON s.id = d.stage_id WHERE d.deleted_at IS NOT NULL ${ownerOnly ? "AND d.owner_id = ?" : ""} ORDER BY d.deleted_at DESC LIMIT ?`,
-        ...ownerArgs,
-        perTable,
-      )
-      .toArray()) {
-      items.push({ type: "deals", id: r.id as string, title: String(r.name), subtitle: (r.stage_name as string | null) ?? null, deleted_at: Number(r.deleted_at) });
-    }
-    for (const r of this.sql
-      .exec(
-        `SELECT id, title, notes, deleted_at FROM tasks WHERE deleted_at IS NOT NULL ${taskOwnerFilter} ORDER BY deleted_at DESC LIMIT ?`,
-        ...ownerArgs,
-        perTable,
-      )
-      .toArray()) {
-      items.push({ type: "tasks", id: r.id as string, title: String(r.title), subtitle: (r.notes as string | null) ?? null, deleted_at: Number(r.deleted_at) });
-    }
-    for (const r of this.sql
-      .exec(
-        `SELECT r.id, r.name, o.singular AS object_singular, r.deleted_at FROM records r JOIN object_defs o ON o.id = r.object_id WHERE r.deleted_at IS NOT NULL AND o.deleted_at IS NULL ${ownerOnly ? "AND r.owner_id = ?" : ""} ORDER BY r.deleted_at DESC LIMIT ?`,
-        ...ownerArgs,
-        perTable,
-      )
-      .toArray()) {
-      items.push({
-        type: "records",
-        id: r.id as string,
-        title: String(r.name),
-        subtitle: (r.object_singular as string | null) ?? null,
-        deleted_at: Number(r.deleted_at),
-      });
-    }
+  /** Permanently delete a single trashed record (admin-only at route layer). */
+  async permanentlyDelete(type: ObjectType, id: string, actor: Actor): Promise<TrashPurgeResult> {
+    const res = this.ctx.storage.transactionSync(() => {
+      const purged = purgeOneDeletedRecord(this.sql, type, id, (t, oid) => this.unindex(t, oid));
+      this.event("permanently_deleted", type, id, actor.id);
+      return purged;
+    });
+    this.broadcast({ type: "change", object_type: type, id, op: "delete", actor_id: actor.id });
+    return { deleted: 1, ...res };
+  }
 
-    items.sort((a, b) => b.deleted_at - a.deleted_at);
-    return items.slice(0, limit);
+  /** Permanently delete everything currently in Trash (admin-only at route layer). */
+  async emptyTrash(actor: Actor): Promise<TrashPurgeResult> {
+    const res = this.ctx.storage.transactionSync(() => {
+      const purged = purgeTrashRecords(this.sql, null, (t, oid) => this.unindex(t, oid));
+      if (purged.deleted > 0 || purged.activity_ids.length > 0) {
+        this.event("trash_emptied", "workspace", null, actor.id, { deleted: purged.deleted });
+      }
+      return purged;
+    });
+    if (res.deleted > 0) this.broadcast({ type: "change", object_type: "records", id: null, op: "delete", actor_id: actor.id });
+    return res;
+  }
+
+  /** Nightly purge of trashed items older than 30 days. */
+  async purgeExpiredTrash(now = Date.now()): Promise<TrashPurgeResult> {
+    const cutoff = trashRetentionCutoff(now);
+    return this.ctx.storage.transactionSync(() =>
+      purgeTrashRecords(this.sql, cutoff, (t, oid) => this.unindex(t, oid)),
+    );
   }
 
   async addNote(
-    input: { target_type: "people" | "companies" | "deals" | "records"; target_id: string; body: string; type: "note" | "call" | "meeting" },
+    input: {
+      target_type: "people" | "companies" | "deals" | "records";
+      target_id: string;
+      body: string;
+      type: "note" | "call" | "meeting";
+      occurred_at?: number;
+    },
     actor: Actor,
+    viewer?: ViewerScope,
   ): Promise<Values> {
     const id = this.ctx.storage.transactionSync(() => {
-      const target = this.sql
-        .exec(`SELECT * FROM ${input.target_type} WHERE id = ? AND deleted_at IS NULL`, input.target_id)
-        .toArray()[0];
-      if (!target) throw new AppError("not_found", "Record not found");
+      const target = assertRecordVisibleTo(this.sql, input.target_type, input.target_id, viewer);
       const links: [string, string][] = [[input.target_type, input.target_id]];
       // Roll notes up to the account so the company timeline is complete.
       if (input.target_type !== "companies" && target.company_id) links.push(["companies", target.company_id as string]);
-      return this.insertActivity({ type: input.type, body: input.body, actor_id: actor.id }, links);
+      return this.insertActivity({ type: input.type, body: input.body, occurred_at: input.occurred_at, actor_id: actor.id }, links);
     });
     this.broadcast({ type: "change", object_type: "activities", id, op: "create", actor_id: actor.id });
     return parseRow(this.sql.exec(`SELECT * FROM activities WHERE id = ?`, id).one());
   }
 
+  /** Read one activity along with its linked records (respecting visibility). */
+  async getActivity(
+    id: string,
+    viewer?: ViewerScope,
+  ): Promise<Values & { links: { object_type: string; object_id: string }[] }> {
+    const current = assertActivityVisibleTo(this.sql, id, viewer);
+    const links = this.sql
+      .exec(`SELECT object_type, object_id FROM activity_links WHERE activity_id = ?`, id)
+      .toArray()
+      .map((l) => ({ object_type: l.object_type as string, object_id: l.object_id as string }));
+    return { ...parseRow(current), links };
+  }
+
   async updateActivity(id: string, patch: { body?: string; pinned?: boolean }, actor: Actor, viewer?: ViewerScope): Promise<Values> {
     this.ctx.storage.transactionSync(() => {
-      const current = this.sql.exec(`SELECT * FROM activities WHERE id = ? AND deleted_at IS NULL`, id).toArray()[0];
-      if (!current) throw new AppError("not_found", "Activity not found");
-      if (this.isOwnerOnly(viewer) && current.actor_id !== viewer!.userId) {
-        const links = this.sql.exec(`SELECT object_type, object_id FROM activity_links WHERE activity_id = ?`, id).toArray();
-        let canSee = false;
-        for (const l of links) {
-          const ot = l.object_type as ObjectType;
-          if (!WRITABLE[ot]) continue;
-          const col = ot === "tasks" ? "assignee_id" : "owner_id";
-          const owned = this.sql
-            .exec(`SELECT 1 FROM ${ot} WHERE id = ? AND ${col} = ? AND deleted_at IS NULL`, l.object_id, viewer!.userId)
-            .toArray()[0];
-          if (owned) {
-            canSee = true;
-            break;
-          }
-        }
-        if (!canSee) throw new AppError("forbidden", "You only have access to records assigned to you.");
-      }
+      const current = assertActivityVisibleTo(this.sql, id, viewer);
       if (current.type === "system") throw new AppError("validation", "System events cannot be modified");
       if (patch.body !== undefined && current.type === "email") {
         throw new AppError("validation", "Logged emails cannot be edited");
@@ -1191,7 +1194,9 @@ export class WorkspaceDO extends DurableObject<Env> {
     return parseRow(this.sql.exec(`SELECT * FROM activities WHERE id = ?`, id).one());
   }
 
-  async deleteActivity(id: string, actor: Actor): Promise<void> {
+  async deleteActivity(id: string, actor: Actor, viewer?: ViewerScope): Promise<void> {
+    const current = assertActivityVisibleTo(this.sql, id, viewer);
+    if (current.type === "system") throw new AppError("not_found", "Activity not found");
     const res = this.sql.exec(`UPDATE activities SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL AND type <> 'system'`, Date.now(), id);
     if (res.rowsWritten === 0) throw new AppError("not_found", "Activity not found");
     this.event("deleted", "activities", id, actor.id);
@@ -1932,12 +1937,11 @@ export class WorkspaceDO extends DurableObject<Env> {
    * Merge `loserId` into `winnerId`: relationships, timeline and tasks move over,
    * empty fields are filled from the duplicate, and the duplicate is soft-deleted.
    */
-  async merge(type: "people" | "companies", winnerId: string, loserId: string, actor: Actor): Promise<Values> {
+  async merge(type: "people" | "companies", winnerId: string, loserId: string, actor: Actor, viewer?: ViewerScope): Promise<Values> {
     if (winnerId === loserId) throw new AppError("validation", "Can't merge a record with itself");
     this.ctx.storage.transactionSync(() => {
-      const winner = this.sql.exec(`SELECT * FROM ${type} WHERE id = ? AND deleted_at IS NULL`, winnerId).toArray()[0];
-      const loser = this.sql.exec(`SELECT * FROM ${type} WHERE id = ? AND deleted_at IS NULL`, loserId).toArray()[0];
-      if (!winner || !loser) throw new AppError("not_found", "Record not found");
+      const winner = assertRecordVisibleTo(this.sql, type, winnerId, viewer);
+      const loser = assertRecordVisibleTo(this.sql, type, loserId, viewer);
       const now = Date.now();
       // Free unique keys on the duplicate first so they can move to the winner.
       const uniqueCol = type === "people" ? "email" : "domain";
@@ -1982,7 +1986,7 @@ export class WorkspaceDO extends DurableObject<Env> {
     });
     this.broadcast({ type: "change", object_type: type, id: winnerId, op: "update", actor_id: actor.id });
     this.broadcast({ type: "change", object_type: type, id: loserId, op: "delete", actor_id: actor.id });
-    return this.get(type, winnerId);
+    return this.get(type, winnerId, viewer);
   }
 
   // ---------------------------------------------------------------- outbound email
@@ -2084,6 +2088,7 @@ export class WorkspaceDO extends DurableObject<Env> {
       from: { email: string; name: string | null };
       to: string;
       reply_to?: string;
+      attachments?: string[];
     },
     actor: Actor,
   ): Promise<Values> {
@@ -2128,7 +2133,13 @@ export class WorkspaceDO extends DurableObject<Env> {
           actor_id: actor.id,
           source: input.message_id ? "email" : "app",
           external_id: input.message_id,
-          metadata: { from: input.from, to: [{ email: input.to }], sent_from_crm: true, ...(input.reply_to ? { reply_to: input.reply_to } : {}) },
+          metadata: {
+            from: input.from,
+            to: [{ email: input.to }],
+            sent_from_crm: true,
+            ...(input.reply_to ? { reply_to: input.reply_to } : {}),
+            ...(input.attachments?.length ? { attachments: input.attachments } : {}),
+          },
         },
         links,
       );
@@ -3441,12 +3452,12 @@ export class WorkspaceDO extends DurableObject<Env> {
 
   // ---------------------------------------------------------------- bulk actions
 
-  async bulkUpdate(type: ObjectType, ids: string[], patch: Values, actor: Actor): Promise<{ updated: number; failed: number }> {
+  async bulkUpdate(type: ObjectType, ids: string[], patch: Values, actor: Actor, viewer?: ViewerScope): Promise<{ updated: number; failed: number }> {
     let updated = 0;
     let failed = 0;
     for (const id of ids) {
       try {
-        await this.update(type, id, patch, actor);
+        await this.update(type, id, patch, actor, undefined, viewer);
         updated++;
       } catch {
         failed++;
@@ -3455,12 +3466,12 @@ export class WorkspaceDO extends DurableObject<Env> {
     return { updated, failed };
   }
 
-  async bulkDelete(type: ObjectType, ids: string[], actor: Actor): Promise<{ deleted: number; failed: number }> {
+  async bulkDelete(type: ObjectType, ids: string[], actor: Actor, viewer?: ViewerScope): Promise<{ deleted: number; failed: number }> {
     let deleted = 0;
     let failed = 0;
     for (const id of ids) {
       try {
-        await this.remove(type, id, actor);
+        await this.remove(type, id, actor, viewer);
         deleted++;
       } catch {
         failed++;
@@ -3629,12 +3640,12 @@ export class WorkspaceDO extends DurableObject<Env> {
 
   // ---------------------------------------------------------------- deal buying committee
 
-  async addDealContact(dealId: string, personId: string, role: string, actor: Actor): Promise<Values[]> {
+  async addDealContact(dealId: string, personId: string, role: string, actor: Actor, viewer?: ViewerScope): Promise<Values[]> {
     this.ctx.storage.transactionSync(() => {
-      const deal = this.sql.exec(`SELECT id FROM deals WHERE id = ? AND deleted_at IS NULL`, dealId).toArray()[0];
-      if (!deal) throw new AppError("not_found", "Deal not found");
-      const person = this.sql.exec(`SELECT id FROM people WHERE id = ? AND deleted_at IS NULL`, personId).toArray()[0];
+      assertRecordVisibleTo(this.sql, "deals", dealId, viewer);
+      const person = this.sql.exec(`SELECT * FROM people WHERE id = ? AND deleted_at IS NULL`, personId).toArray()[0];
       if (!person) throw new AppError("validation", "Person not found");
+      this.assertVisibleTo("people", person, viewer);
       this.sql.exec(
         `INSERT INTO deal_people (deal_id, person_id, role, created_at) VALUES (?, ?, ?, ?)
          ON CONFLICT(deal_id, person_id) DO UPDATE SET role = excluded.role`,
@@ -3654,7 +3665,8 @@ export class WorkspaceDO extends DurableObject<Env> {
     );
   }
 
-  async removeDealContact(dealId: string, personId: string, actor: Actor): Promise<void> {
+  async removeDealContact(dealId: string, personId: string, actor: Actor, viewer?: ViewerScope): Promise<void> {
+    assertRecordVisibleTo(this.sql, "deals", dealId, viewer);
     this.sql.exec(`DELETE FROM deal_people WHERE deal_id = ? AND person_id = ?`, dealId, personId);
     this.event("updated", "deals", dealId, actor.id, { contact_removed: personId });
     this.broadcast({ type: "change", object_type: "deals", id: dealId, op: "update", actor_id: actor.id });
@@ -3662,7 +3674,8 @@ export class WorkspaceDO extends DurableObject<Env> {
 
   // ---------------------------------------------------------------- attachments
 
-  async listAttachments(objectType: "people" | "companies" | "deals" | "records", objectId: string): Promise<Values[]> {
+  async listAttachments(objectType: "people" | "companies" | "deals" | "records", objectId: string, viewer?: ViewerScope): Promise<Values[]> {
+    assertRecordVisibleTo(this.sql, objectType, objectId, viewer);
     return this.rows(
       `SELECT id, object_type, object_id, filename, content_type, size_bytes, uploaded_by, created_at FROM attachments WHERE object_type = ? AND object_id = ? ORDER BY created_at DESC`,
       objectType,
@@ -3678,9 +3691,9 @@ export class WorkspaceDO extends DurableObject<Env> {
   async addAttachment(
     input: { id: string; object_type: "people" | "companies" | "deals" | "records"; object_id: string; filename: string; content_type: string; size_bytes: number; r2_key: string },
     actor: Actor,
+    viewer?: ViewerScope,
   ): Promise<Values> {
-    const exists = this.sql.exec(`SELECT id FROM ${input.object_type} WHERE id = ? AND deleted_at IS NULL`, input.object_id).toArray()[0];
-    if (!exists) throw new AppError("not_found", "Record not found");
+    assertRecordVisibleTo(this.sql, input.object_type, input.object_id, viewer);
     const quota = 250 * 1024 * 1024;
     const used = Number(this.sql.exec(`SELECT coalesce(sum(size_bytes), 0) AS used FROM attachments`).one().used ?? 0);
     if (used + input.size_bytes > quota) {
@@ -3704,14 +3717,24 @@ export class WorkspaceDO extends DurableObject<Env> {
     return { id: input.id, object_type: input.object_type, object_id: input.object_id, filename: input.filename, content_type: input.content_type, size_bytes: input.size_bytes, uploaded_by: actor.id, created_at: now };
   }
 
-  async getAttachment(id: string): Promise<{ id: string; filename: string; content_type: string; r2_key: string; object_type: string; object_id: string } | null> {
-    const row = this.sql.exec(`SELECT id, filename, content_type, r2_key, object_type, object_id FROM attachments WHERE id = ?`, id).toArray()[0];
-    return row ? (row as { id: string; filename: string; content_type: string; r2_key: string; object_type: string; object_id: string }) : null;
+  async getAttachment(
+    id: string,
+    viewer?: ViewerScope,
+  ): Promise<{ id: string; filename: string; content_type: string; size_bytes: number; r2_key: string; object_type: string; object_id: string } | null> {
+    const row = this.sql.exec(`SELECT id, filename, content_type, size_bytes, r2_key, object_type, object_id FROM attachments WHERE id = ?`, id).toArray()[0];
+    if (!row) return null;
+    if (viewer && this.isOwnerOnly(viewer)) {
+      assertRecordVisibleTo(this.sql, row.object_type as ObjectType, row.object_id as string, viewer, { allowDeleted: true });
+    }
+    return row as { id: string; filename: string; content_type: string; size_bytes: number; r2_key: string; object_type: string; object_id: string };
   }
 
-  async deleteAttachment(id: string, actor: Actor): Promise<string | null> {
+  async deleteAttachment(id: string, actor: Actor, viewer?: ViewerScope): Promise<string | null> {
     const row = this.sql.exec(`SELECT r2_key, object_type, object_id FROM attachments WHERE id = ?`, id).toArray()[0];
     if (!row) throw new AppError("not_found", "Attachment not found");
+    if (viewer && this.isOwnerOnly(viewer)) {
+      assertRecordVisibleTo(this.sql, row.object_type as ObjectType, row.object_id as string, viewer, { allowDeleted: true });
+    }
     this.sql.exec(`DELETE FROM attachments WHERE id = ?`, id);
     this.broadcast({ type: "change", object_type: row.object_type as ObjectType, id: row.object_id as string, op: "update", actor_id: actor.id });
     return row.r2_key as string;
@@ -4689,9 +4712,8 @@ export class WorkspaceDO extends DurableObject<Env> {
     this.broadcast({ type: "change", object_type: "tags", id, op: "delete", actor_id: null });
   }
 
-  async setRecordTags(type: "people" | "companies" | "deals", recordId: string, tagIds: string[], actor: Actor): Promise<Values[]> {
-    const exists = this.sql.exec(`SELECT id FROM ${type} WHERE id = ? AND deleted_at IS NULL`, recordId).toArray()[0];
-    if (!exists) throw new AppError("not_found", "Record not found");
+  async setRecordTags(type: "people" | "companies" | "deals", recordId: string, tagIds: string[], actor: Actor, viewer?: ViewerScope): Promise<Values[]> {
+    assertRecordVisibleTo(this.sql, type, recordId, viewer);
     const uniqueIds = [...new Set(tagIds)];
     const now = Date.now();
     this.ctx.storage.transactionSync(() => {
@@ -4712,7 +4734,7 @@ export class WorkspaceDO extends DurableObject<Env> {
     return this.tagsForRecords(type, [recordId]).get(recordId) ?? [];
   }
 
-  async bulkTag(type: ObjectType, ids: string[], tagId: string, mode: "add" | "remove", actor: Actor): Promise<{ updated: number; failed: number }> {
+  async bulkTag(type: ObjectType, ids: string[], tagId: string, mode: "add" | "remove", actor: Actor, viewer?: ViewerScope): Promise<{ updated: number; failed: number }> {
     if (type !== "people" && type !== "companies" && type !== "deals") {
       throw new AppError("validation", "Tags are supported on people, companies, and deals");
     }
@@ -4722,9 +4744,10 @@ export class WorkspaceDO extends DurableObject<Env> {
     let updated = 0;
     this.ctx.storage.transactionSync(() => {
       for (const id of ids) {
+        const exists = this.sql.exec(`SELECT * FROM ${type} WHERE id = ? AND deleted_at IS NULL`, id).toArray()[0];
+        if (!exists) continue;
+        if (this.isOwnerOnly(viewer) && exists.owner_id !== viewer!.userId) continue;
         if (mode === "add") {
-          const exists = this.sql.exec(`SELECT id FROM ${type} WHERE id = ? AND deleted_at IS NULL`, id).toArray()[0];
-          if (!exists) continue;
           this.sql.exec(
             `INSERT OR IGNORE INTO record_tags (object_type, object_id, tag_id, created_at) VALUES (?, ?, ?, ?)`,
             type,
@@ -5226,20 +5249,15 @@ export class WorkspaceDO extends DurableObject<Env> {
   // ---------------------------------------------------------------- owner-only visibility & rep offboarding
 
   private getVisibilityModeSync(): "workspace" | "owner_only" {
-    const v = this.sql.exec(`SELECT value FROM meta WHERE key = 'visibility_mode'`).toArray()[0]?.value;
-    return v === "owner_only" ? "owner_only" : "workspace";
+    return getVisibilityMode(this.sql);
   }
 
   private isOwnerOnly(viewer?: ViewerScope): boolean {
-    return Boolean(viewer && !viewer.isAdmin && this.getVisibilityModeSync() === "owner_only");
+    return isOwnerOnlyMode(this.sql, viewer);
   }
 
   private assertVisibleTo(type: ObjectType, row: Row, viewer?: ViewerScope): void {
-    if (!this.isOwnerOnly(viewer)) return;
-    const owner = type === "tasks" ? row.assignee_id : row.owner_id;
-    if (owner !== viewer!.userId) {
-      throw new AppError("forbidden", "You only have access to records assigned to you.");
-    }
+    assertRowVisibleTo(this.sql, type, row, viewer);
   }
 
   async visibilityMode(): Promise<{ visibility_mode: "workspace" | "owner_only" }> {
@@ -5429,9 +5447,8 @@ export class WorkspaceDO extends DurableObject<Env> {
     return { stage_id: stageId, guidance: input.guidance ?? "", items: input.items ?? [], updated_at: now };
   }
 
-  async getDealPlaybook(dealId: string): Promise<Values> {
-    const deal = this.sql.exec(`SELECT id, stage_id FROM deals WHERE id = ? AND deleted_at IS NULL`, dealId).toArray()[0];
-    if (!deal) throw new AppError("not_found", "Deal not found");
+  async getDealPlaybook(dealId: string, viewer?: ViewerScope): Promise<Values> {
+    const deal = assertRecordVisibleTo(this.sql, "deals", dealId, viewer);
     const stageId = deal.stage_id as string;
     const stage = this.sql.exec(`SELECT id, name FROM stages WHERE id = ?`, stageId).toArray()[0];
     const pb = this.sql.exec(`SELECT * FROM stage_playbooks WHERE stage_id = ?`, stageId).toArray()[0];
@@ -5455,9 +5472,8 @@ export class WorkspaceDO extends DurableObject<Env> {
     };
   }
 
-  async toggleDealChecklistItem(dealId: string, stageId: string, itemId: string, checked: boolean, actor: Actor): Promise<Values> {
-    const deal = this.sql.exec(`SELECT id FROM deals WHERE id = ? AND deleted_at IS NULL`, dealId).toArray()[0];
-    if (!deal) throw new AppError("not_found", "Deal not found");
+  async toggleDealChecklistItem(dealId: string, stageId: string, itemId: string, checked: boolean, actor: Actor, viewer?: ViewerScope): Promise<Values> {
+    assertRecordVisibleTo(this.sql, "deals", dealId, viewer);
     if (checked) {
       this.sql.exec(
         `INSERT OR REPLACE INTO deal_checklist_progress (deal_id, stage_id, item_id, checked_by, checked_at) VALUES (?, ?, ?, ?, ?)`,
@@ -5471,7 +5487,7 @@ export class WorkspaceDO extends DurableObject<Env> {
       this.sql.exec(`DELETE FROM deal_checklist_progress WHERE deal_id = ? AND stage_id = ? AND item_id = ?`, dealId, stageId, itemId);
     }
     this.broadcast({ type: "change", object_type: "deals", id: dealId, op: "update", actor_id: actor.id });
-    return this.getDealPlaybook(dealId);
+    return this.getDealPlaybook(dealId, viewer);
   }
 
   // ---------------------------------------------------------------- team leaderboard
@@ -5898,207 +5914,4 @@ function automationMatches(t: AutomationTrigger, e: Row): boolean {
     case "deal_lost":
       return e.type === "stage_changed" && JSON.parse(e.data as string).to_kind === (t.type === "deal_won" ? "won" : "lost");
   }
-}
-
-function recordTitle(type: string, r: Row): string {
-  const s = (v: SqlStorageValue) => (v == null ? "" : String(v));
-  if (type === "people") return `${s(r.first_name)} ${s(r.last_name)}`.trim();
-  if (type === "tasks") return s(r.title);
-  return s(r.name);
-}
-
-/** Template placeholders for automation text: {{name}}. */
-function fill(template: string, name: string): string {
-  return template.replace(/\{\{\s*name\s*\}\}/g, name);
-}
-
-function searchDoc(type: ObjectType, r: Row): { title: string; body: string } {
-  const s = (v: SqlStorageValue) => (v == null ? "" : String(v));
-  switch (type) {
-    case "people":
-      return { title: `${s(r.first_name)} ${s(r.last_name)}`.trim(), body: [r.email, r.title, r.phone].map(s).join(" ") };
-    case "companies":
-      return { title: s(r.name), body: [r.domain, r.industry, r.city, r.description].map(s).join(" ") };
-    case "deals":
-      return { title: s(r.name), body: "" };
-    case "tasks":
-      return { title: s(r.title), body: s(r.notes) };
-    case "records":
-      return { title: s(r.name), body: "" };
-  }
-}
-
-/** Explicit column allowlist per object type for multi-condition list filters. */
-const FILTER_COLS: Record<ObjectType, Record<string, { expr: string; kind: "text" | "num" | "date" }>> = {
-  people: {
-    first_name: { expr: "t.first_name", kind: "text" },
-    last_name: { expr: "t.last_name", kind: "text" },
-    email: { expr: "t.email", kind: "text" },
-    phone: { expr: "t.phone", kind: "text" },
-    title: { expr: "t.title", kind: "text" },
-    company_name: { expr: "c.name", kind: "text" },
-    owner_id: { expr: "t.owner_id", kind: "text" },
-  },
-  companies: {
-    name: { expr: "t.name", kind: "text" },
-    domain: { expr: "t.domain", kind: "text" },
-    industry: { expr: "t.industry", kind: "text" },
-    size: { expr: "t.size", kind: "text" },
-    city: { expr: "t.city", kind: "text" },
-    state: { expr: "t.state", kind: "text" },
-    owner_id: { expr: "t.owner_id", kind: "text" },
-  },
-  deals: {
-    name: { expr: "t.name", kind: "text" },
-    stage_id: { expr: "t.stage_id", kind: "text" },
-    stage_kind: { expr: "s.kind", kind: "text" },
-    currency: { expr: "t.currency", kind: "text" },
-    amount_minor: { expr: "t.amount_minor", kind: "num" },
-    close_date: { expr: "t.close_date", kind: "date" },
-    company_name: { expr: "c.name", kind: "text" },
-    owner_id: { expr: "t.owner_id", kind: "text" },
-  },
-  tasks: {
-    title: { expr: "t.title", kind: "text" },
-    assignee_id: { expr: "t.assignee_id", kind: "text" },
-    related_type: { expr: "t.related_type", kind: "text" },
-  },
-  records: {
-    name: { expr: "t.name", kind: "text" },
-    owner_id: { expr: "t.owner_id", kind: "text" },
-    company_name: { expr: "c.name", kind: "text" },
-  },
-};
-
-function applyListFilters(
-  type: ObjectType,
-  filters: NonNullable<ListQuery["filters"]>,
-  where: string[],
-  args: SqlStorageValue[],
-) {
-  for (const f of filters) {
-    let expr: string | null = null;
-    let kind: "text" | "num" | "date" = "text";
-    if (f.field.startsWith("custom.") && HAS_CUSTOM[type]) {
-      const key = f.field.slice(7);
-      if (!/^[a-z][a-z0-9_]{0,40}$/.test(key)) continue;
-      expr = `json_extract(t.custom, '$.${key}')`;
-    } else {
-      const col = FILTER_COLS[type][f.field];
-      if (!col) continue;
-      expr = col.expr;
-      kind = col.kind;
-    }
-    const val = f.value ?? "";
-    switch (f.op) {
-      case "empty":
-        where.push(`(${expr} IS NULL OR ${expr} = '')`);
-        break;
-      case "not_empty":
-        where.push(`(${expr} IS NOT NULL AND ${expr} <> '')`);
-        break;
-      case "contains":
-        where.push(`lower(coalesce(cast(${expr} as text), '')) LIKE ? ESCAPE '\\'`);
-        args.push(`%${val.toLowerCase().replace(/[\\%_]/g, (m) => `\\${m}`)}%`);
-        break;
-      case "eq":
-        if (kind === "num" && val !== "" && Number.isFinite(Number(val))) {
-          where.push(`${expr} = ?`);
-          args.push(Number(val));
-        } else {
-          where.push(`lower(coalesce(cast(${expr} as text), '')) = lower(?)`);
-          args.push(val);
-        }
-        break;
-      case "neq":
-        where.push(`lower(coalesce(cast(${expr} as text), '')) <> lower(?)`);
-        args.push(val);
-        break;
-      case "gte":
-        if (kind === "num" && val !== "" && Number.isFinite(Number(val))) {
-          where.push(`${expr} >= ?`);
-          args.push(Number(val));
-        } else {
-          where.push(`${expr} >= ?`);
-          args.push(val);
-        }
-        break;
-      case "lte":
-        if (kind === "num" && val !== "" && Number.isFinite(Number(val))) {
-          where.push(`${expr} <= ?`);
-          args.push(Number(val));
-        } else {
-          where.push(`${expr} <= ?`);
-          args.push(val);
-        }
-        break;
-    }
-  }
-}
-
-/** Turn free text into a safe FTS5 prefix query: every word must match. */
-export function ftsQuery(text: string): string | null {
-  const words = text
-    .toLowerCase()
-    .split(/[^\p{L}\p{N}@.]+/u)
-    .map((w) => w.replace(/["]/g, ""))
-    .filter((w) => w.length > 0)
-    .slice(0, 8);
-  if (!words.length) return null;
-  return words.map((w) => `"${w}"*`).join(" ");
-}
-
-function parseRow(row: Row): Values {
-  const out: Values = { ...row };
-  for (const k of ["custom", "metadata", "options", "data", "events", "trigger", "actions", "enrichment", "public_records", "bill_to"]) {
-    if (typeof out[k] === "string") {
-      try {
-        out[k] = JSON.parse(out[k] as string);
-      } catch {
-        // leave as string
-      }
-    }
-  }
-  return out;
-}
-
-function encodeCursor(v: [SqlStorageValue, string]): string {
-  const bytes = new TextEncoder().encode(JSON.stringify(v));
-  let bin = "";
-  for (const b of bytes) bin += String.fromCharCode(b);
-  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-function decodeCursor(c: string): [SqlStorageValue, string] {
-  try {
-    const b64 = c.replace(/-/g, "+").replace(/_/g, "/");
-    const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
-    const bin = atob(padded);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    const v = JSON.parse(new TextDecoder().decode(bytes));
-    if (Array.isArray(v) && v.length === 2 && typeof v[1] === "string") return v as [SqlStorageValue, string];
-  } catch {
-    // fall through
-  }
-  throw new AppError("bad_request", "Invalid cursor");
-}
-
-function splitName(name: string | null | undefined, email: string): [string, string | null] {
-  const clean = (name ?? "").replace(/["']/g, "").trim();
-  if (clean && !clean.includes("@")) {
-    const parts = clean.split(/\s+/);
-    return [parts[0], parts.slice(1).join(" ") || null];
-  }
-  const local = email.split("@")[0].split(/[._-]+/).filter(Boolean);
-  const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
-  return [cap(local[0] ?? email), local.length > 1 ? local.slice(1).map(cap).join(" ") : null];
-}
-
-function slugify(s: string): string {
-  return s
-    .toLowerCase()
-    .normalize("NFKD")
-    .replace(/[^a-z0-9]+/g, "_")
-    .replace(/^_+|_+$/g, "")
-    .slice(0, 40);
 }

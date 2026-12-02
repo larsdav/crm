@@ -31,7 +31,7 @@ function message(from: string, to: string, raw: string, auth: string | null) {
   };
 }
 const reply = (to: string, id: string, attachment = false) => {
-  const head = [`From: Pat Customer <${CUSTOMER}>`, `To: ${to}`, `Subject: Re: Pricing`, `Message-ID: <${id}>`, `Date: Tue, 01 Dec 2026 10:00:00 +0000`];
+  const head = [`From: Pat Customer <${CUSTOMER}>`, `To: ${to}`, `Subject: Re: Pricing`, `Message-ID: <${id}>`, `Date: ${new Date(Date.now() + 2000).toUTCString()}`];
   if (!attachment) return [...head, "Content-Type: text/plain; charset=utf-8", "", "Sounds good, let's talk Friday."].join("\r\n");
   return [
     ...head,

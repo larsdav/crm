@@ -5,7 +5,7 @@ import { BulkBar, FilterBar, type FilterFieldOption, type SavedView, SavedViewsB
 import { type Column, RecordTable } from "../components/RecordTable";
 import { useWorkspace } from "../components/Shell";
 import { TagBadge, TagFilterBar } from "../components/TagBadge";
-import { Button, EmptyState, Input, Select } from "../components/ui";
+import { Button, cx, EmptyState, Input, Select } from "../components/ui";
 import type { Rec } from "../lib/api";
 import { personName, relative } from "../lib/format";
 import { useFields } from "../lib/hooks";
@@ -117,13 +117,15 @@ export function PeoplePage() {
   const fields = useFields(wid);
   const [q, dq, setQ] = useDebouncedState();
   const [sort, setSort] = useState("updated_desc");
-  const [mine, setMine] = useState(false);
+  const [ownerFilter, setOwnerFilter] = useState<"" | "mine" | "unassigned">("");
+  const [staleOnly, setStaleOnly] = useState(false);
   const [tagId, setTagId] = useState<string | undefined>(undefined);
   const [filters, setFilters] = useState<ListFilter[]>([]);
   const [activeView, setActiveView] = useState<string | null>(null);
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const rowsRef = useRef<Rec[]>([]);
 
+  const ownerParam = ownerFilter === "mine" ? userId : ownerFilter === "unassigned" ? "unassigned" : undefined;
   const filterFields = useMemo(() => [...PEOPLE_FILTER_FIELDS, ...customFilterFields(fields.data, "people")], [fields.data]);
   const toggleRow = useCallback((id: string) => {
     setSelected((prev) => {
@@ -142,7 +144,7 @@ export function PeoplePage() {
     setActiveView(v.id);
     setQ(v.config.q ?? "");
     setSort(v.config.sort ?? "updated_desc");
-    setMine(v.config.owner_id === userId);
+    setOwnerFilter(v.config.owner_id === userId ? "mine" : v.config.owner_id === "unassigned" ? "unassigned" : "");
     setFilters(v.config.filters ?? []);
     setSelected(new Set());
   };
@@ -150,7 +152,8 @@ export function PeoplePage() {
     setActiveView(null);
     setQ("");
     setSort("updated_desc");
-    setMine(false);
+    setOwnerFilter("");
+    setStaleOnly(false);
     setTagId(undefined);
     setFilters([]);
     setSelected(new Set());
@@ -161,7 +164,8 @@ export function PeoplePage() {
       buildExportUrl(wid, "people", {
         q: dq || undefined,
         sort,
-        owner_id: mine ? userId : undefined,
+        owner_id: ownerParam,
+        stale_days: staleOnly ? "14" : undefined,
         tag_id: tagId,
         filters: filters.length ? JSON.stringify(filters) : undefined,
       }),
@@ -189,9 +193,22 @@ export function PeoplePage() {
   return (
     <div className="flex h-full flex-col">
       <ListHeader title="People" q={q} setQ={setQ}>
-        <label className="flex h-9 items-center gap-1.5 text-sm text-muted">
-          <input type="checkbox" className="size-4 accent-[var(--color-accent)]" checked={mine} onChange={(e) => setMine(e.target.checked)} /> Mine
-        </label>
+        <Select aria-label="Owner filter" value={ownerFilter} onChange={(e) => setOwnerFilter(e.target.value as "" | "mine" | "unassigned")} className="w-32">
+          <option value="">All owners</option>
+          <option value="mine">Mine</option>
+          <option value="unassigned">Unassigned</option>
+        </Select>
+        <button
+          type="button"
+          aria-pressed={staleOnly}
+          onClick={() => setStaleOnly((s) => !s)}
+          className={cx(
+            "h-9 rounded-md border px-2.5 text-xs font-medium transition-colors",
+            staleOnly ? "border-accent bg-accent-soft text-accent" : "border-border bg-bg text-muted hover:text-fg",
+          )}
+        >
+          Quiet 14d+
+        </button>
         <Select aria-label="Sort" value={sort} onChange={(e) => setSort(e.target.value)} className="w-44">
           {SORTS.map((s) => (
             <option key={s.value} value={s.value}>
@@ -220,7 +237,7 @@ export function PeoplePage() {
         wid={wid}
         type="people"
         activeId={activeView}
-        currentConfig={{ q: dq || undefined, sort: sort as "updated_desc", owner_id: mine ? userId : undefined, filters }}
+        currentConfig={{ q: dq || undefined, sort: sort as "updated_desc", owner_id: ownerParam, filters }}
         onSelect={applyView}
         onReset={resetView}
       />
@@ -234,7 +251,8 @@ export function PeoplePage() {
           params={{
             q: dq || undefined,
             sort,
-            owner_id: mine ? userId : undefined,
+            owner_id: ownerParam,
+            stale_days: staleOnly ? "14" : undefined,
             tag_id: tagId,
             filters: filters.length ? JSON.stringify(filters) : undefined,
           }}
@@ -246,8 +264,8 @@ export function PeoplePage() {
           onRows={onRows}
           linkTo={(r) => ({ type: "people", id: r.id })}
           empty={
-            <EmptyState title={dq || filters.length ? "No matches" : "No people yet"} action={canEdit && !dq && !filters.length ? <Button onClick={() => openCreate("people")}>Add a person</Button> : undefined}>
-              {!dq && !filters.length && "Add people manually, import a CSV in Settings, or forward an email to log contacts automatically."}
+            <EmptyState title={dq || ownerFilter || staleOnly || filters.length ? "No matches" : "No people yet"} action={canEdit && !dq && !ownerFilter && !staleOnly && !filters.length ? <Button onClick={() => openCreate("people")}>Add a person</Button> : undefined}>
+              {!dq && !ownerFilter && !staleOnly && !filters.length && "Add people manually, import a CSV in Settings, or forward an email to log contacts automatically."}
             </EmptyState>
           }
         />
@@ -257,16 +275,19 @@ export function PeoplePage() {
 }
 
 export function CompaniesPage() {
-  const { wid, openCreate, canEdit } = useWorkspace();
+  const { wid, openCreate, canEdit, userId } = useWorkspace();
   const fields = useFields(wid);
   const [q, dq, setQ] = useDebouncedState();
   const [sort, setSort] = useState("updated_desc");
+  const [ownerFilter, setOwnerFilter] = useState<"" | "mine" | "unassigned">("");
+  const [staleOnly, setStaleOnly] = useState(false);
   const [tagId, setTagId] = useState<string | undefined>(undefined);
   const [filters, setFilters] = useState<ListFilter[]>([]);
   const [activeView, setActiveView] = useState<string | null>(null);
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const rowsRef = useRef<Rec[]>([]);
 
+  const ownerParam = ownerFilter === "mine" ? userId : ownerFilter === "unassigned" ? "unassigned" : undefined;
   const filterFields = useMemo(() => [...COMPANY_FILTER_FIELDS, ...customFilterFields(fields.data, "companies")], [fields.data]);
   const toggleRow = useCallback((id: string) => {
     setSelected((prev) => {
@@ -285,6 +306,7 @@ export function CompaniesPage() {
     setActiveView(v.id);
     setQ(v.config.q ?? "");
     setSort(v.config.sort ?? "updated_desc");
+    setOwnerFilter(v.config.owner_id === userId ? "mine" : v.config.owner_id === "unassigned" ? "unassigned" : "");
     setFilters(v.config.filters ?? []);
     setSelected(new Set());
   };
@@ -292,6 +314,8 @@ export function CompaniesPage() {
     setActiveView(null);
     setQ("");
     setSort("updated_desc");
+    setOwnerFilter("");
+    setStaleOnly(false);
     setTagId(undefined);
     setFilters([]);
     setSelected(new Set());
@@ -302,6 +326,8 @@ export function CompaniesPage() {
       buildExportUrl(wid, "companies", {
         q: dq || undefined,
         sort,
+        owner_id: ownerParam,
+        stale_days: staleOnly ? "14" : undefined,
         tag_id: tagId,
         filters: filters.length ? JSON.stringify(filters) : undefined,
       }),
@@ -330,6 +356,22 @@ export function CompaniesPage() {
   return (
     <div className="flex h-full flex-col">
       <ListHeader title="Companies" q={q} setQ={setQ}>
+        <Select aria-label="Owner filter" value={ownerFilter} onChange={(e) => setOwnerFilter(e.target.value as "" | "mine" | "unassigned")} className="w-32">
+          <option value="">All owners</option>
+          <option value="mine">Mine</option>
+          <option value="unassigned">Unassigned</option>
+        </Select>
+        <button
+          type="button"
+          aria-pressed={staleOnly}
+          onClick={() => setStaleOnly((s) => !s)}
+          className={cx(
+            "h-9 rounded-md border px-2.5 text-xs font-medium transition-colors",
+            staleOnly ? "border-accent bg-accent-soft text-accent" : "border-border bg-bg text-muted hover:text-fg",
+          )}
+        >
+          Quiet 14d+
+        </button>
         <Select aria-label="Sort" value={sort} onChange={(e) => setSort(e.target.value)} className="w-44">
           {SORTS.map((s) => (
             <option key={s.value} value={s.value}>
@@ -358,7 +400,7 @@ export function CompaniesPage() {
         wid={wid}
         type="companies"
         activeId={activeView}
-        currentConfig={{ q: dq || undefined, sort: sort as "updated_desc", filters }}
+        currentConfig={{ q: dq || undefined, sort: sort as "updated_desc", owner_id: ownerParam, filters }}
         onSelect={applyView}
         onReset={resetView}
       />
@@ -372,6 +414,8 @@ export function CompaniesPage() {
           params={{
             q: dq || undefined,
             sort,
+            owner_id: ownerParam,
+            stale_days: staleOnly ? "14" : undefined,
             tag_id: tagId,
             filters: filters.length ? JSON.stringify(filters) : undefined,
           }}
@@ -383,8 +427,8 @@ export function CompaniesPage() {
           onRows={onRows}
           linkTo={(r) => ({ type: "companies", id: r.id })}
           empty={
-            <EmptyState title={dq || filters.length ? "No matches" : "No companies yet"} action={canEdit && !dq && !filters.length ? <Button onClick={() => openCreate("companies")}>Add a company</Button> : undefined}>
-              {!dq && !filters.length && "Add companies manually, or import a CSV in Settings."}
+            <EmptyState title={dq || ownerFilter || staleOnly || filters.length ? "No matches" : "No companies yet"} action={canEdit && !dq && !ownerFilter && !staleOnly && !filters.length ? <Button onClick={() => openCreate("companies")}>Add a company</Button> : undefined}>
+              {!dq && !ownerFilter && !staleOnly && !filters.length && "Add companies manually, or import a CSV in Settings."}
             </EmptyState>
           }
         />

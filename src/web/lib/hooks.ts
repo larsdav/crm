@@ -40,13 +40,44 @@ const isConfigKey = (key: readonly unknown[]) => CONFIG_KEYS.has(String(key[2]))
 /** When this tab last refreshed after one of its own changes (used to skip the live-feed echo). */
 let lastLocalRefresh = 0;
 
+export type RecordScope = "people" | "companies" | "deals" | "tasks" | "records" | "activities" | "quotes" | "all";
+
+const DETAIL_TYPES = new Set(["people", "companies", "deals", "records"]);
+const isDetailKey = (key: readonly unknown[]) =>
+  DETAIL_TYPES.has(String(key[2])) && key[3] !== undefined && key[3] !== "list" && key[3] !== "board";
+
+function matchesScope(key: readonly unknown[], scope: RecordScope): boolean {
+  if (isConfigKey(key)) return false;
+  if (scope === "all") return true;
+  const k2 = String(key[2] ?? "");
+  const isReportRun = k2 === "reports" && key[3] === "run";
+  switch (scope) {
+    case "tasks":
+      return k2 === "tasks" || k2 === "today" || k2 === "trash" || k2 === "leaderboard" || k2 === "onboarding-status" || isDetailKey(key);
+    case "activities":
+      return k2 === "timeline" || k2 === "today" || k2 === "summary" || k2 === "leaderboard" || k2 === "search" || isDetailKey(key);
+    case "deals":
+      return k2 === "deals" || k2 === "dashboard" || k2 === "today" || k2 === "trash" || k2 === "leaderboard" || k2 === "onboarding-status" || k2 === "search" || isReportRun || isDetailKey(key);
+    case "people":
+      return k2 === "people" || k2 === "today" || k2 === "trash" || k2 === "onboarding-status" || k2 === "search" || isReportRun || isDetailKey(key);
+    case "companies":
+      return k2 === "companies" || k2 === "today" || k2 === "trash" || k2 === "onboarding-status" || k2 === "search" || isReportRun || isDetailKey(key);
+    case "records":
+      return k2 === "records" || k2 === "trash" || k2 === "search" || isReportRun || isDetailKey(key);
+    case "quotes":
+      return k2 === "quotes" || k2 === "deals" || k2 === "dashboard" || isReportRun;
+  }
+}
+
 /**
- * Refresh what a record change can affect (lists, record pages, timelines, Today,
- * dashboard, search, report results) without refetching workspace configuration.
+ * Refresh what a record change can affect without refetching unrelated lists or
+ * workspace configuration. Pass a `scope` when a single entity type changed.
  */
-export function invalidateRecords(qc: QueryClient, wid: string) {
+export function invalidateRecords(qc: QueryClient, wid: string, scope: RecordScope = "all") {
   lastLocalRefresh = Date.now();
-  return qc.invalidateQueries({ predicate: (q) => q.queryKey[0] === "w" && q.queryKey[1] === wid && !isConfigKey(q.queryKey) });
+  return qc.invalidateQueries({
+    predicate: (q) => q.queryKey[0] === "w" && q.queryKey[1] === wid && matchesScope(q.queryKey, scope),
+  });
 }
 
 /** Refresh named configuration queries, e.g. invalidateConfig(qc, wid, "fields"). "reports" covers the catalog and saved list. */
@@ -68,11 +99,12 @@ const LIVE_CONFIG: Record<string, string[]> = {
   notifications: ["notifications"],
 };
 
+const KNOWN_SCOPES = new Set<RecordScope>(["people", "companies", "deals", "tasks", "records", "activities", "quotes"]);
+
 /**
- * Subscribe to the workspace's live change feed. Each change marks the affected
- * cached queries stale; only queries on screen refetch. Changes this tab just made
- * itself are skipped: the mutation already refreshed what it touched, and refetching
- * again on the echo would double every request.
+ * Subscribe to the workspace's live change feed. Each change marks only the
+ * affected cached queries stale; only queries on screen refetch. Changes this tab
+ * just made itself are skipped so mutations never trigger duplicate refetches.
  */
 export function useLiveUpdates(wid: string, userId: string | undefined, enabled = true) {
   const qc = useQueryClient();
@@ -101,8 +133,14 @@ export function useLiveUpdates(wid: string, userId: string | undefined, enabled 
       for (const k of config) {
         qc.invalidateQueries(k === "reports" ? { predicate: (q) => q.queryKey[0] === "w" && q.queryKey[1] === wid && q.queryKey[2] === "reports" && q.queryKey[3] !== "run" } : { queryKey: ["w", wid, k] });
       }
-      if (kinds.some((k) => !(k in LIVE_CONFIG) || k === "objects")) {
-        qc.invalidateQueries({ predicate: (q) => q.queryKey[0] === "w" && q.queryKey[1] === wid && !isConfigKey(q.queryKey) });
+      const recordKinds = kinds.filter((k) => !(k in LIVE_CONFIG) || k === "objects");
+      if (recordKinds.length > 0) {
+        const scopes: RecordScope[] = recordKinds.some((k) => !KNOWN_SCOPES.has(k as RecordScope))
+          ? ["all"]
+          : (recordKinds as RecordScope[]);
+        qc.invalidateQueries({
+          predicate: (q) => q.queryKey[0] === "w" && q.queryKey[1] === wid && scopes.some((s) => matchesScope(q.queryKey, s)),
+        });
       }
     };
     const invalidate = (kind: string) => {

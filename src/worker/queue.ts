@@ -153,6 +153,10 @@ export async function backupWorkspace(env: Env, workspaceId: string, date: strin
     }
   }
   await stub.prune(now);
+  const purged = await stub.purgeExpiredTrash(now);
+  if (purged.r2_keys.length || purged.activity_ids.length) {
+    await enqueuePurge(env, workspaceId, purged.r2_keys, purged.activity_ids);
+  }
   return started;
 }
 

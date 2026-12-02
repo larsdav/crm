@@ -44,8 +44,18 @@ export interface Me {
     timezone: string | null;
     digest: boolean;
     notify_prefs?: NotifyPrefs;
+    email_signature?: string | null;
   };
   workspaces: { id: string; name: string; role: Role; inbound_address: string }[];
+}
+export interface SessionInfo {
+  id: string;
+  device: string;
+  user_agent: string;
+  created_at: number;
+  last_seen_at: number;
+  expires_at: number;
+  current: boolean;
 }
 export type Role = "owner" | "admin" | "member" | "viewer";
 
@@ -104,7 +114,7 @@ export interface Activity {
   updated_at?: number | null;
   pinned?: number | boolean;
   actor_id: string | null;
-  metadata: { from?: { email: string; name?: string }; to?: { email: string }[] };
+  metadata: { from?: { email: string; name?: string }; to?: { email: string }[]; attachments?: string[] };
   tracking?: {
     opens: number;
     first_opened_at: number | null;

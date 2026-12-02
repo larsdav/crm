@@ -47,6 +47,10 @@ export const workspaceExtras = new Hono<AppEnv>();
 
 const stub = (c: Ctx) => workspaceStub(c.env, c.get("membership").workspace_id);
 const actor = (c: Ctx) => ({ id: c.get("user").id });
+const viewer = (c: Ctx) => {
+  const r = c.get("membership").role;
+  return { userId: c.get("user").id, isAdmin: r === "owner" || r === "admin" };
+};
 const ID = /^[0-9A-HJKMNP-TV-Z]{26}$/;
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024; // 10 MB
 
@@ -94,12 +98,12 @@ workspaceExtras.post("/bulk/:type{people|companies|deals|tasks|records}", async 
   const type = c.req.param("type") as ObjectType;
   const input = parse(bulkActionInput, await jsonBody(c, 100_000));
   if (input.action === "delete") {
-    return c.json(await stub(c).bulkDelete(type, input.ids, actor(c)));
+    return c.json(await stub(c).bulkDelete(type, input.ids, actor(c), viewer(c)));
   }
   if (input.action === "tag") {
-    return c.json(await stub(c).bulkTag(type, input.ids, input.tag_id, input.mode, actor(c)));
+    return c.json(await stub(c).bulkTag(type, input.ids, input.tag_id, input.mode, actor(c), viewer(c)));
   }
-  return c.json(await stub(c).bulkUpdate(type, input.ids, input.patch as Record<string, unknown>, actor(c)));
+  return c.json(await stub(c).bulkUpdate(type, input.ids, input.patch as Record<string, unknown>, actor(c), viewer(c)));
 });
 
 // ------------------------------------------------------------------ email templates & AI follow-up draft
@@ -132,7 +136,9 @@ workspaceExtras.post("/people/:id/draft-followup", async (c) => {
   const rl = await c.env.RL_AI.limit({ key: `user:${c.get("user").id}` });
   if (!rl.success) throw new AppError("rate_limited", "Too many AI requests. Try again in a minute.");
   const { goal } = parse(z.object({ goal: z.string().trim().max(300).optional() }), await jsonBody(c, 2_000));
-  const ctx = (await stub(c).summaryContext("people", idParam(c, "id", "Person"))) as unknown as { context: string };
+  const pid = idParam(c, "id", "Person");
+  await stub(c).get("people", pid, viewer(c));
+  const ctx = (await stub(c).summaryContext("people", pid)) as unknown as { context: string };
   const user = c.get("user");
   const draft = await draftFollowUp(c.env, ctx.context, user.name ?? user.email, goal);
   return c.json(draft);
@@ -143,13 +149,13 @@ workspaceExtras.post("/people/:id/draft-followup", async (c) => {
 workspaceExtras.post("/deals/:id/contacts", async (c) => {
   requireRole(c, "member");
   const input = parse(dealContactInput, await jsonBody(c, 5_000));
-  const contacts = await stub(c).addDealContact(idParam(c, "id", "Deal"), input.person_id, input.role, actor(c));
+  const contacts = await stub(c).addDealContact(idParam(c, "id", "Deal"), input.person_id, input.role, actor(c), viewer(c));
   return c.json({ items: contacts }, 201);
 });
 
 workspaceExtras.delete("/deals/:id/contacts/:pid", async (c) => {
   requireRole(c, "member");
-  await stub(c).removeDealContact(idParam(c, "id", "Deal"), idParam(c, "pid", "Person"), actor(c));
+  await stub(c).removeDealContact(idParam(c, "id", "Deal"), idParam(c, "pid", "Person"), actor(c), viewer(c));
   return c.body(null, 204);
 });
 
@@ -161,7 +167,7 @@ workspaceExtras.get("/attachments/usage", async (c) => {
 
 workspaceExtras.get("/:type{people|companies|deals|records}/:id/attachments", async (c) => {
   const type = c.req.param("type") as "people" | "companies" | "deals" | "records";
-  return c.json({ items: await stub(c).listAttachments(type, idParam(c)) });
+  return c.json({ items: await stub(c).listAttachments(type, idParam(c), viewer(c)) });
 });
 
 workspaceExtras.post("/:type{people|companies|deals|records}/:id/attachments", async (c) => {
@@ -172,6 +178,8 @@ workspaceExtras.post("/:type{people|companies|deals|records}/:id/attachments", a
   }
   const type = c.req.param("type") as "people" | "companies" | "deals" | "records";
   const recordId = idParam(c);
+  // Check record visibility before accepting/storing bytes in R2.
+  await stub(c).get(type, recordId, viewer(c));
   let form: FormData;
   try {
     form = await c.req.formData();
@@ -194,6 +202,7 @@ workspaceExtras.post("/:type{people|companies|deals|records}/:id/attachments", a
     const created = await stub(c).addAttachment(
       { id: attId, object_type: type, object_id: recordId, filename: safeName, content_type: contentType, size_bytes: bytes.byteLength, r2_key: r2Key },
       actor(c),
+      viewer(c),
     );
     return c.json(created, 201);
   } catch (err) {
@@ -203,7 +212,7 @@ workspaceExtras.post("/:type{people|companies|deals|records}/:id/attachments", a
 });
 
 workspaceExtras.get("/attachments/:aid", async (c) => {
-  const att = await stub(c).getAttachment(idParam(c, "aid", "Attachment"));
+  const att = await stub(c).getAttachment(idParam(c, "aid", "Attachment"), viewer(c));
   if (!att) throw new AppError("not_found", "Attachment not found");
   const obj = await c.env.FILES.get(att.r2_key);
   if (!obj) throw new AppError("not_found", "File not found");
@@ -220,7 +229,7 @@ workspaceExtras.get("/attachments/:aid", async (c) => {
 
 workspaceExtras.delete("/attachments/:aid", async (c) => {
   requireRole(c, "member");
-  const key = await stub(c).deleteAttachment(idParam(c, "aid", "Attachment"), actor(c));
+  const key = await stub(c).deleteAttachment(idParam(c, "aid", "Attachment"), actor(c), viewer(c));
   if (key) await c.env.FILES.delete(key).catch(() => {});
   return c.body(null, 204);
 });
@@ -370,8 +379,9 @@ workspaceExtras.get("/export/:file", async (c) => {
       let cursor: string | undefined;
       let exported = 0;
       const MAX_ROWS = 10_000;
+      const v = viewer(c);
       while (exported < MAX_ROWS) {
-        const page = (await doStub.list(type, { ...q, limit: 200, cursor })) as unknown as {
+        const page = (await doStub.list(type, { ...q, limit: 200, cursor }, v)) as unknown as {
           items: Record<string, unknown>[];
           next_cursor: string | null;
         };
@@ -569,7 +579,7 @@ workspaceExtras.put("/:type{people|companies|deals}/:id/tags", async (c) => {
   requireRole(c, "member");
   const type = c.req.param("type") as "people" | "companies" | "deals";
   const { tag_ids } = parse(recordTagsInput, await jsonBody(c, 10_000));
-  const tags = await stub(c).setRecordTags(type, idParam(c), tag_ids, actor(c));
+  const tags = await stub(c).setRecordTags(type, idParam(c), tag_ids, actor(c), viewer(c));
   return c.json({ items: tags });
 });
 
@@ -722,13 +732,13 @@ workspaceExtras.put("/stages/:id/playbook", async (c) => {
 });
 
 workspaceExtras.get("/deals/:id/playbook", async (c) => {
-  return c.json(await stub(c).getDealPlaybook(idParam(c, "id", "Deal")));
+  return c.json(await stub(c).getDealPlaybook(idParam(c, "id", "Deal"), viewer(c)));
 });
 
 workspaceExtras.post("/deals/:id/playbook/toggle", async (c) => {
   requireRole(c, "member");
   const input = parse(dealChecklistToggleInput, await jsonBody(c, 5_000));
-  return c.json(await stub(c).toggleDealChecklistItem(idParam(c, "id", "Deal"), input.stage_id, input.item_id, input.checked, actor(c)));
+  return c.json(await stub(c).toggleDealChecklistItem(idParam(c, "id", "Deal"), input.stage_id, input.item_id, input.checked, actor(c), viewer(c)));
 });
 
 // ------------------------------------------------------------------ team leaderboard & rep performance

@@ -55,13 +55,14 @@ export const listQuery = (wid: string, type: string, params: Record<string, stri
 
 /** The board shows at most this many deals (most recently updated first). */
 export const BOARD_LIMIT = 200;
-export const boardQuery = (wid: string, pipelineId: string, q: string, ownerId = "", tagId = "") => {
+export const boardQuery = (wid: string, pipelineId: string, q: string, ownerId = "", tagId = "", staleDays?: number) => {
   const qs = new URLSearchParams({ pipeline_id: pipelineId, limit: String(BOARD_LIMIT), sort: "updated_desc" });
   if (q) qs.set("q", q);
   if (ownerId) qs.set("owner_id", ownerId);
   if (tagId) qs.set("tag_id", tagId);
+  if (staleDays) qs.set("stale_days", String(staleDays));
   return queryOptions({
-    queryKey: ["w", wid, "deals", "board", pipelineId, q, ownerId, tagId],
+    queryKey: ["w", wid, "deals", "board", pipelineId, q, ownerId, tagId, staleDays ?? 0],
     queryFn: ({ signal }) => api<Page<Rec>>(`/w/${wid}/deals?${qs.toString()}`, { signal }),
   });
 };

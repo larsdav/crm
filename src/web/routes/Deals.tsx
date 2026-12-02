@@ -62,7 +62,8 @@ export function DealsPage() {
   const [q, dq, setQ] = useDebouncedState();
   const [ownerId, setOwnerId] = useState("");
   const [tagId, setTagId] = useState("");
-  const hasFilters = Boolean(ownerId || tagId);
+  const [staleOnly, setStaleOnly] = useState(false);
+  const hasFilters = Boolean(ownerId || tagId || staleOnly);
 
   return (
     <div className="flex h-full flex-col">
@@ -83,6 +84,7 @@ export function DealsPage() {
         )}
         <Select aria-label="Owner" className="w-36" value={ownerId} onChange={(e) => setOwnerId(e.target.value)}>
           <option value="">All owners</option>
+          <option value="unassigned">Unassigned</option>
           {members.data?.members.map((m) => (
             <option key={m.id} value={m.id}>
               {m.id === userId ? "Me" : (m.name ?? m.email)}
@@ -99,6 +101,17 @@ export function DealsPage() {
             ))}
           </Select>
         )}
+        <button
+          type="button"
+          aria-pressed={staleOnly}
+          onClick={() => setStaleOnly((s) => !s)}
+          className={cx(
+            "h-9 rounded-md border px-2.5 text-xs font-medium transition-colors",
+            staleOnly ? "border-accent bg-accent-soft text-accent" : "border-border bg-bg text-muted hover:text-fg",
+          )}
+        >
+          Quiet 14d+
+        </button>
         {hasFilters && (
           <Button
             size="sm"
@@ -106,6 +119,7 @@ export function DealsPage() {
             onClick={() => {
               setOwnerId("");
               setTagId("");
+              setStaleOnly(false);
             }}
           >
             Clear
@@ -136,9 +150,9 @@ export function DealsPage() {
         ) : !pipeline ? (
           search.view === "board" ? <BoardSkeleton /> : <Skeleton className="m-4 h-64" />
         ) : search.view === "board" ? (
-          <Board wid={wid} pipelineId={pipeline.id} stages={pipeline.stages} q={dq} ownerId={ownerId} tagId={tagId} />
+          <Board wid={wid} pipelineId={pipeline.id} stages={pipeline.stages} q={dq} ownerId={ownerId} tagId={tagId} staleOnly={staleOnly} />
         ) : (
-          <DealsTable wid={wid} pipelineId={pipeline.id} q={dq} ownerId={ownerId} tagId={tagId || undefined} onTagChange={(t) => setTagId(t ?? "")} />
+          <DealsTable wid={wid} pipelineId={pipeline.id} q={dq} ownerId={ownerId} tagId={tagId || undefined} staleOnly={staleOnly} onTagChange={(t) => setTagId(t ?? "")} />
         )}
       </div>
     </div>
@@ -159,6 +173,7 @@ function DealsTable({
   q,
   ownerId,
   tagId,
+  staleOnly,
   onTagChange,
 }: {
   wid: string;
@@ -166,6 +181,7 @@ function DealsTable({
   q: string;
   ownerId: string;
   tagId: string | undefined;
+  staleOnly: boolean;
   onTagChange: (tagId: string | undefined) => void;
 }) {
   const { canEdit } = useWorkspace();
@@ -219,6 +235,7 @@ function DealsTable({
     if (sort) qs.set("sort", sort);
     if (ownerId) qs.set("owner_id", ownerId);
     if (tagId) qs.set("tag_id", tagId);
+    if (staleOnly) qs.set("stale_days", "14");
     if (filters.length) qs.set("filters", JSON.stringify(filters));
     window.location.assign(`/api/w/${wid}/export/deals.csv?${qs.toString()}`);
   };
@@ -274,6 +291,7 @@ function DealsTable({
             sort,
             owner_id: ownerId || undefined,
             tag_id: tagId,
+            stale_days: staleOnly ? "14" : undefined,
             filters: filters.length ? JSON.stringify(filters) : undefined,
           }}
           columns={columns}
@@ -283,7 +301,7 @@ function DealsTable({
           onToggleAll={toggleAll}
           onRows={onRows}
           linkTo={(r) => ({ type: "deals", id: r.id })}
-          empty={<EmptyState title={q || ownerId || tagId || filters.length ? "No matches" : "No deals in this pipeline"} />}
+          empty={<EmptyState title={q || ownerId || tagId || staleOnly || filters.length ? "No matches" : "No deals in this pipeline"} />}
         />
       </div>
     </div>
@@ -326,6 +344,7 @@ function Board({
   q,
   ownerId,
   tagId,
+  staleOnly,
 }: {
   wid: string;
   pipelineId: string;
@@ -333,11 +352,12 @@ function Board({
   q: string;
   ownerId: string;
   tagId: string;
+  staleOnly: boolean;
 }) {
   const qc = useQueryClient();
   const toast = useToast();
   const { canEdit } = useWorkspace();
-  const board = boardQuery(wid, pipelineId, q, ownerId, tagId);
+  const board = boardQuery(wid, pipelineId, q, ownerId, tagId, staleOnly ? 14 : undefined);
   const key = board.queryKey;
   const deals = useQuery({ ...board, placeholderData: (p) => p });
   const sensors = useSensors(
@@ -379,7 +399,7 @@ function Board({
       if (ctx?.prev) patchDeal(deal.id, ctx.prev);
       toast({ message: err.message, tone: "error" });
     },
-    onSettled: () => invalidateRecords(qc, wid),
+    onSettled: () => invalidateRecords(qc, wid, "deals"),
   });
 
   // React Query shares unchanged data between refetches by array position, so when a move

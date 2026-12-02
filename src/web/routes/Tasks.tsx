@@ -45,16 +45,23 @@ export function snoozeDueAt(currentDue: number | null | undefined, days = 1): nu
 
 export function TasksPage() {
   const { wid, openCreate, canEdit, userId } = useWorkspace();
+  const qc = useQueryClient();
+  const toast = useToast();
+  const confirm = useConfirm();
   const search = useSearch({ from: "/w/$wid/tasks" });
   const [status, setStatus] = useState<"open" | "done">(search.status ?? "open");
   const [owner, setOwner] = useState<string>(search.owner !== undefined ? search.owner : search.task ? "" : userId);
   const [highlightedId, setHighlightedId] = useState<string | null>(search.task ?? null);
+  const [selected, setSelected] = useState<Set<string>>(() => new Set());
   useEffect(() => {
     if (search.status) setStatus(search.status);
     if (search.owner !== undefined) setOwner(search.owner);
     else if (search.task) setOwner("");
     if (search.task) setHighlightedId(search.task);
   }, [search.status, search.owner, search.task]);
+  useEffect(() => {
+    setSelected(new Set());
+  }, [status, owner]);
   const members = useMembers(wid);
   const tasks = useInfiniteQuery({
     ...tasksQuery(wid, status, owner),
@@ -62,6 +69,36 @@ export function TasksPage() {
     placeholderData: keepPreviousData,
   });
   const rows = tasks.data?.pages.flatMap((p) => p.items) ?? [];
+  const now = Date.now();
+  const overdueIds = status === "open" ? rows.filter((r) => !r.done_at && typeof r.due_at === "number" && r.due_at < now).map((r) => r.id) : [];
+
+  const bulkMut = useMutation({
+    mutationFn: (body: { action: "update" | "delete"; ids: string[]; patch?: Record<string, unknown> }) =>
+      api<{ updated?: number; deleted?: number }>(`/w/${wid}/bulk/tasks`, { body }),
+    onSuccess: (_res, vars) => {
+      setSelected(new Set());
+      invalidateRecords(qc, wid, "tasks");
+      const n = vars.ids.length;
+      if (vars.action === "delete") toast({ message: `Deleted ${n} task${n === 1 ? "" : "s"}`, tone: "info" });
+      else if (vars.patch?.done === true) toast({ message: `Marked ${n} task${n === 1 ? "" : "s"} done`, tone: "info" });
+      else if (vars.patch?.done === false) toast({ message: `Reopened ${n} task${n === 1 ? "" : "s"}`, tone: "info" });
+      else if (vars.patch?.due_at) toast({ message: `Rescheduled ${n} task${n === 1 ? "" : "s"} to tomorrow`, tone: "info" });
+      else toast({ message: `Updated ${n} task${n === 1 ? "" : "s"}`, tone: "info" });
+    },
+    onError: (e) => toast({ message: e.message, tone: "error" }),
+  });
+
+  const toggleSelect = (id: string) => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+  const allSelected = rows.length > 0 && selected.size === rows.length;
+  const toggleSelectAll = () => setSelected(allSelected ? new Set() : new Set(rows.map((r) => r.id)));
+  const selectedIds = [...selected];
 
   return (
     <div className="mx-auto max-w-4xl p-4 md:p-8">
@@ -73,18 +110,108 @@ export function TasksPage() {
         </Select>
         <Select aria-label="Assignee" className="w-44" value={owner} onChange={(e) => setOwner(e.target.value)}>
           <option value="">Everyone</option>
+          <option value="unassigned">Unassigned</option>
           {members.data?.members.map((m) => (
             <option key={m.id} value={m.id}>
               {m.id === userId ? "Me" : (m.name ?? m.email)}
             </option>
           ))}
         </Select>
+        {canEdit && overdueIds.length > 0 && (
+          <Button
+            size="sm"
+            loading={bulkMut.isPending}
+            onClick={() => bulkMut.mutate({ action: "update", ids: overdueIds.slice(0, 200), patch: { due_at: morningInDays(1) } })}
+            title="Move all overdue tasks to tomorrow at 9:00 AM"
+          >
+            Snooze overdue ({overdueIds.length})
+          </Button>
+        )}
         {canEdit && (
           <Button variant="primary" className="ml-auto" onClick={() => openCreate("tasks", { assignee_id: userId })}>
             New task
           </Button>
         )}
       </header>
+      {canEdit && rows.length > 0 && (
+        <div className="mb-2 flex flex-wrap items-center gap-2 rounded-md border border-border bg-surface px-3 py-2 text-xs">
+          <label className="flex items-center gap-2 text-muted">
+            <input
+              type="checkbox"
+              className="size-4 accent-[var(--color-accent)]"
+              checked={allSelected}
+              onChange={toggleSelectAll}
+              aria-label="Select all loaded tasks"
+            />
+            {selected.size > 0 ? `${selected.size} selected` : "Select tasks"}
+          </label>
+          {selected.size > 0 && (
+            <>
+              <Button
+                size="sm"
+                loading={bulkMut.isPending}
+                onClick={() => bulkMut.mutate({ action: "update", ids: selectedIds.slice(0, 200), patch: { done: status === "open" } })}
+              >
+                {status === "open" ? "Mark done" : "Reopen"}
+              </Button>
+              {status === "open" && (
+                <Button
+                  size="sm"
+                  loading={bulkMut.isPending}
+                  onClick={() => bulkMut.mutate({ action: "update", ids: selectedIds.slice(0, 200), patch: { due_at: morningInDays(1) } })}
+                >
+                  Snooze +1d
+                </Button>
+              )}
+              <Select
+                aria-label="Bulk reassign tasks"
+                className="h-8 w-40 text-xs"
+                value=""
+                disabled={bulkMut.isPending}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  if (!v) return;
+                  bulkMut.mutate({
+                    action: "update",
+                    ids: selectedIds.slice(0, 200),
+                    patch: { assignee_id: v === "__clear" ? null : v },
+                  });
+                }}
+              >
+                <option value="">Reassign…</option>
+                <option value="__clear">Unassign</option>
+                {members.data?.members.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.name ?? m.email}
+                  </option>
+                ))}
+              </Select>
+              <Button
+                size="sm"
+                variant="danger"
+                loading={bulkMut.isPending}
+                onClick={async () => {
+                  if (
+                    await confirm({
+                      title: `Delete ${selected.size} task${selected.size === 1 ? "" : "s"}?`,
+                      body: "You can restore deleted tasks from Settings → Data → Trash.",
+                      action: "Delete",
+                      danger: true,
+                    })
+                  ) {
+                    bulkMut.mutate({ action: "delete", ids: selectedIds.slice(0, 200) });
+                  }
+                }}
+              >
+                Delete
+              </Button>
+              <button type="button" className="ml-auto text-muted hover:text-fg" onClick={() => setSelected(new Set())}>
+                Clear
+              </button>
+            </>
+          )}
+        </div>
+      )}
       {tasks.isLoading ? (
         // Same bordered list and row height as the loaded tasks.
         <div aria-hidden data-skeleton className="divide-y divide-border rounded-[var(--radius-card)] border border-border">
@@ -106,10 +233,17 @@ export function TasksPage() {
           title={status === "open" ? "No open tasks" : "Nothing completed yet"}
           action={canEdit && status === "open" ? <Button onClick={() => openCreate("tasks", { assignee_id: userId })}>Add a task</Button> : undefined}
         >
-          {owner && "Showing one person's tasks. Choose Everyone to see the whole team's."}
+          {owner && "Showing a filtered assignee. Choose Everyone to see the whole team's tasks."}
         </EmptyState>
       ) : (
-        <VirtualTaskList rows={rows} wid={wid} stale={tasks.isPlaceholderData} highlightedId={highlightedId} />
+        <VirtualTaskList
+          rows={rows}
+          wid={wid}
+          stale={tasks.isPlaceholderData}
+          highlightedId={highlightedId}
+          selected={canEdit ? selected : undefined}
+          onToggleSelect={canEdit ? toggleSelect : undefined}
+        />
       )}
       {tasks.error && rows.length > 0 && <QueryError className="mt-3" error={tasks.error} retry={() => (tasks.isFetchNextPageError ? tasks.fetchNextPage() : tasks.refetch())} title="Couldn't load more tasks" />}
       {tasks.hasNextPage && !tasks.isPlaceholderData && (
@@ -125,7 +259,21 @@ export function TasksPage() {
  * The task list, virtualised: only rows in (or near) view are rendered. The page itself
  * scrolls (inside <main>), so rows are positioned relative to where the list starts.
  */
-function VirtualTaskList({ rows, wid, stale, highlightedId }: { rows: Rec[]; wid: string; stale: boolean; highlightedId: string | null }) {
+function VirtualTaskList({
+  rows,
+  wid,
+  stale,
+  highlightedId,
+  selected,
+  onToggleSelect,
+}: {
+  rows: Rec[];
+  wid: string;
+  stale: boolean;
+  highlightedId: string | null;
+  selected?: Set<string>;
+  onToggleSelect?: (id: string) => void;
+}) {
   const listRef = useRef<HTMLUListElement>(null);
   const scrolledRef = useRef<string | null>(null);
   const [offset, setOffset] = useState(0);
@@ -169,6 +317,8 @@ function VirtualTaskList({ rows, wid, stale, highlightedId }: { rows: Rec[]; wid
           task={rows[vi.index]}
           wid={wid}
           highlighted={rows[vi.index].id === highlightedId}
+          selected={selected?.has(rows[vi.index].id)}
+          onToggleSelect={onToggleSelect}
           rowRef={virtual.measureElement}
           index={vi.index}
           setSize={rows.length}
@@ -225,7 +375,7 @@ export function EditTaskDialog({
       });
     },
     onSuccess: () => {
-      invalidateRecords(qc, wid);
+      invalidateRecords(qc, wid, "tasks");
       toast({ message: "Task updated", tone: "info" });
       onClose();
     },
@@ -235,7 +385,7 @@ export function EditTaskDialog({
   const remove = useMutation({
     mutationFn: () => api(`/w/${wid}/tasks/${task.id}`, { method: "DELETE" }),
     onSuccess: () => {
-      invalidateRecords(qc, wid);
+      invalidateRecords(qc, wid, "tasks");
       onClose();
       toast({
         message: "Task deleted",
@@ -245,7 +395,7 @@ export function EditTaskDialog({
           onClick: async () => {
             try {
               await api(`/w/${wid}/tasks/${task.id}/restore`, { method: "POST" });
-              invalidateRecords(qc, wid);
+              invalidateRecords(qc, wid, "tasks");
             } catch (e) {
               toast({ message: e instanceof Error ? e.message : "Couldn't restore task", tone: "error" });
             }
@@ -367,6 +517,8 @@ export function TaskRow({
   wid,
   currentRecord,
   highlighted,
+  selected,
+  onToggleSelect,
   rowRef,
   index,
   setSize,
@@ -377,6 +529,8 @@ export function TaskRow({
   /** Set when rendered on a record page so tasks link to Tasks instead of back to the same record. */
   currentRecord?: { type: string; id: string };
   highlighted?: boolean;
+  selected?: boolean;
+  onToggleSelect?: (id: string) => void;
   /** Set when the row is part of a virtualised list. */
   rowRef?: Ref<HTMLLIElement>;
   index?: number;
@@ -390,7 +544,7 @@ export function TaskRow({
   const toggle = useMutation({
     mutationFn: (done: boolean) => api(`/w/${wid}/tasks/${task.id}`, { method: "PATCH", body: { done } }),
     onSuccess: (_d, done) => {
-      invalidateRecords(qc, wid);
+      invalidateRecords(qc, wid, "tasks");
       if (done) {
         toast({
           message: task.recurrence ? "Task completed — next occurrence scheduled" : "Task completed",
@@ -404,7 +558,7 @@ export function TaskRow({
   const snooze = useMutation({
     mutationFn: () => api(`/w/${wid}/tasks/${task.id}`, { method: "PATCH", body: { due_at: snoozeDueAt(task.due_at as number | null | undefined, 1) } }),
     onSuccess: () => {
-      invalidateRecords(qc, wid);
+      invalidateRecords(qc, wid, "tasks");
       toast({ message: "Snoozed by 1 day", tone: "info" });
     },
     onError: (e) => toast({ message: e.message, tone: "error" }),
@@ -428,16 +582,32 @@ export function TaskRow({
         "flex min-w-0 items-start gap-3 px-4 py-3 text-sm transition-colors",
         index !== undefined && index > 0 && "border-t border-border",
         highlighted && "bg-accent-soft/60 ring-1 ring-inset ring-accent/40",
+        selected && !highlighted && "bg-accent-soft/25",
       )}
     >
-      <input
-        type="checkbox"
-        className="mt-0.5 size-4 accent-[var(--color-accent)]"
+      {onToggleSelect && (
+        <input
+          type="checkbox"
+          className="mt-0.5 size-4 accent-[var(--color-accent)]"
+          aria-label={`Select "${task.title}"`}
+          checked={Boolean(selected)}
+          onChange={() => onToggleSelect(task.id)}
+        />
+      )}
+      <button
+        type="button"
+        role="checkbox"
+        aria-checked={done}
         aria-label={`Mark "${task.title}" ${done ? "not done" : "done"}`}
-        checked={done}
         disabled={!canEdit || toggle.isPending}
-        onChange={(e) => toggle.mutate(e.target.checked)}
-      />
+        onClick={() => toggle.mutate(!done)}
+        className={cx(
+          "mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-full border text-[10px] transition-colors",
+          done ? "border-accent bg-accent text-white" : "border-border bg-bg text-transparent hover:border-accent",
+        )}
+      >
+        ✓
+      </button>
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-center gap-2">
           <p className={cx("truncate", done && "text-muted line-through")}>{String(task.title)}</p>

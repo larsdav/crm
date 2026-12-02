@@ -8,7 +8,7 @@ import { clearOfflineData, useOnline } from "../lib/offline";
 import { LoadingOrOffline } from "../routes/Home";
 import { LegalLinks } from "./LegalFooter";
 import { NotificationsBell } from "./NotificationsBell";
-import { CreateDialog, type CreateType } from "./RecordForms";
+import type { CreateType } from "./RecordForms";
 import { Button, cx, FullPageSpinner, QueryError, useToast } from "./ui";
 
 const DESKTOP = "(min-width: 768px)";
@@ -25,6 +25,7 @@ function useIsDesktop() {
 }
 
 const CommandPalette = lazy(() => import("./CommandPalette").then((m) => ({ default: m.CommandPalette })));
+const CreateDialog = lazy(() => import("./RecordForms").then((m) => ({ default: m.CreateDialog })));
 
 interface WorkspaceCtx {
   wid: string;
@@ -307,8 +308,11 @@ export function Shell() {
             </div>
           </header>
           {!online && (
-            <div role="status" className="border-b border-border bg-surface-2 px-4 py-2 text-sm">
-              You're offline. Showing data saved on this device; changes will be sent when you reconnect (keep this tab open).
+            <div role="status" className="flex items-center gap-2 border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-950 dark:text-amber-200">
+              <span className="inline-block h-2 w-2 shrink-0 rounded-full bg-amber-500" aria-hidden />
+              <span>
+                You're offline — browsing saved data on this device. Note drafts are saved locally and queued changes will sync when you reconnect.
+              </span>
             </div>
           )}
           {sampleQ.data?.has_sample_data && !bannerDismissed && (
@@ -336,16 +340,18 @@ export function Shell() {
         </div>
       </div>
 
-      {ctx.canEdit && (
-        <CreateDialog
-          wid={wid}
-          state={create}
-          onClose={() => setCreate(null)}
-          onCreated={(type, id) => {
-            setCreate(null);
-            if (type !== "tasks") navigate({ to: "/w/$wid/$type/$id", params: { wid, type, id } });
-          }}
-        />
+      {ctx.canEdit && create && (
+        <Suspense fallback={null}>
+          <CreateDialog
+            wid={wid}
+            state={create}
+            onClose={() => setCreate(null)}
+            onCreated={(type, id) => {
+              setCreate(null);
+              if (type !== "tasks") navigate({ to: "/w/$wid/$type/$id", params: { wid, type, id } });
+            }}
+          />
+        </Suspense>
       )}
       {palette && (
         <Suspense fallback={null}>
