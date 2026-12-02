@@ -77,6 +77,12 @@ export function formatReportDigestEmail(
 }
 
 /** Deliver one scheduled report immediately (used by cron and manual Send Now). */
+/** Lower-cased emails of everyone in the workspace (scheduled reports only go to them). */
+export async function memberEmails(env: Env, workspaceId: string): Promise<Set<string>> {
+  const rows = (await env.DB.prepare(`SELECT lower(u.email) AS email FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.workspace_id = ?`).bind(workspaceId).all<{ email: string }>()).results;
+  return new Set(rows.map((r) => r.email));
+}
+
 export async function deliverReportSchedule(
   env: Env,
   wid: string,
@@ -85,12 +91,19 @@ export async function deliverReportSchedule(
   now = Date.now(),
 ): Promise<number> {
   const stub = workspaceStub(env, wid);
-  const result = (await stub.runReport(schedule.report_spec, schedule.created_by ?? "", now)) as unknown as ReportRunSummary;
+  // The report runs as the person who scheduled it, with their visibility (owner-only workspaces).
+  const role = schedule.created_by
+    ? (await env.DB.prepare(`SELECT role FROM memberships WHERE workspace_id = ? AND user_id = ?`).bind(wid, schedule.created_by).first<{ role: string }>())?.role
+    : undefined;
+  if (!role) return 0; // its creator has left the workspace
+  const viewer = { userId: schedule.created_by!, isAdmin: role === "owner" || role === "admin" };
+  const result = (await stub.runReport(schedule.report_spec, schedule.created_by!, now, viewer)) as unknown as ReportRunSummary;
   const reportUrl = `${env.APP_URL}/w/${wid}/reports?report=${schedule.report_id}`;
   const { subject, text } = formatReportDigestEmail(wsName, schedule.name, schedule.report_name, result, reportUrl);
 
+  const members = await memberEmails(env, wid);
   let sent = 0;
-  for (const to of schedule.recipients) {
+  for (const to of schedule.recipients.filter((r) => members.has(r.trim().toLowerCase()))) {
     if (!(await stub.reserveDaily("email", undefined, now))) break;
     await env.EMAIL.send({
       from: { email: env.MAIL_FROM, name: `${wsName} via Clearline` },
@@ -120,22 +133,4 @@ export async function runWorkspaceReportSchedules(env: Env, wid: string, now = D
     }
   }
   return totalSent;
-}
-
-/** Hourly cron runner across workspaces for scheduled report emails. */
-export async function runScheduledReports(env: Env, now = Date.now()): Promise<number> {
-  let after = "";
-  let total = 0;
-  for (;;) {
-    const { results } = await env.DB.prepare(`SELECT id FROM workspaces WHERE id > ? ORDER BY id LIMIT 100`).bind(after).all<{ id: string }>();
-    if (!results.length) return total;
-    for (const w of results) {
-      try {
-        total += await runWorkspaceReportSchedules(env, w.id, now);
-      } catch (err) {
-        console.error(JSON.stringify({ level: "error", where: "report-scheduler", workspace: w.id, error: String(err) }));
-      }
-    }
-    after = results[results.length - 1].id;
-  }
 }

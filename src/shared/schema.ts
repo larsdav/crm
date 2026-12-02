@@ -94,8 +94,8 @@ export const dealInput = z.object({
   custom: customValuesSchema,
 });
 
-export const TASK_RECURRENCES = ["daily", "weekly", "biweekly", "monthly"] as const;
-export type TaskRecurrence = (typeof TASK_RECURRENCES)[number];
+import { TASK_RECURRENCES } from "./task-recurrence";
+export { TASK_RECURRENCES, type TaskRecurrence } from "./task-recurrence";
 
 export const taskInput = z.object({
   title: trimmed(300).min(1, "Title is required"),

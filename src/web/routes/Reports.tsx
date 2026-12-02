@@ -105,6 +105,7 @@ export function ReportsPage() {
     enabled: !!findObject(catalog, runSpec) && !waitingForSaved && runKey === specKey,
     placeholderData: keepPreviousData,
     retry: false,
+    refetchOnWindowFocus: false, // refreshed by live updates when data changes
   });
   const updating = result.isFetching || runKey !== specKey;
 

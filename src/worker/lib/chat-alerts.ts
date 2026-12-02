@@ -9,8 +9,16 @@ export interface ChatAlertPayload {
   url?: string;
 }
 
+/**
+ * Slack mrkdwn treats <...> as links and mentions: a lead named "<!channel>"
+ * would ping everyone, and "<https://evil|Invoice>" would show a disguised
+ * link. Values from forms and records are escaped; our own *bold* still works.
+ */
+const slackEscape = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
 export function buildChatAlertBody(provider: "slack" | "teams", payload: ChatAlertPayload): Record<string, unknown> {
   if (provider === "slack") {
+    payload = { ...payload, summary: slackEscape(payload.summary), fields: payload.fields?.map((f) => ({ label: slackEscape(f.label), value: slackEscape(f.value) })) };
     const blocks: Record<string, unknown>[] = [
       {
         type: "header",
@@ -80,6 +88,8 @@ export async function postChatAlert(provider: "slack" | "teams", url: string, pa
       headers: { "content-type": "application/json", "user-agent": "Clearline-Alerts/1.0" },
       body: JSON.stringify(buildChatAlertBody(provider, payload)),
       signal: controller.signal,
+      // The URL was checked above; a redirect could point anywhere, so none are followed.
+      redirect: "manual",
     });
     return res.status;
   } catch {

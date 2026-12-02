@@ -23,13 +23,22 @@ import { date, initials, money, personName, recordTitle, relative, TYPE_LABEL } 
 import { invalidateConfig, invalidateRecords, useFields, useMembers, useObjects, usePipelines } from "../lib/hooks";
 import { type FullRecord, recordQuery } from "../lib/queries";
 import { DealQuotes } from "./DealQuotes";
-import { StageBadge } from "./Deals";
-import { TaskRow } from "./Tasks";
+import { StageBadge } from "../components/StageBadge";
+import { TaskRow } from "../components/TaskRow";
 
 type Full = FullRecord;
 const LINK_DEFAULT = { people: "person_id", companies: "company_id", deals: "deal_id" } as const;
 
+/**
+ * Keyed by record: the router reuses the component when only the id changes, which carried one
+ * record's state (an AI summary, a search box, a timeline filter, an open picker) onto the next.
+ */
 export function RecordPage() {
+  const { type, id } = useParams({ from: "/w/$wid/$type/$id" });
+  return <RecordPageBody key={`${type}:${id}`} />;
+}
+
+function RecordPageBody() {
   const { wid, type: rawType, id } = useParams({ from: "/w/$wid/$type/$id" });
   const type = (["people", "companies", "deals", "records"].includes(rawType) ? rawType : null) as RecordType | null;
   const { canEdit, openCreate, isAdmin } = useWorkspace();

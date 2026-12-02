@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { neutralizeFormula } from "../../shared/csv-safe";
 import { z } from "zod";
 import {
   bookingLinkInput,
@@ -31,12 +32,13 @@ import {
 import { listQuery, type ObjectType } from "../../shared/schema";
 import { aiEnabled, draftFollowUp } from "../ai";
 import { postChatAlert } from "../lib/chat-alerts";
-import { type AppEnv, type Ctx, hasRole, jsonBody, parse, requireRole, workspaceStub } from "../lib/context";
+import { type AppEnv, type Ctx, hasRole, jsonBody, parse, requireRole, workspaceStub, viewerOf } from "../lib/context";
 import { prepareTrackedEmail } from "../lib/email-tracking";
 import { AppError } from "../lib/errors";
-import { replyAddress } from "../lib/mail";
+import { replyAddress, withUnsubscribe } from "../lib/mail";
+import { requireEmailBudget } from "../lib/usage";
 import { isSafeOutboundUrl } from "../lib/net";
-import { deliverReportSchedule, type ReportScheduleRow } from "../lib/report-scheduler";
+import { deliverReportSchedule, memberEmails, type ReportScheduleRow } from "../lib/report-scheduler";
 import { ulid } from "../lib/util";
 
 /**
@@ -138,7 +140,7 @@ workspaceExtras.post("/people/:id/draft-followup", async (c) => {
   const { goal } = parse(z.object({ goal: z.string().trim().max(300).optional() }), await jsonBody(c, 2_000));
   const pid = idParam(c, "id", "Person");
   await stub(c).get("people", pid, viewer(c));
-  const ctx = (await stub(c).summaryContext("people", pid)) as unknown as { context: string };
+  const ctx = (await stub(c).summaryContext("people", pid, viewerOf(c))) as unknown as { context: string };
   const user = c.get("user");
   const draft = await draftFollowUp(c.env, ctx.context, user.name ?? user.email, goal);
   return c.json(draft);
@@ -441,11 +443,14 @@ workspaceExtras.delete("/sequences/:id", async (c) => {
 workspaceExtras.post("/sequences/:id/enroll", async (c) => {
   requireRole(c, "member");
   const { person_id } = parse(sequenceEnrollInput, await jsonBody(c, 5_000));
+  await stub(c).assertVisible("people", person_id, viewerOf(c));
   return c.json(await stub(c).enrollInSequence(idParam(c, "id", "Sequence"), person_id, actor(c)), 201);
 });
 
 workspaceExtras.get("/people/:id/enrollments", async (c) => {
-  return c.json({ items: await stub(c).listPersonEnrollments(idParam(c, "id", "Person")) });
+  const pid = idParam(c, "id", "Person");
+  await stub(c).assertVisible("people", pid, viewerOf(c));
+  return c.json({ items: await stub(c).listPersonEnrollments(pid) });
 });
 
 workspaceExtras.patch("/sequences/enrollments/:id", async (c) => {
@@ -456,16 +461,19 @@ workspaceExtras.patch("/sequences/enrollments/:id", async (c) => {
 
 workspaceExtras.post("/sequences/enrollments/:id/send-next", async (c) => {
   requireRole(c, "member");
-  if (c.get("apiKey")) throw new AppError("forbidden", "Sequence emails can only be sent from the app");
   const eid = idParam(c, "id", "Enrollment");
+  await requireEmailBudget(c);
   const doStub = stub(c);
   if (!(await doStub.reserveDaily("email"))) {
     throw new AppError("rate_limited", "Daily outbound email limit reached for this workspace.");
   }
-  const prep = (await doStub.prepareNextSequenceStep(eid)) as unknown as {
+  // Claim the step before sending: a double click or the hourly run can't send it twice.
+  const prep = (await doStub.claimNextSequenceStep(eid)) as unknown as {
     enrollment_id: string;
     sequence_name: string;
     step_index: number;
+    unsubscribe_token: string;
+    advanced: { current_step: number; status: string; next_run_at: number | null };
     total_steps: number;
     step: { delay_days: number; subject: string; body: string };
     person: { id: string; first_name: string; last_name: string | null; email: string; company_name: string | null };
@@ -480,7 +488,8 @@ workspaceExtras.post("/sequences/enrollments/:id/send-next", async (c) => {
     sender_name: user.name ?? user.email,
   };
   const subject = renderEmailTemplate(prep.step.subject, vars);
-  const body = renderEmailTemplate(prep.step.body, vars);
+  const unsub = withUnsubscribe(c.env, m.workspace_id, prep.unsubscribe_token, renderEmailTemplate(prep.step.body, vars));
+  const body = unsub.body;
   const emailCfg = await doStub.emailSettings();
   const track = emailCfg.track_opens || emailCfg.track_clicks;
   const prepared = track
@@ -499,36 +508,42 @@ workspaceExtras.post("/sequences/enrollments/:id/send-next", async (c) => {
       subject,
       text: body,
       ...(prepared ? { html: prepared.html } : {}),
+      headers: unsub.headers,
     });
     messageId = (sent as { messageId?: string } | void)?.messageId ?? null;
   } catch (err) {
     console.error("sequence email send failed", err);
+    await doStub.releaseSequenceStep(eid, prep.step_index, Date.now());
     throw new AppError("unavailable", "Could not send email right now. Please try again.");
   }
-  const activity = (await doStub.logOutboundEmail(
-    {
-      person_id: prep.person.id,
-      subject,
-      body,
-      message_id: messageId,
-      from: { email: user.email, name: user.name },
-      to: prep.person.email,
-      reply_to: typeof replyTo === "string" ? replyTo : replyTo.email,
-    },
-    actor(c),
-  )) as unknown as Record<string, unknown>;
-  if (prepared && typeof activity.id === "string") {
-    await doStub.createEmailTracking({
-      open_token: prepared.openToken,
-      activity_id: activity.id,
-      person_id: prep.person.id,
-      sender_id: user.id,
-      subject,
-      links: prepared.links.map((l) => ({ token: l.token, target_url: l.targetUrl })),
-    });
+  // The email is out; failing to record it is logged, not reported as a failed send.
+  try {
+    const activity = (await doStub.logOutboundEmail(
+      {
+        person_id: prep.person.id,
+        subject,
+        body,
+        message_id: messageId,
+        from: { email: user.email, name: user.name },
+        to: prep.person.email,
+        reply_to: typeof replyTo === "string" ? replyTo : replyTo.email,
+      },
+      actor(c),
+    )) as unknown as Record<string, unknown>;
+    if (prepared && typeof activity.id === "string") {
+      await doStub.createEmailTracking({
+        open_token: prepared.openToken,
+        activity_id: activity.id,
+        person_id: prep.person.id,
+        sender_id: user.id,
+        subject,
+        links: prepared.links.map((l) => ({ token: l.token, target_url: l.targetUrl })),
+      });
+    }
+  } catch (err) {
+    console.error(JSON.stringify({ level: "error", where: "sequence send-next log", enrollment: eid, error: String(err).slice(0, 300) }));
   }
-  const updated = await doStub.advanceEnrollmentStep(eid);
-  return c.json({ ok: true, subject, ...updated });
+  return c.json({ ok: true, subject, ...prep.advanced });
 });
 
 // ------------------------------------------------------------------ pipeline & stage editor
@@ -623,13 +638,17 @@ workspaceExtras.post("/booking-links", async (c) => {
 
 workspaceExtras.patch("/booking-links/:id", async (c) => {
   requireRole(c, "member");
+  const id = idParam(c, "id", "Booking link");
+  await requireOwnerOrAdmin(c, "booking_links", id);
   const patch = parse(bookingLinkPatch, await jsonBody(c, 20_000));
-  return c.json(await stub(c).updateBookingLink(idParam(c, "id", "Booking link"), patch));
+  return c.json(await stub(c).updateBookingLink(id, patch));
 });
 
 workspaceExtras.delete("/booking-links/:id", async (c) => {
   requireRole(c, "member");
-  await stub(c).deleteBookingLink(idParam(c, "id", "Booking link"));
+  const id = idParam(c, "id", "Booking link");
+  await requireOwnerOrAdmin(c, "booking_links", id);
+  await stub(c).deleteBookingLink(id);
   return c.body(null, 204);
 });
 
@@ -802,28 +821,36 @@ workspaceExtras.get("/report-schedules", async (c) => {
 workspaceExtras.post("/report-schedules", async (c) => {
   requireRole(c, "member");
   const input = parse(reportScheduleInput, await jsonBody(c, 20_000));
+  await requireMemberRecipients(c, input.recipients);
   return c.json(await stub(c).createReportSchedule(input, actor(c)), 201);
 });
 
 workspaceExtras.patch("/report-schedules/:id", async (c) => {
   requireRole(c, "member");
+  const id = idParam(c, "id", "Report schedule");
+  await requireOwnerOrAdmin(c, "report_schedules", id);
   const input = parse(reportSchedulePatch, await jsonBody(c, 20_000));
-  return c.json(await stub(c).updateReportSchedule(idParam(c, "id", "Report schedule"), input));
+  if (input.recipients) await requireMemberRecipients(c, input.recipients);
+  return c.json(await stub(c).updateReportSchedule(id, input));
 });
 
 workspaceExtras.delete("/report-schedules/:id", async (c) => {
   requireRole(c, "member");
-  await stub(c).deleteReportSchedule(idParam(c, "id", "Report schedule"));
+  const id = idParam(c, "id", "Report schedule");
+  await requireOwnerOrAdmin(c, "report_schedules", id);
+  await stub(c).deleteReportSchedule(id);
   return c.body(null, 204);
 });
 
 workspaceExtras.post("/report-schedules/:id/send-now", async (c) => {
   requireRole(c, "member");
   const id = idParam(c, "id", "Report schedule");
+  await requireOwnerOrAdmin(c, "report_schedules", id);
   const m = c.get("membership");
   const all = (await stub(c).listReportSchedules()) as unknown as ReportScheduleRow[];
   const sched = all.find((s) => s.id === id);
   if (!sched) throw new AppError("not_found", "Report schedule not found");
+  await requireEmailBudget(c, sched.recipients.length);
   const sent = await deliverReportSchedule(c.env, m.workspace_id, m.workspace_name, sched);
   return c.json({ ok: true, sent });
 });
@@ -842,10 +869,28 @@ workspaceExtras.put("/visibility-settings", async (c) => {
 
 // ------------------------------------------------------------------ helpers
 
+/** A rep's booking link goes out under their name, and a report schedule mails their choice of people: owner or admin only. */
+async function requireOwnerOrAdmin(c: Ctx, kind: "booking_links" | "report_schedules", id: string) {
+  const owner = await stub(c).ownerOf(kind, id);
+  if (owner === null) throw new AppError("not_found", kind === "booking_links" ? "Booking link not found" : "Report schedule not found");
+  if (owner !== c.get("user").id && !hasRole(c.get("membership").role, "admin")) {
+    throw new AppError("forbidden", "Only its owner or an admin can change this");
+  }
+}
+
+/**
+ * Scheduled reports go to people in the workspace only. Mailing workspace data
+ * to any address would make them a spam relay and a way to send data outside.
+ */
+async function requireMemberRecipients(c: Ctx, recipients: string[]) {
+  const emails = await memberEmails(c.env, c.get("membership").workspace_id);
+  const outside = recipients.filter((r) => !emails.has(r.trim().toLowerCase()));
+  if (outside.length) throw new AppError("validation", `Reports can only be sent to members of this workspace. Not a member: ${outside.slice(0, 3).join(", ")}`);
+}
+
 function csvCell(value: unknown): string {
   const raw = value == null ? "" : String(value);
-  // Neutralize spreadsheet formula injection (=, +, -, @, tab, CR).
-  const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+  const safe = neutralizeFormula(raw);
   return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
 }
 

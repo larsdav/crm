@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { requireEmailBudget } from "../lib/usage";
 import { reassignMemberInput } from "../../shared/extras";
 import { inviteInput, roleInput, tokenInput, workspaceInput } from "../../shared/schema";
 import { type AppEnv, exposeDevLinks, jsonBody, parse, requireRole, workspaceStub } from "../lib/context";
@@ -103,6 +104,11 @@ workspaceAdmin.post("/invites", async (c) => {
     .bind(m.workspace_id, email)
     .first();
   if (existing) throw new AppError("conflict", "That person is already a member");
+  // Invites email any address from our domain: cap them per workspace and count them as the sender's email.
+  if (!exposeDevLinks(c)) await requireEmailBudget(c);
+  if (!(await workspaceStub(c.env, m.workspace_id).reserveDaily("invites"))) {
+    throw new AppError("rate_limited", "This workspace has sent today's maximum of 50 invites. Try again tomorrow.");
+  }
 
   const token = randomToken();
   const id = ulid();
@@ -160,20 +166,31 @@ workspaceAdmin.patch("/members/:uid", async (c) => {
   return c.json({ ok: true });
 });
 
+/**
+ * Remove a (non-owner) member, revoke the API keys they made and drop invites they sent, in one
+ * transaction: a failure part-way must not leave a removed person's keys working.
+ */
+async function removeMembership(env: Env, wid: string, uid: string): Promise<boolean> {
+  const [res] = await env.DB.batch([
+    env.DB.prepare(`DELETE FROM memberships WHERE workspace_id = ? AND user_id = ? AND role <> 'owner'`).bind(wid, uid),
+    env.DB.prepare(
+      `UPDATE api_keys SET revoked_at = ? WHERE workspace_id = ? AND created_by = ? AND revoked_at IS NULL
+         AND NOT EXISTS (SELECT 1 FROM memberships WHERE workspace_id = ? AND user_id = ?)`,
+    ).bind(Date.now(), wid, uid, wid, uid),
+    env.DB.prepare(
+      `DELETE FROM invites WHERE workspace_id = ? AND invited_by = ? AND accepted_at IS NULL
+         AND NOT EXISTS (SELECT 1 FROM memberships WHERE workspace_id = ? AND user_id = ?)`,
+    ).bind(wid, uid, wid, uid),
+  ]);
+  return (res.meta.changes ?? 0) > 0;
+}
+
 workspaceAdmin.delete("/members/:uid", async (c) => {
   const uid = c.req.param("uid");
   const self = uid === c.get("user").id;
   if (!self) requireRole(c, "admin");
   const wid = c.get("membership").workspace_id;
-  const res = await c.env.DB.prepare(`DELETE FROM memberships WHERE workspace_id = ? AND user_id = ? AND role <> 'owner'`)
-    .bind(wid, uid)
-    .run();
-  if (!res.meta.changes) throw new AppError("not_found", "Member not found (owners can't be removed)");
-  // Their access ends here: API keys they created stop working too, and so do invites they sent.
-  await c.env.DB.batch([
-    c.env.DB.prepare(`UPDATE api_keys SET revoked_at = ? WHERE workspace_id = ? AND created_by = ? AND revoked_at IS NULL`).bind(Date.now(), wid, uid),
-    c.env.DB.prepare(`DELETE FROM invites WHERE workspace_id = ? AND invited_by = ? AND accepted_at IS NULL`).bind(wid, uid),
-  ]);
+  if (!(await removeMembership(c.env, wid, uid))) throw new AppError("not_found", "Member not found (owners can't be removed)");
   await workspaceStub(c.env, wid).disconnectUser(uid);
   await workspaceStub(c.env, wid).logSecurityEvent("member_removed", "members", uid, c.get("user").id, { self });
   return c.body(null, 204);
@@ -200,13 +217,8 @@ workspaceAdmin.post("/members/:uid/reassign", async (c) => {
 
   let removed = false;
   if (input.remove_member && fromMem) {
-    const res = await c.env.DB.prepare(`DELETE FROM memberships WHERE workspace_id = ? AND user_id = ? AND role <> 'owner'`).bind(wid, uid).run();
-    if (res.meta.changes) {
+    if (await removeMembership(c.env, wid, uid)) {
       removed = true;
-      await c.env.DB.batch([
-        c.env.DB.prepare(`UPDATE api_keys SET revoked_at = ? WHERE workspace_id = ? AND created_by = ? AND revoked_at IS NULL`).bind(Date.now(), wid, uid),
-        c.env.DB.prepare(`DELETE FROM invites WHERE workspace_id = ? AND invited_by = ? AND accepted_at IS NULL`).bind(wid, uid),
-      ]);
       await doStub.disconnectUser(uid);
       await doStub.logSecurityEvent("member_removed", "members", uid, c.get("user").id, { offboarded_to: input.to_user_id });
     }

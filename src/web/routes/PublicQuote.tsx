@@ -27,6 +27,8 @@ interface PublicQuoteData {
     terms: string | null;
     decided_at: number | null;
     accepted_by_name: string | null;
+    /** Why it can no longer be accepted (expired, replaced by a newer version), or null. */
+    unavailable?: string | null;
     accepted_note: string | null;
     signature_type?: "typed" | "drawn" | null;
     signature_data?: string | null;
@@ -116,7 +118,7 @@ export function PublicQuotePage() {
 
   const { workspace_name, quote } = q.data;
   const sellerName = quote.seller?.name || workspace_name;
-  const canDecide = quote.status === "draft" || quote.status === "sent";
+  const canDecide = (quote.status === "draft" || quote.status === "sent") && !quote.unavailable;
 
   return (
     <main className="min-h-full bg-surface px-4 py-8 sm:py-12">
@@ -140,6 +142,12 @@ export function PublicQuotePage() {
             )}
           </div>
         </div>
+
+        {quote.unavailable && (quote.status === "draft" || quote.status === "sent") && (
+          <div role="status" className="mb-4 rounded-[var(--radius-card)] border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm print:hidden">
+            {quote.unavailable}
+          </div>
+        )}
 
         {/* Decision confirmation banner */}
         {(quote.status === "accepted" || quote.status === "declined") && (

@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { unsubscribeHeaders, unsubscribePage } from "./auth";
 import { z } from "zod";
 import { publicBookingSubmitInput, publicQuoteDecisionInput } from "../../shared/extras";
 import { parseNotifyPrefs } from "../../shared/schema";
@@ -9,7 +10,7 @@ import { AppError } from "../lib/errors";
 import { buildIcsFeed, type CalendarEvent } from "../lib/ics";
 import { sendActionEmail } from "../lib/mail";
 import { isSafeOutboundUrl } from "../lib/net";
-import { sha256 } from "../lib/util";
+import { sha256, escapeHtml } from "../lib/util";
 import { verifyTurnstile } from "./auth";
 
 /**
@@ -40,7 +41,9 @@ function validToken(token: string | undefined): string {
 
 async function throttleMiss(c: Ctx): Promise<never> {
   const ip = clientIp(c);
-  if (ip) await c.env.RL_AUTH.limit({ key: `pub404:${ip}` });
+  if (ip && !(await c.env.RL_AUTH.limit({ key: `pub404:${ip}` })).success) {
+    throw new AppError("rate_limited", "Too many requests. Try again in a minute.");
+  }
   throw new AppError("not_found", "Not found");
 }
 
@@ -125,6 +128,33 @@ publicRoutes.post("/quotes/:wid/:token/:decision{accept|decline}", async (c) => 
 });
 
 // ------------------------------------------------------------------ public web-to-lead forms
+
+// ------------------------------------------------------------------ unsubscribe from sequence emails
+
+/** Link in a sequence email: a confirm button (a GET changes nothing, so link scanners can't unsubscribe anyone). */
+publicRoutes.get("/unsubscribe/:wid/:token", async (c) => {
+  const ws = await resolveWorkspace(c, c.req.param("wid"));
+  validToken(c.req.param("token"));
+  return c.html(
+    unsubscribePage(
+      "Unsubscribe",
+      `<h1>Stop emails from ${escapeHtml(ws.name)}?</h1><p>You won't get any more automated follow-up emails from ${escapeHtml(ws.name)}.</p><form method="post"><button type="submit">Unsubscribe</button></form>`,
+    ),
+    200,
+    unsubscribeHeaders,
+  );
+});
+/** Form submit, and mail apps' one-click unsubscribe (RFC 8058 POST). */
+publicRoutes.post("/unsubscribe/:wid/:token", async (c) => {
+  const ws = await resolveWorkspace(c, c.req.param("wid"));
+  const ok = await workspaceStub(c.env, ws.id).unsubscribeByToken(validToken(c.req.param("token")));
+  if (!ok) await throttleMiss(c);
+  return c.html(
+    unsubscribePage("Unsubscribed", `<h1>You're unsubscribed</h1><p>${escapeHtml(ws.name)} won't send you any more automated follow-up emails.</p>`),
+    200,
+    unsubscribeHeaders,
+  );
+});
 
 publicRoutes.get("/forms/:wid/:token", async (c) => {
   const ws = await resolveWorkspace(c, c.req.param("wid"));
@@ -253,7 +283,17 @@ publicRoutes.post("/book/:wid/:token/submit", async (c) => {
     },
   ]);
 
-  const whenText = new Date(res.booking.start_at).toUTCString();
+  // In the link's time zone, which is what the guest picked from (e.g. "Tue, Mar 10, 9:00 AM CDT").
+  const whenText = new Intl.DateTimeFormat("en-US", {
+    timeZone: res.link.timezone || "UTC",
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    timeZoneName: "short",
+  }).format(new Date(res.booking.start_at));
   c.executionCtx.waitUntil(
     Promise.allSettled([
       c.env.EMAIL.send({

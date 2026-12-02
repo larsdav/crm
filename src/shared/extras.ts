@@ -234,12 +234,7 @@ export const chatAlertInput = z.object({
 
 export const chatAlertPatch = chatAlertInput.partial();
 
-export const RECURRENCE_LABELS: Record<string, string> = {
-  daily: "Daily",
-  weekly: "Weekly",
-  biweekly: "Every 2 weeks",
-  monthly: "Monthly",
-};
+export { RECURRENCE_LABELS } from "./task-recurrence";
 
 // ------------------------------------------------------------------ Automated lead routing
 export const ROUTING_MATCH_FIELDS = ["any", "email", "domain", "company", "industry", "state", "city", "title", "source", "name"] as const;

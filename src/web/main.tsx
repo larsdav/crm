@@ -50,7 +50,7 @@ createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <PersistQueryClientProvider
       client={queryClient}
-      persistOptions={{ persister, maxAge: PERSIST_MAX_AGE, buster: "v1", dehydrateOptions: { shouldDehydrateQuery: shouldPersist } }}
+      persistOptions={{ persister, maxAge: PERSIST_MAX_AGE, buster: __BUILD_ID__, dehydrateOptions: { shouldDehydrateQuery: shouldPersist } }}
       // Saved data is only a stand-in: when online, refresh everything right away.
       onSuccess={() => {
         if (navigator.onLine) queryClient.invalidateQueries();
@@ -66,3 +66,13 @@ createRoot(document.getElementById("root")!).render(
 );
 
 registerServiceWorker();
+
+// After a deploy, an open tab can ask for a page chunk from the previous build that no longer
+// exists. Vite reports it here; reload once to pick up the new build (guarded against loops).
+window.addEventListener("vite:preloadError", (event) => {
+  const last = Number(sessionStorage.getItem("preload-reload") ?? 0);
+  if (Date.now() - last < 60_000 || !navigator.onLine) return; // let RouteError explain instead
+  event.preventDefault();
+  sessionStorage.setItem("preload-reload", String(Date.now()));
+  window.location.reload();
+});

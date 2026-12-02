@@ -10,6 +10,8 @@ export default defineConfig({
   plugins: [react(), tailwindcss(), cloudflare({ remoteBindings: !process.env.CRM_LOCAL_ONLY })],
   // zod with its JIT off, set before any schema is defined (see src/web/lib/zod-jitless.ts).
   // Workers already run zod without JIT, so the Worker build is unaffected.
+  // Saved offline data from an older build is never restored into newer code (persist buster).
+  define: { __BUILD_ID__: JSON.stringify(String(Date.now())) },
   resolve: { alias: [{ find: /^zod$/, replacement: fileURLToPath(new URL("./src/web/lib/zod-jitless.ts", import.meta.url)) }] },
   build: {
     // Hashed file names let static assets be cached forever (see public/_headers).

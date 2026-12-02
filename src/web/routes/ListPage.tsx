@@ -247,6 +247,8 @@ export function PeoplePage() {
         <RecordTable
           wid={wid}
           type="people"
+          // Bulk actions only ever apply to rows the person can see.
+          onQueryChange={() => setSelected(new Set())}
           params={{
             q: dq || undefined,
             sort,
@@ -409,6 +411,8 @@ export function CompaniesPage() {
         <RecordTable
           wid={wid}
           type="companies"
+          // Bulk actions only ever apply to rows the person can see.
+          onQueryChange={() => setSelected(new Set())}
           params={{
             q: dq || undefined,
             sort,

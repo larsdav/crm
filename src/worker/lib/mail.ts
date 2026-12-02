@@ -44,3 +44,21 @@ export async function replyAddress(
   const token = await env.WORKSPACE.getByName(workspaceId).createReplyToken(personId, user.id);
   return token ? { email: `${alias}+r${token}@${env.INBOUND_DOMAIN}`, name: user.name ?? user.email } : user.email;
 }
+
+/** Where a sequence email's unsubscribe link and one-click header point. */
+export function unsubscribeUrl(env: Env, workspaceId: string, token: string): string {
+  return `${env.APP_URL}/api/public/unsubscribe/${workspaceId}/${token}`;
+}
+
+/**
+ * Sequence emails are automated outreach: they carry an unsubscribe link in
+ * the body and RFC 8058 one-click headers (which Gmail and Yahoo require of
+ * bulk senders), so a recipient can always opt out.
+ */
+export function withUnsubscribe(env: Env, workspaceId: string, token: string, body: string): { body: string; headers: Record<string, string> } {
+  const url = unsubscribeUrl(env, workspaceId, token);
+  return {
+    body: `${body}\n\n--\nDon't want these emails? Unsubscribe: ${url}`,
+    headers: { "List-Unsubscribe": `<${url}>`, "List-Unsubscribe-Post": "List-Unsubscribe=One-Click" },
+  };
+}

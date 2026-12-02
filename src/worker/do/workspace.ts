@@ -57,7 +57,9 @@ import {
   type stagePlaybookInput,
   type tagInput,
 } from "../../shared/extras";
+import { createHash } from "node:crypto";
 import type { z } from "zod";
+import { isValidSlot } from "../../shared/booking";
 import {
   assertActivityVisibleTo,
   assertRecordVisibleTo,
@@ -173,7 +175,7 @@ const SELECT: Record<ObjectType, string> = {
           (SELECT count(*) FROM tasks k WHERE k.related_type = 'deals' AND k.related_id = t.id AND k.done_at IS NULL AND k.deleted_at IS NULL) AS open_tasks,
           (SELECT count(*) FROM (SELECT t.person_id AS pid WHERE t.person_id IS NOT NULL
              UNION SELECT dp.person_id FROM deal_people dp WHERE dp.deal_id = t.id
-             UNION SELECT l2.object_id FROM activity_links l JOIN activity_links l2 ON l2.activity_id = l.activity_id AND l2.object_type = 'people'
+             UNION SELECT l2.object_id FROM activity_links l CROSS JOIN activity_links l2 ON l2.activity_id = l.activity_id AND l2.object_type = 'people'
              WHERE l.object_type = 'deals' AND l.object_id = t.id)) AS contact_count
           FROM deals t JOIN stages s ON s.id = t.stage_id
           LEFT JOIN companies c ON c.id = t.company_id LEFT JOIN people p ON p.id = t.person_id`,
@@ -184,6 +186,9 @@ const SELECT: Record<ObjectType, string> = {
             LEFT JOIN companies c ON c.id = t.company_id LEFT JOIN people p ON p.id = t.person_id LEFT JOIN deals d ON d.id = t.deal_id`,
 };
 export const AUTO_ENRICH_PER_DAY = 100;
+const MAX_BOOKINGS_PER_LINK_PER_DAY = 40;
+/** Suppression-list key: a hash of the address, so opt-outs survive erasure without keeping the address. */
+const emailKey = (email: string) => createHash("sha256").update(email.trim().toLowerCase()).digest("hex");
 const RECORD_LINK_COL = { companies: "company_id", people: "person_id", deals: "deal_id" } as const;
 
 const FREEMAIL = new Set([
@@ -212,7 +217,7 @@ export interface InboundEmail {
 }
 
 /** Daily caps per workspace (UTC day). Per-user email caps live in the control plane. */
-export const DAILY_LIMITS = { email: 500, enrich: 300, records: 300 } as const;
+export const DAILY_LIMITS = { email: 500, enrich: 300, records: 300, invites: 50 } as const;
 /** How long history that nobody reads any more is kept. The audit log (events) is kept longest. */
 export const RETENTION_DAYS = { events: 730, automation_runs: 90, suggestions: 90 } as const;
 
@@ -326,8 +331,9 @@ export class WorkspaceDO extends DurableObject<Env> {
     const cmp = sort.dir === "DESC" ? "<" : ">";
     if (q.cursor) {
       const [value, id] = decodeCursor(q.cursor);
-      where.push(`(${expr} ${cmp} ? OR (${expr} = ? AND t.id ${cmp} ?))`);
-      args.push(value, value, id);
+      // The leading range term is redundant but lets SQLite seek to the page instead of scanning from the top.
+      where.push(`${expr} ${cmp}= ? AND (${expr} ${cmp} ? OR (${expr} = ? AND t.id ${cmp} ?))`);
+      args.push(value, value, value, id);
     }
 
     const rows = this.sql
@@ -359,22 +365,28 @@ export class WorkspaceDO extends DurableObject<Env> {
     this.assertVisibleTo(type, row, viewer);
     const record = parseRow(row);
     const related: Values = {};
+    // Owner-only mode: related lists show only what this person may see, not just the parent record.
+    const mine = this.isOwnerOnly(viewer) ? viewer!.userId : null;
+    const own = (col: string) => (mine ? ` AND ${col} = ?` : "");
+    const ownArg = mine ? [mine] : [];
     if (type === "people") {
       related.deals = this.rows(
-        `${SELECT.deals} WHERE (t.person_id = ? OR EXISTS (SELECT 1 FROM deal_people dp WHERE dp.deal_id = t.id AND dp.person_id = ?)) AND t.deleted_at IS NULL ORDER BY t.updated_at DESC LIMIT 50`,
+        `${SELECT.deals} WHERE t.id IN (SELECT id FROM deals WHERE person_id = ? UNION SELECT deal_id FROM deal_people WHERE person_id = ?) AND t.deleted_at IS NULL${own("t.owner_id")} ORDER BY t.updated_at DESC LIMIT 50`,
         id,
         id,
+        ...ownArg,
       );
     }
     if (type === "companies") {
-      related.people = this.rows(`${SELECT.people} WHERE t.company_id = ? AND t.deleted_at IS NULL ORDER BY t.updated_at DESC LIMIT 100`, id);
-      related.deals = this.rows(`${SELECT.deals} WHERE t.company_id = ? AND t.deleted_at IS NULL ORDER BY t.updated_at DESC LIMIT 50`, id);
+      related.people = this.rows(`${SELECT.people} WHERE t.company_id = ? AND t.deleted_at IS NULL${own("t.owner_id")} ORDER BY t.updated_at DESC LIMIT 100`, id, ...ownArg);
+      related.deals = this.rows(`${SELECT.deals} WHERE t.company_id = ? AND t.deleted_at IS NULL${own("t.owner_id")} ORDER BY t.updated_at DESC LIMIT 50`, id, ...ownArg);
     }
     if (type === "people" || type === "companies" || type === "deals") {
       related.records = this.rows(
-        `${SELECT.records} WHERE t.${RECORD_LINK_COL[type]} = ? AND t.deleted_at IS NULL AND o.deleted_at IS NULL
+        `${SELECT.records} WHERE t.${RECORD_LINK_COL[type]} = ? AND t.deleted_at IS NULL AND o.deleted_at IS NULL${own("t.owner_id")}
          ORDER BY o.position, t.updated_at DESC LIMIT 200`,
         id,
+        ...ownArg,
       );
     }
     if (type === "deals") {
@@ -385,15 +397,17 @@ export class WorkspaceDO extends DurableObject<Env> {
       related.contacts = this.rows(
         `SELECT dp.person_id AS id, dp.role, p.first_name, p.last_name, p.email, p.title, c.name AS company_name
          FROM deal_people dp JOIN people p ON p.id = dp.person_id LEFT JOIN companies c ON c.id = p.company_id
-         WHERE dp.deal_id = ? AND p.deleted_at IS NULL ORDER BY dp.created_at ASC`,
+         WHERE dp.deal_id = ? AND p.deleted_at IS NULL${own("p.owner_id")} ORDER BY dp.created_at ASC`,
         id,
+        ...ownArg,
       );
     }
     if (type !== "tasks") {
       related.tasks = this.rows(
-        `SELECT * FROM tasks WHERE related_type = ? AND related_id = ? AND deleted_at IS NULL ORDER BY done_at IS NOT NULL, due_at`,
+        `SELECT * FROM tasks WHERE related_type = ? AND related_id = ? AND deleted_at IS NULL${own("assignee_id")} ORDER BY done_at IS NOT NULL, due_at`,
         type,
         id,
+        ...ownArg,
       );
       related.attachments = this.rows(
         `SELECT id, filename, content_type, size_bytes, uploaded_by, created_at FROM attachments WHERE object_type = ? AND object_id = ? ORDER BY created_at DESC`,
@@ -404,6 +418,7 @@ export class WorkspaceDO extends DurableObject<Env> {
     if (type === "people" || type === "companies" || type === "deals") {
       record.tags = this.tagsForRecords(type, [id]).get(id) ?? [];
     }
+    if (type === "people" && record.email) record.email_unsubscribed = this.isSuppressedSync(record.email as string);
     return { ...record, related };
   }
 
@@ -803,6 +818,7 @@ export class WorkspaceDO extends DurableObject<Env> {
       }
       this.sql.exec(`DELETE FROM attachments WHERE object_type = 'people' AND object_id = ?`, id);
       this.sql.exec(`DELETE FROM reply_tokens WHERE person_id = ?`, id);
+      this.sql.exec(`DELETE FROM unsubscribe_tokens WHERE person_id = ?`, id);
       this.sql.exec(`DELETE FROM ai_cache WHERE key LIKE ?`, `summary:people:${id}:%`);
       if (person.company_id) this.sql.exec(`DELETE FROM ai_cache WHERE key LIKE ?`, `summary:companies:${person.company_id}:%`);
       for (const d of linkedDeals) this.sql.exec(`DELETE FROM ai_cache WHERE key LIKE ?`, `summary:deals:${d.id}:%`);
@@ -1110,23 +1126,33 @@ export class WorkspaceDO extends DurableObject<Env> {
 
   /** Permanently delete everything currently in Trash (admin-only at route layer). */
   async emptyTrash(actor: Actor): Promise<TrashPurgeResult> {
-    const res = this.ctx.storage.transactionSync(() => {
-      const purged = purgeTrashRecords(this.sql, null, (t, oid) => this.unindex(t, oid));
-      if (purged.deleted > 0 || purged.activity_ids.length > 0) {
-        this.event("trash_emptied", "workspace", null, actor.id, { deleted: purged.deleted });
-      }
-      return purged;
-    });
+    const res = this.purgeTrashInBatches(null);
+    if (res.deleted > 0 || res.activity_ids.length > 0) {
+      this.ctx.storage.transactionSync(() => this.event("trash_emptied", "workspace", null, actor.id, { deleted: res.deleted }));
+    }
     if (res.deleted > 0) this.broadcast({ type: "change", object_type: "records", id: null, op: "delete", actor_id: actor.id });
     return res;
   }
 
   /** Nightly purge of trashed items older than 30 days. */
   async purgeExpiredTrash(now = Date.now()): Promise<TrashPurgeResult> {
-    const cutoff = trashRetentionCutoff(now);
-    return this.ctx.storage.transactionSync(() =>
-      purgeTrashRecords(this.sql, cutoff, (t, oid) => this.unindex(t, oid)),
-    );
+    return this.purgeTrashInBatches(trashRetentionCutoff(now));
+  }
+
+  /**
+   * Purge in batches of a few hundred rows, each in its own transaction: one huge transaction
+   * (after a bulk delete of thousands of records) can run past the CPU limit and roll back, every night.
+   */
+  private purgeTrashInBatches(cutoff: number | null): TrashPurgeResult {
+    const total: TrashPurgeResult = { deleted: 0, r2_keys: [], activity_ids: [] };
+    for (let i = 0; i < 1000; i++) {
+      const batch = this.ctx.storage.transactionSync(() => purgeTrashRecords(this.sql, cutoff, (t, oid) => this.unindex(t, oid)));
+      total.deleted += batch.deleted;
+      total.r2_keys.push(...batch.r2_keys);
+      total.activity_ids.push(...batch.activity_ids);
+      if (!batch.more) break;
+    }
+    return total;
   }
 
   async addNote(
@@ -1571,7 +1597,7 @@ export class WorkspaceDO extends DurableObject<Env> {
       if (!def) throw new AppError("not_found", "Field not found");
       this.sql.exec(`DELETE FROM field_defs WHERE id = ?`, id);
       const ot = def.object_type as string;
-      if (ot === "people" || ot === "companies" || ot === "deals") this.sql.exec(`UPDATE ${ot} SET custom = json_remove(custom, ?)`, `$.${def.key as string}`);
+      if (ot === "people" || ot === "companies" || ot === "deals") this.sql.exec(`UPDATE ${ot} SET custom = json_remove(custom, ?) WHERE json_type(custom, ?) IS NOT NULL`, `$.${def.key as string}`, `$.${def.key as string}`);
       else this.sql.exec(`UPDATE records SET custom = json_remove(custom, ?) WHERE object_id = ?`, `$.${def.key as string}`, ot);
       this.event("deleted", "fields", id, actor.id, { key: def.key });
     });
@@ -1617,7 +1643,9 @@ export class WorkspaceDO extends DurableObject<Env> {
       if (e.object_type === "activities" && aiJobs) {
         if (e.type === "created" && JSON.parse(e.data as string).type !== "system") {
           messages.push({ body: { kind: "embed", workspace_id: wid, activity_id: e.object_id as string } });
-          if (JSON.parse(e.data as string).type === "email") messages.push({ body: { kind: "extract", workspace_id: wid, activity_id: e.object_id as string } });
+          // Tasks are suggested from what customers write, not from emails the CRM itself sent (sequence steps, quotes).
+          const d = JSON.parse(e.data as string);
+          if (d.type === "email" && d.direction !== "outbound") messages.push({ body: { kind: "extract", workspace_id: wid, activity_id: e.object_id as string } });
         } else if (e.type === "deleted") {
           messages.push({ body: { kind: "unembed", workspace_id: wid, activity_id: e.object_id as string } });
         }
@@ -1910,15 +1938,17 @@ export class WorkspaceDO extends DurableObject<Env> {
   // ---------------------------------------------------------------- duplicates
 
   /** Likely duplicates: same name at the same company (people) or same name (companies). */
-  async findDuplicates(type: "people" | "companies", limit = 50): Promise<Values[][]> {
+  async findDuplicates(type: "people" | "companies", limit = 50, viewer?: ViewerScope): Promise<Values[][]> {
     const key =
       type === "people"
         ? `lower(trim(first_name || ' ' || coalesce(last_name, ''))) || '|' || coalesce(company_id, '')`
         : `lower(trim(name))`;
+    const mine = this.isOwnerOnly(viewer) ? viewer!.userId : null;
     const groups = this.sql
       .exec(
-        `SELECT ${key} AS k, group_concat(id) AS ids FROM ${type} WHERE deleted_at IS NULL
+        `SELECT ${key} AS k, group_concat(id) AS ids FROM ${type} WHERE deleted_at IS NULL ${mine ? "AND owner_id = ?" : ""}
          GROUP BY k HAVING count(*) > 1 ORDER BY max(updated_at) DESC LIMIT ?`,
+        ...(mine ? [mine] : []),
         limit,
       )
       .toArray();
@@ -1962,6 +1992,21 @@ export class WorkspaceDO extends DurableObject<Env> {
         this.sql.exec(`UPDATE deals SET company_id = ? WHERE company_id = ?`, winnerId, loserId);
       }
       this.sql.exec(`UPDATE tasks SET related_id = ? WHERE related_type = ? AND related_id = ?`, winnerId, type, loserId);
+      // Everything else that hangs off the duplicate moves too; otherwise it vanishes now (deal
+      // contacts, tags) or with the trash purge 30 days later (attachments and their files).
+      // OR IGNORE skips rows the winner already has; the DELETEs drop those leftovers.
+      if (type === "people") {
+        this.sql.exec(`UPDATE OR IGNORE deal_people SET person_id = ? WHERE person_id = ?`, winnerId, loserId);
+        this.sql.exec(`DELETE FROM deal_people WHERE person_id = ?`, loserId);
+        this.sql.exec(`UPDATE sequence_enrollments SET person_id = ? WHERE person_id = ?`, winnerId, loserId);
+        this.sql.exec(`UPDATE email_tracking SET person_id = ? WHERE person_id = ?`, winnerId, loserId);
+        this.sql.exec(`UPDATE bookings SET person_id = ? WHERE person_id = ?`, winnerId, loserId);
+        this.sql.exec(`UPDATE reply_tokens SET person_id = ? WHERE person_id = ?`, winnerId, loserId);
+      }
+      this.sql.exec(`UPDATE OR IGNORE record_tags SET object_id = ? WHERE object_type = ? AND object_id = ?`, winnerId, type, loserId);
+      this.sql.exec(`DELETE FROM record_tags WHERE object_type = ? AND object_id = ?`, type, loserId);
+      this.sql.exec(`UPDATE attachments SET object_id = ? WHERE object_type = ? AND object_id = ?`, winnerId, type, loserId);
+      this.sql.exec(`UPDATE suggestions SET object_id = ? WHERE object_type = ? AND object_id = ? AND status = 'open'`, winnerId, type, loserId);
       this.sql.exec(
         `INSERT OR IGNORE INTO activity_links (activity_id, object_type, object_id, occurred_at)
          SELECT activity_id, object_type, ?, occurred_at FROM activity_links WHERE object_type = ? AND object_id = ?`,
@@ -2116,7 +2161,7 @@ export class WorkspaceDO extends DurableObject<Env> {
       for (const d of this.sql
         .exec(
           `SELECT d.id FROM deals d JOIN stages s ON s.id = d.stage_id
-           WHERE (d.person_id = ? OR EXISTS (SELECT 1 FROM deal_people dp WHERE dp.deal_id = d.id AND dp.person_id = ?))
+           WHERE d.id IN (SELECT id FROM deals WHERE person_id = ? UNION SELECT deal_id FROM deal_people WHERE person_id = ?)
              AND d.deleted_at IS NULL AND s.kind = 'open'`,
           input.person_id,
           input.person_id,
@@ -2190,15 +2235,32 @@ export class WorkspaceDO extends DurableObject<Env> {
     return input;
   }
 
-  async listQuotes(dealId?: string): Promise<Values[]> {
+  async listQuotes(dealId?: string, viewer?: ViewerScope): Promise<Values[]> {
+    const mine = this.isOwnerOnly(viewer) ? viewer!.userId : null;
     return this.rows(
       `SELECT q.id, q.number, q.title, q.status, q.currency, q.total_minor, q.valid_until, q.sent_at, q.updated_at, q.deal_id, d.name AS deal_name
-       FROM quotes q JOIN deals d ON d.id = q.deal_id WHERE q.deleted_at IS NULL ${dealId ? "AND q.deal_id = ?" : ""} ORDER BY q.number DESC LIMIT 500`,
+       FROM quotes q JOIN deals d ON d.id = q.deal_id WHERE q.deleted_at IS NULL AND d.deleted_at IS NULL ${dealId ? "AND q.deal_id = ?" : ""} ${mine ? "AND d.owner_id = ?" : ""}
+       ORDER BY q.number DESC LIMIT 500`,
       ...(dealId ? [dealId] : []),
+      ...(mine ? [mine] : []),
     );
   }
 
-  async getQuote(id: string): Promise<Values> {
+  /** A quote belongs to its deal: in owner-only mode, only the deal's owner (or an admin) may see or act on it. */
+  async assertQuoteVisible(id: string, viewer: ViewerScope): Promise<void> {
+    if (!this.isOwnerOnly(viewer)) return;
+    const row = this.sql.exec(`SELECT d.owner_id FROM quotes q JOIN deals d ON d.id = q.deal_id WHERE q.id = ?`, id).toArray()[0];
+    if (!row) throw new AppError("not_found", "Quote not found");
+    if (row.owner_id !== viewer.userId) throw new AppError("forbidden", "You only have access to records assigned to you.");
+  }
+
+  /** Throws unless the viewer may see this record (owner-only mode). For routes that act on a record without reading it. */
+  async assertVisible(type: ObjectType, id: string, viewer: ViewerScope): Promise<void> {
+    assertRecordVisibleTo(this.sql, type, id, viewer);
+  }
+
+  async getQuote(id: string, viewer?: ViewerScope): Promise<Values> {
+    if (viewer) await this.assertQuoteVisible(id, viewer);
     const q = this.rows(
       `SELECT q.*, d.name AS deal_name, d.person_id AS deal_person_id FROM quotes q JOIN deals d ON d.id = q.deal_id WHERE q.id = ? AND q.deleted_at IS NULL`,
       id,
@@ -2605,11 +2667,11 @@ export class WorkspaceDO extends DurableObject<Env> {
     return { catalog, currencies };
   }
 
-  async runReport(spec: ReportSpec, userId: string, now = Date.now()): Promise<Values> {
+  async runReport(spec: ReportSpec, userId: string, now = Date.now(), viewer?: ViewerScope): Promise<Values> {
     const { catalog, currencies } = await this.reportCatalog();
     let compiled;
     try {
-      compiled = compileReport(spec, catalog, { now, userId, defaultCurrency: currencies[0] ?? "USD" });
+      compiled = compileReport(spec, catalog, { now, userId, defaultCurrency: currencies[0] ?? "USD", ownerOnly: this.isOwnerOnly(viewer) });
     } catch (err) {
       throw new AppError("validation", (err as Error).message);
     }
@@ -2666,8 +2728,8 @@ export class WorkspaceDO extends DurableObject<Env> {
   // ---------------------------------------------------------------- Phase 3: intelligence
 
   /** Plain-text context for an AI summary, plus a cache key that changes when the record or its timeline does. */
-  async summaryContext(type: "people" | "companies" | "deals", id: string): Promise<{ key: string; context: string; cached: Values | null }> {
-    const r = (await this.get(type, id)) as Values & { related: Values };
+  async summaryContext(type: "people" | "companies" | "deals", id: string, viewer?: ViewerScope): Promise<{ key: string; context: string; cached: Values | null }> {
+    const r = (await this.get(type, id, viewer)) as Values & { related: Values };
     const acts = this.rows(
       `SELECT a.type, a.subject, a.body, a.direction, a.occurred_at, a.id FROM activity_links l JOIN activities a ON a.id = l.activity_id
        WHERE l.object_type = ? AND l.object_id = ? AND a.deleted_at IS NULL ORDER BY l.occurred_at DESC LIMIT 30`,
@@ -2777,7 +2839,8 @@ export class WorkspaceDO extends DurableObject<Env> {
     return added;
   }
 
-  async listSuggestions(type: string, id: string): Promise<Values[]> {
+  async listSuggestions(type: string, id: string, viewer?: ViewerScope): Promise<Values[]> {
+    if (viewer && (type === "people" || type === "companies" || type === "deals")) assertRecordVisibleTo(this.sql, type, id, viewer);
     return this.rows(`SELECT * FROM suggestions WHERE object_type = ? AND object_id = ? AND status = 'open' ORDER BY created_at DESC LIMIT 20`, type, id).map((r) => ({
       ...r,
       payload: JSON.parse(r.payload as string),
@@ -2826,7 +2889,9 @@ export class WorkspaceDO extends DurableObject<Env> {
   }
 
   /** Pipeline, forecast, win-rate and activity numbers for the dashboard (one currency at a time). */
-  async dashboard(opts: { pipeline_id?: string; owner_id?: string; currency?: string }, now = Date.now()): Promise<Values> {
+  async dashboard(opts: { pipeline_id?: string; owner_id?: string; currency?: string }, now = Date.now(), viewer?: ViewerScope): Promise<Values> {
+    // Owner-only mode: a member's dashboard covers their own deals, whatever owner filter was asked for.
+    if (this.isOwnerOnly(viewer)) opts = { ...opts, owner_id: viewer!.userId };
     // Every change to CRM data appends an event, so the highest event number
     // tells us whether a cached answer is still right. The hour is in the key
     // because the time windows (months, last 30/90 days) move with the clock.
@@ -2861,7 +2926,7 @@ export class WorkspaceDO extends DurableObject<Env> {
       `SELECT s.id, s.name, s.kind, s.probability, count(d.id) AS count,
          coalesce(sum(CASE WHEN d.currency = ? THEN d.amount_minor END), 0) AS amount,
          coalesce(sum(CASE WHEN d.currency = ? THEN d.amount_minor * s.probability / 100.0 END), 0) AS weighted
-       FROM stages s LEFT JOIN deals d ON d.stage_id = s.id AND d.deleted_at IS NULL ${ownerSql}
+       FROM stages s LEFT JOIN deals d ON d.pipeline_id = s.pipeline_id AND d.stage_id = s.id AND d.deleted_at IS NULL ${ownerSql}
        WHERE s.pipeline_id = ? GROUP BY s.id ORDER BY s.position`,
       currency, currency, ...ownerArg, pipeline,
     );
@@ -2979,6 +3044,12 @@ export class WorkspaceDO extends DurableObject<Env> {
     this.sql.exec(`INSERT INTO meta (key, value) VALUES (?, '1') ON CONFLICT (key) DO UPDATE SET value = CAST(value AS INTEGER) + 1`, key);
     if (used === 0) this.sql.exec(`DELETE FROM meta WHERE key LIKE 'quota:%' AND key NOT LIKE ?`, `quota:${day}:%`);
     return true;
+  }
+
+  /** Who owns a per-person setting (booking link, report schedule), for owner-or-admin checks. */
+  async ownerOf(kind: "booking_links" | "report_schedules", id: string): Promise<string | null> {
+    const col = kind === "booking_links" ? "user_id" : "created_by";
+    return (this.sql.exec(`SELECT ${col} AS owner FROM ${kind} WHERE id = ?`, id).toArray()[0]?.owner as string) ?? null;
   }
 
   /** Reserve one of today's uses of a capped action (outbound email, website lookups). */
@@ -3327,7 +3398,7 @@ export class WorkspaceDO extends DurableObject<Env> {
       }
     }
     if (a.type !== "system") this.index("activities", id);
-    this.event("created", "activities", id, a.actor_id, { type: a.type });
+    this.event("created", "activities", id, a.actor_id, { type: a.type, direction: a.direction ?? null });
     return id;
   }
 
@@ -3549,6 +3620,7 @@ export class WorkspaceDO extends DurableObject<Env> {
     )[0];
     if (!q) return null;
     const settings = await this.quoteSettings();
+    const full = this.sql.exec(`SELECT id, valid_until, revision_group_id, revision_number FROM quotes WHERE id = ?`, q.id as string).one();
     const lines = this.rows(`SELECT id, name, description, quantity_milli, unit_price_minor, discount_bp, total_minor FROM quote_lines WHERE quote_id = ? ORDER BY position`, q.id as string);
     const bill = (q.bill_to ?? {}) as Record<string, unknown>;
     return {
@@ -3556,7 +3628,22 @@ export class WorkspaceDO extends DurableObject<Env> {
       bill_to: { company_name: bill.company_name ?? null, person_name: bill.person_name ?? null, person_title: bill.person_title ?? null },
       seller: settings.seller,
       lines,
+      // Why it can't be accepted any more (expired, replaced by a newer revision), or null.
+      unavailable: q.status === "accepted" || q.status === "declined" ? null : this.publicQuoteBlock(full),
     };
+  }
+
+  /** A reason a customer can no longer accept this quote, or null if they can. */
+  private publicQuoteBlock(q: Row): string | null {
+    const today = new Date().toISOString().slice(0, 10);
+    if (q.valid_until && String(q.valid_until) < today) return "This quote has expired. Ask the sender for an updated quote.";
+    if (q.revision_group_id) {
+      const newer = this.sql
+        .exec(`SELECT 1 FROM quotes WHERE revision_group_id = ? AND revision_number > ? AND deleted_at IS NULL LIMIT 1`, q.revision_group_id, q.revision_number ?? 1)
+        .toArray()[0];
+      if (newer) return "This quote has been replaced by a newer version. Ask the sender for the latest link.";
+    }
+    return null;
   }
 
   async decidePublicQuote(
@@ -3606,6 +3693,11 @@ export class WorkspaceDO extends DurableObject<Env> {
       if (!q) throw new AppError("not_found", "Quote link not found or expired");
       if (q.status === "accepted" || q.status === "declined") {
         throw new AppError("conflict", `This quote has already been ${q.status}`);
+      }
+      // An old link must not accept an outdated price: refuse expired quotes and ones a newer revision replaced.
+      if (decision === "accepted") {
+        const blocked = this.publicQuoteBlock(q);
+        if (blocked) throw new AppError("conflict", blocked);
       }
       quoteId = q.id as string;
       const deal = this.sql.exec(`SELECT id, owner_id, amount_minor FROM deals WHERE id = ? AND deleted_at IS NULL`, q.deal_id).toArray()[0];
@@ -4336,7 +4428,7 @@ export class WorkspaceDO extends DurableObject<Env> {
 
   async listDueAutoEnrollments(now = Date.now()): Promise<Values[]> {
     return this.rows(
-      `SELECT e.id AS enrollment_id, e.created_by, s.weekdays_only, s.send_start_hour, s.send_end_hour, s.timezone
+      `SELECT e.id AS enrollment_id, e.created_by, s.weekdays_only, s.send_start_hour, s.send_end_hour, s.timezone, p.email
        FROM sequence_enrollments e
        JOIN sequences s ON s.id = e.sequence_id
        JOIN people p ON p.id = e.person_id
@@ -4350,7 +4442,7 @@ export class WorkspaceDO extends DurableObject<Env> {
        ORDER BY e.next_run_at ASC
        LIMIT 50`,
       now,
-    ).map((r) => ({
+    ).filter((r) => !this.isSuppressedSync(r.email as string)).map((r) => ({
       enrollment_id: r.enrollment_id,
       created_by: r.created_by,
       weekdays_only: Boolean(r.weekdays_only),
@@ -4367,6 +4459,7 @@ export class WorkspaceDO extends DurableObject<Env> {
     const person = this.sql.exec(`SELECT id, email FROM people WHERE id = ? AND deleted_at IS NULL`, personId).toArray()[0];
     if (!person) throw new AppError("not_found", "Person not found");
     if (!person.email) throw new AppError("validation", "Add an email address to this person before enrolling in a sequence");
+    if (this.isSuppressedSync(person.email as string)) throw new AppError("validation", "This person unsubscribed from sequence emails");
     const dup = this.sql.exec(`SELECT id FROM sequence_enrollments WHERE sequence_id = ? AND person_id = ? AND status = 'active'`, sequenceId, personId).toArray()[0];
     if (dup) throw new AppError("conflict", "This person is already active in that sequence");
     const steps = JSON.parse(seq.steps as string) as { delay_days: number }[];
@@ -4428,6 +4521,10 @@ export class WorkspaceDO extends DurableObject<Env> {
     step: { delay_days: number; subject: string; body: string };
     person: { id: string; first_name: string; last_name: string | null; email: string; company_name: string | null };
   }> {
+    return this.readNextSequenceStep(enrollmentId);
+  }
+
+  private readNextSequenceStep(enrollmentId: string) {
     const row = this.sql
       .exec(
         `SELECT e.*, s.name AS sequence_name, s.steps AS sequence_steps, p.first_name, p.last_name, p.email, c.name AS company_name
@@ -4461,11 +4558,108 @@ export class WorkspaceDO extends DurableObject<Env> {
     };
   }
 
+  /**
+   * Claim the next step of an enrollment for sending: read it and move the
+   * enrollment past it in one step. Two senders (the hourly run and a "send
+   * next" click, or two overlapping runs) can't both get the same step, and a
+   * failure after the email went out can't make it go out again. If the send
+   * itself fails, releaseSequenceStep() puts the step back.
+   */
+  async claimNextSequenceStep(enrollmentId: string): Promise<
+    Awaited<ReturnType<WorkspaceDO["prepareNextSequenceStep"]>> & { advanced: { current_step: number; status: string; next_run_at: number | null }; unsubscribe_token: string }
+  > {
+    let out!: Awaited<ReturnType<WorkspaceDO["claimNextSequenceStep"]>>;
+    let error: unknown = null;
+    this.ctx.storage.transactionSync(() => {
+      // prepareNextSequenceStep is synchronous apart from its async signature; run its checks inline.
+      try {
+        const prep = this.readNextSequenceStep(enrollmentId);
+        if (this.isSuppressedSync(prep.person.email)) {
+          this.sql.exec(`UPDATE sequence_enrollments SET status = 'paused', next_run_at = NULL, updated_at = ? WHERE id = ?`, Date.now(), enrollmentId);
+          throw new AppError("conflict", "This person unsubscribed from sequence emails");
+        }
+        const advanced = this.advanceEnrollmentStepSync(enrollmentId, prep.step_index);
+        out = { ...prep, advanced, unsubscribe_token: this.unsubscribeTokenSync(prep.person.id, prep.person.email) };
+      } catch (err) {
+        error = err;
+      }
+    });
+    if (error) throw error;
+    return out;
+  }
+
+  // ---------------------------------------------------------------- unsubscribe (sequence emails)
+
+  private isSuppressedSync(email: string): boolean {
+    return this.sql.exec(`SELECT 1 FROM email_suppressions WHERE email_hash = ?`, emailKey(email)).toArray().length > 0;
+  }
+
+  /** The person's unsubscribe token for their current address (made on first use). */
+  private unsubscribeTokenSync(personId: string, email: string): string {
+    const key = emailKey(email);
+    const row = this.sql.exec(`SELECT token FROM unsubscribe_tokens WHERE person_id = ? AND email_hash = ?`, personId, key).toArray()[0];
+    if (row) return row.token as string;
+    const token = randomToken(16);
+    this.sql.exec(`INSERT INTO unsubscribe_tokens (token, person_id, email_hash, created_at) VALUES (?, ?, ?, ?)`, token, personId, key, Date.now());
+    return token;
+  }
+
+  /**
+   * One-click unsubscribe from a sequence email: the address goes on this
+   * workspace's suppression list and every enrollment for it stops.
+   */
+  async unsubscribeByToken(token: string): Promise<boolean> {
+    const row = this.sql.exec(`SELECT person_id, email_hash FROM unsubscribe_tokens WHERE token = ?`, token).toArray()[0];
+    if (!row) return false;
+    this.ctx.storage.transactionSync(() => {
+      const now = Date.now();
+      this.sql.exec(`INSERT OR IGNORE INTO email_suppressions (email_hash, reason, created_at) VALUES (?, 'unsubscribed', ?)`, row.email_hash, now);
+      this.sql.exec(
+        `UPDATE sequence_enrollments SET status = 'paused', next_run_at = NULL, updated_at = ? WHERE person_id = ? AND status = 'active'`,
+        now,
+        row.person_id,
+      );
+      if (this.sql.exec(`SELECT 1 FROM people WHERE id = ? AND deleted_at IS NULL`, row.person_id).toArray().length) {
+        this.insertActivity({ type: "system", subject: "Unsubscribed from sequence emails", actor_id: null, metadata: {} }, [["people", row.person_id as string]]);
+      }
+    });
+    return true;
+  }
+
+  /** Whether sequence emails to this person are blocked because they unsubscribed. */
+  async isUnsubscribed(personId: string): Promise<boolean> {
+    const p = this.sql.exec(`SELECT email FROM people WHERE id = ?`, personId).toArray()[0];
+    return Boolean(p?.email && this.isSuppressedSync(p.email as string));
+  }
+
+  /** Enrollments due now but outside their send window wait an hour, so they don't hold up others. */
+  async deferEnrollments(ids: string[], until: number): Promise<void> {
+    for (const id of ids) this.sql.exec(`UPDATE sequence_enrollments SET next_run_at = ? WHERE id = ? AND status = 'active'`, until, id);
+  }
+
+  /** Undo a claim whose email couldn't be sent, so the step is tried again later. */
+  async releaseSequenceStep(enrollmentId: string, stepIndex: number, retryAt = Date.now() + 60 * 60 * 1000): Promise<void> {
+    this.sql.exec(
+      `UPDATE sequence_enrollments SET current_step = ?, status = 'active', next_run_at = ?, updated_at = ? WHERE id = ? AND current_step = ?`,
+      stepIndex,
+      retryAt,
+      Date.now(),
+      enrollmentId,
+      stepIndex + 1,
+    );
+  }
+
   async advanceEnrollmentStep(enrollmentId: string): Promise<{ current_step: number; status: string; next_run_at: number | null }> {
+    return this.advanceEnrollmentStepSync(enrollmentId);
+  }
+
+  /** Move past the current step; with `expectedStep`, only if the enrollment is still on it. */
+  private advanceEnrollmentStepSync(enrollmentId: string, expectedStep?: number): { current_step: number; status: string; next_run_at: number | null } {
     const row = this.sql
       .exec(`SELECT e.*, s.steps AS sequence_steps FROM sequence_enrollments e JOIN sequences s ON s.id = e.sequence_id WHERE e.id = ?`, enrollmentId)
       .toArray()[0];
     if (!row) throw new AppError("not_found", "Enrollment not found");
+    if (expectedStep !== undefined && Number(row.current_step) !== expectedStep) throw new AppError("conflict", "This step was just sent");
     const steps = JSON.parse(row.sequence_steps as string) as { delay_days: number }[];
     const nextIdx = Number(row.current_step) + 1;
     const now = Date.now();
@@ -4974,6 +5168,20 @@ export class WorkspaceDO extends DurableObject<Env> {
     if (startAt < now - 60_000 || startAt > now + 31 * DAY) {
       throw new AppError("validation", "Choose an upcoming time slot within the next 30 days");
     }
+    // Only the link's own slots: right weekday, inside its hours (in its time zone), on its grid.
+    const rules = {
+      days_of_week: JSON.parse(String(row.days_of_week ?? "[1,2,3,4,5]")) as number[],
+      start_hour: Number(row.start_hour),
+      end_hour: Number(row.end_hour),
+      duration_min: Number(row.duration_min),
+      timezone: String(row.timezone || "UTC"),
+    };
+    if (!isValidSlot(rules, startAt)) throw new AppError("validation", "That time isn't one of this link's available slots. Please pick another.");
+    // A link can't be used to flood a calendar (or send confirmation emails) without limit.
+    const today = Number(
+      this.sql.exec(`SELECT count(*) AS n FROM bookings WHERE link_id = ? AND created_at > ?`, row.id, now - DAY).one().n,
+    );
+    if (today >= MAX_BOOKINGS_PER_LINK_PER_DAY) throw new AppError("rate_limited", "This booking page has reached today's limit. Please try again tomorrow.");
 
     const hostUserId = row.user_id as string;
     const email = input.email.trim().toLowerCase();
@@ -5635,6 +5843,13 @@ export class WorkspaceDO extends DurableObject<Env> {
       actor,
     );
     this.sql.exec(`UPDATE quotes SET revision_group_id = ?, revision_number = ? WHERE id = ?`, groupId, maxRev + 1, created.id as string);
+    // Links to earlier revisions stop working: a customer must not accept an outdated price.
+    this.sql.exec(
+      `UPDATE quotes SET share_enabled = 0, updated_at = ? WHERE revision_group_id = ? AND id <> ? AND share_enabled = 1 AND status NOT IN ('accepted', 'declined')`,
+      Date.now(),
+      groupId,
+      created.id as string,
+    );
     return this.getQuote(created.id as string);
   }
 
@@ -5658,7 +5873,7 @@ export class WorkspaceDO extends DurableObject<Env> {
       `SELECT q.id, q.number, q.title, q.valid_until, q.currency, q.total_minor, q.sent_to, q.share_enabled, q.created_by,
               d.name AS deal_name, d.owner_id, p.email AS person_email, p.first_name, p.last_name
        FROM quotes q
-       JOIN deals d ON d.id = q.deal_id
+       JOIN deals d ON d.id = q.deal_id AND d.deleted_at IS NULL
        LEFT JOIN people p ON p.id = d.person_id AND p.deleted_at IS NULL
        WHERE q.deleted_at IS NULL AND q.status = 'sent' AND q.expiry_nudged_at IS NULL
          AND q.valid_until IS NOT NULL AND q.valid_until >= ? AND q.valid_until <= ?
@@ -5669,7 +5884,8 @@ export class WorkspaceDO extends DurableObject<Env> {
     return rows
       .map((r) => {
         const email = (r.sent_to as string | null) || (r.person_email as string | null);
-        if (!email) return null;
+        // Erased people leave "[erased]" behind: only real addresses get a reminder.
+        if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return null;
         return {
           id: r.id,
           number: r.number,
@@ -5687,8 +5903,14 @@ export class WorkspaceDO extends DurableObject<Env> {
       .filter((x): x is NonNullable<typeof x> => x !== null);
   }
 
-  async markQuoteExpiryNudged(id: string, now = Date.now()): Promise<void> {
-    this.sql.exec(`UPDATE quotes SET expiry_nudged_at = ? WHERE id = ?`, now, id);
+  /** Claim a quote's expiry reminder before sending it; false if another run already did. */
+  async markQuoteExpiryNudged(id: string, now = Date.now()): Promise<boolean> {
+    return this.sql.exec(`UPDATE quotes SET expiry_nudged_at = ? WHERE id = ? AND expiry_nudged_at IS NULL`, now, id).rowsWritten > 0;
+  }
+
+  /** The reminder couldn't be sent: let the next run try again. */
+  async unmarkQuoteExpiryNudged(id: string): Promise<void> {
+    this.sql.exec(`UPDATE quotes SET expiry_nudged_at = NULL WHERE id = ?`, id);
   }
 
   // ---------------------------------------------------------------- scheduled report emails

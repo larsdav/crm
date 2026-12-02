@@ -57,6 +57,7 @@ function DeleteWorkspace({ name }: { name: string }) {
     mutationFn: () => api(`/w/${wid}`, { method: "DELETE", body: { confirm_name: name } }),
     onSuccess: async () => {
       localStorage.removeItem("last-workspace");
+      qc.removeQueries({ queryKey: ["session-probe"] });
       await qc.invalidateQueries({ queryKey: ["me"] });
       navigate({ to: "/" });
     },

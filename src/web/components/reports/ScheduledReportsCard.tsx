@@ -150,8 +150,8 @@ export function ScheduledReportsCard({
               {(p) => <Input {...p} required value={schedName} onChange={(e) => setSchedName(e.target.value)} placeholder="e.g. Monday Pipeline Brief" />}
             </Field>
           </div>
-          <Field label="Recipients" hint="Comma-separated email addresses">
-            {(p) => <Input {...p} required value={recipientsRaw} onChange={(e) => setRecipientsRaw(e.target.value)} placeholder="exec@company.com, ops@company.com" />}
+          <Field label="Recipients" hint="Comma-separated emails of people in this workspace">
+            {(p) => <Input {...p} required value={recipientsRaw} onChange={(e) => setRecipientsRaw(e.target.value)} placeholder="you@company.com, manager@company.com" />}
           </Field>
           <div className="grid gap-3 sm:grid-cols-3">
             <Field label="Cadence">

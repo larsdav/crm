@@ -219,6 +219,19 @@ npm run deploy
 - **Per-IP ceiling.** The zone is on the Free plan, which allows one edge rate-limit rule, so the general cap is in the Worker: 1,500 API requests a minute per IP, checked before any database work.
 - **Daily caps.** Emails sent from the CRM: 100 per user and 500 per workspace per day. Website lookups: 300 per workspace per day.
 
+## December 2026 sweep: behaviour to know about
+
+- **Sequence emails** carry an unsubscribe link and one-click `List-Unsubscribe` headers. Unsubscribing puts the address (stored as a hash, so it survives erasure) on the workspace's suppression list and pauses its sequences; the person page shows `email_unsubscribed`.
+- **Steps are claimed before sending.** A sequence step or quote reminder is marked as sent before the email goes out, and put back only if the send itself fails, so retries and overlapping runs never send twice.
+- **Hourly work** (sequences, quote reminders, scheduled reports) is queued per workspace on `crm-jobs` (`kind: "hourly"`), like nightly backups.
+- **Scheduled reports** go to workspace members only, and run with their creator's visibility.
+- **Email limits** (100 per user per day, plus the per-minute limit) now cover invites, "send next" on sequences and "send report now"; invites are capped at 50 per workspace per day; API keys can't send email.
+- **Owner-only mode** now also covers quotes, dashboard, reports, duplicates, AI summaries, suggestions, website and public-record lookups, and related lists on record pages.
+- **Public quote links** can't accept an expired quote or one replaced by a newer revision; revising turns off the old link.
+- **Booking links** accept only their own slots, computed in the link's time zone (DST-aware) on both the page and the server; 40 bookings per link per day.
+- **Login codes:** only the newest code for an email works; 10 wrong codes in an hour locks the code path (the emailed link still works).
+- **Inbound email** identifies the member by the authenticated From header, not the envelope sender.
+
 ## Sign-in methods
 
 - **Email link** (always on) with Turnstile bot protection.

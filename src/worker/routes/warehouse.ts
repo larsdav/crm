@@ -10,6 +10,7 @@
  * signing keys) and internal bookkeeping tables are never included.
  */
 import { Hono } from "hono";
+import { neutralizeFormula } from "../../shared/csv-safe";
 import { z } from "zod";
 import { type AppEnv, type Ctx, hasRole, parse, workspaceStub } from "../lib/context";
 import { AppError } from "../lib/errors";
@@ -31,7 +32,8 @@ function requireWarehouseAccess(c: Ctx) {
 /** RFC 4180 field: quote when needed; objects become JSON text. */
 export function csvField(v: unknown): string {
   if (v === null || v === undefined) return "";
-  const s = typeof v === "object" ? JSON.stringify(v) : String(v);
+  // Text can come from public forms; numbers are written as they are.
+  const s = typeof v === "object" ? JSON.stringify(v) : typeof v === "string" ? neutralizeFormula(v) : String(v);
   return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 

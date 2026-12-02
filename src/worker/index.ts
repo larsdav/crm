@@ -7,9 +7,6 @@ export { AutomationWorkflow } from "./workflows";
 export { ExportWorkflow, RestoreWorkflow, WorkspaceDeletionWorkflow } from "./jobs";
 // The entry module may only export handlers and classes (Workers runtime rule), so constants live elsewhere.
 import { DIGEST_CRON, dueDigests } from "./digest";
-import { runQuoteExpiryNudges } from "./lib/quote-nudges";
-import { runScheduledReports } from "./lib/report-scheduler";
-import { runScheduledSequences } from "./lib/sequence-runner";
 
 export default {
   fetch: app.fetch,
@@ -34,13 +31,9 @@ export default {
     if (controller.cron === DIGEST_CRON) {
       const due = await dueDigests(env, now);
       for (let i = 0; i < due.length; i += 100) await env.JOBS.sendBatch(due.slice(i, i + 100).map((d) => ({ body: { kind: "digest" as const, ...d } })));
-      ctx.waitUntil(
-        Promise.allSettled([
-          runScheduledSequences(env, now),
-          runQuoteExpiryNudges(env, now),
-          runScheduledReports(env, now),
-        ]),
-      );
+      // One message per workspace: each gets its own invocation and retries, so the hourly work
+      // keeps up as customers are added instead of timing out partway through the list.
+      await enqueueHourly(env, now);
       return;
     }
     ctx.waitUntil(purgeExpired(env, now));
@@ -76,6 +69,19 @@ export async function enqueueBackups(env: Env, date: string): Promise<number> {
     const { results } = await env.DB.prepare(`SELECT id FROM workspaces WHERE id > ? ORDER BY id LIMIT 100`).bind(after).all<{ id: string }>();
     if (!results.length) return queued;
     await env.JOBS.sendBatch(results.map((w) => ({ body: { kind: "backup", workspace_id: w.id, date } satisfies QueueMessage })));
+    queued += results.length;
+    after = results[results.length - 1].id;
+  }
+}
+
+/** Queue one "hourly" message per workspace (sequences, quote reminders, scheduled reports). */
+export async function enqueueHourly(env: Env, at: number): Promise<number> {
+  let after = "";
+  let queued = 0;
+  for (;;) {
+    const { results } = await env.DB.prepare(`SELECT id FROM workspaces WHERE id > ? ORDER BY id LIMIT 100`).bind(after).all<{ id: string }>();
+    if (!results.length) return queued;
+    await env.JOBS.sendBatch(results.map((w) => ({ body: { kind: "hourly", workspace_id: w.id, at } satisfies QueueMessage })));
     queued += results.length;
     after = results[results.length - 1].id;
   }

@@ -709,4 +709,46 @@ export const TENANT_MIGRATIONS: string[] = [
   ALTER TABLE activities ADD COLUMN updated_at INTEGER;
   CREATE INDEX activities_pinned ON activities(pinned) WHERE pinned = 1 AND deleted_at IS NULL;
   `,
+  /* 19: indexes for list sorts, owner filters, trash, notifications, bookings and retention (each checked with EXPLAIN QUERY PLAN) */ `
+  -- "Name A-Z" and "Newest" sorts, and the default task order, without sorting the whole table.
+  CREATE INDEX people_name ON people(lower(first_name || ' ' || coalesce(last_name, '')), id) WHERE deleted_at IS NULL;
+  CREATE INDEX deals_name ON deals(lower(name), id) WHERE deleted_at IS NULL;
+  CREATE INDEX tasks_name ON tasks(lower(title), id) WHERE deleted_at IS NULL;
+  CREATE INDEX tasks_due_open ON tasks(coalesce(due_at, 9007199254740991), id) WHERE deleted_at IS NULL AND done_at IS NULL;
+  CREATE INDEX people_created ON people(created_at DESC, id DESC);
+  CREATE INDEX companies_created ON companies(created_at DESC, id DESC);
+  CREATE INDEX deals_created ON deals(created_at DESC, id DESC);
+  -- Owner filters (and every list in owner-only mode), plus "closing soon" on Today and in digests.
+  CREATE INDEX people_owner ON people(owner_id, updated_at DESC, id DESC);
+  CREATE INDEX companies_owner ON companies(owner_id, updated_at DESC, id DESC);
+  CREATE INDEX deals_owner ON deals(owner_id, updated_at DESC, id DESC);
+  CREATE INDEX deals_owner_close ON deals(owner_id, close_date) WHERE deleted_at IS NULL AND close_date IS NOT NULL;
+  -- Trash list and the nightly purge.
+  CREATE INDEX people_trash ON people(deleted_at) WHERE deleted_at IS NOT NULL;
+  CREATE INDEX companies_trash ON companies(deleted_at) WHERE deleted_at IS NOT NULL;
+  CREATE INDEX deals_trash ON deals(deleted_at) WHERE deleted_at IS NOT NULL;
+  CREATE INDEX tasks_trash ON tasks(deleted_at) WHERE deleted_at IS NOT NULL;
+  CREATE INDEX records_trash ON records(deleted_at) WHERE deleted_at IS NOT NULL;
+  CREATE INDEX activities_trash ON activities(deleted_at) WHERE deleted_at IS NOT NULL;
+  -- Newest notifications first (the old index put read_at between user and time).
+  CREATE INDEX notifications_user_recent ON notifications(user_id, created_at DESC);
+  -- Audit-log retention, booking availability and conflicts, erasure.
+  CREATE INDEX events_at ON events(at);
+  CREATE INDEX bookings_host ON bookings(host_user_id, start_at);
+  CREATE INDEX reply_tokens_person ON reply_tokens(person_id);
+  `,
+  /* 20: unsubscribe for sequence emails. Suppressions hold a hash of the address, so an opt-out is still honoured after the person is erased. */ `
+  CREATE TABLE email_suppressions (
+    email_hash TEXT PRIMARY KEY,
+    reason TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+  CREATE TABLE unsubscribe_tokens (
+    token TEXT PRIMARY KEY,
+    person_id TEXT NOT NULL,
+    email_hash TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX unsubscribe_tokens_person ON unsubscribe_tokens(person_id);
+  `,
 ];

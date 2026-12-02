@@ -103,6 +103,12 @@ export function requireRole(c: Ctx, min: Role) {
   if (!hasRole(c.get("membership").role, min)) throw new AppError("forbidden", "You don't have permission to do that");
 }
 
+/** Who is looking, for owner-only visibility: admins and owners see everything. */
+export function viewerOf(c: Ctx): { userId: string; isAdmin: boolean } {
+  const r = c.get("membership").role;
+  return { userId: c.get("user").id, isAdmin: r === "owner" || r === "admin" };
+}
+
 export function workspaceStub(env: Env, workspaceId: string) {
   return env.WORKSPACE.getByName(workspaceId);
 }

@@ -17,7 +17,7 @@ import {
   recordInput,
   timelineFilterSchema,
 } from "../../shared/schema";
-import { type AppEnv, type Ctx, jsonBody, parse, parseIfMatch, requireRole, workspaceStub } from "../lib/context";
+import { type AppEnv, type Ctx, jsonBody, parse, parseIfMatch, requireRole, workspaceStub, viewerOf } from "../lib/context";
 import { dispatchChatAlerts } from "../lib/chat-alerts";
 import { AppError } from "../lib/errors";
 import { sendActionEmail } from "../lib/mail";
@@ -29,10 +29,7 @@ export const crm = new Hono<AppEnv>();
 
 const stub = (c: Ctx) => workspaceStub(c.env, c.get("membership").workspace_id);
 const actor = (c: Ctx) => ({ id: c.get("user").id });
-const viewer = (c: Ctx) => {
-  const r = c.get("membership").role;
-  return { userId: c.get("user").id, isAdmin: r === "owner" || r === "admin" };
-};
+const viewer = viewerOf;
 const objectType = (c: Ctx): ObjectType => parse(objectTypeSchema, c.req.param("type"));
 const ID = /^[0-9A-HJKMNP-TV-Z]{26}$/;
 const recordId = (c: Ctx) => {

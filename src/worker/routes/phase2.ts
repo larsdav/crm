@@ -21,7 +21,7 @@ import {
   webhookInput,
 } from "../../shared/schema";
 import { emailSettingsInput } from "../../shared/extras";
-import { type AppEnv, type Ctx, jsonBody, parse, requireRole, workspaceStub } from "../lib/context";
+import { type AppEnv, type Ctx, jsonBody, parse, requireRole, workspaceStub, viewerOf } from "../lib/context";
 import { prepareTrackedEmail } from "../lib/email-tracking";
 import { AppError } from "../lib/errors";
 import { isSafeOutboundUrl } from "../lib/net";
@@ -143,7 +143,7 @@ phase2.get("/duplicates/:type", async (c) => {
   requireRole(c, "member");
   const type = c.req.param("type");
   if (type !== "people" && type !== "companies") throw new AppError("not_found", "Not found");
-  return c.json({ groups: await stub(c).findDuplicates(type) });
+  return c.json({ groups: await stub(c).findDuplicates(type, undefined, viewerOf(c)) });
 });
 phase2.post("/:type{people|companies}/:id/merge", async (c) => {
   requireRole(c, "member");

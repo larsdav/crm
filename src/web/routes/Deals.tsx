@@ -29,6 +29,7 @@ import { invalidateRecords, useFields, useMembers, usePipelines } from "../lib/h
 import { BOARD_LIMIT, boardQuery } from "../lib/queries";
 import type { ListFilter } from "../../shared/extras";
 import { dealSignals } from "../../shared/health";
+import { StageBadge } from "../components/StageBadge";
 import { ListHeader, useDebouncedState } from "./ListPage";
 
 const DAY = 86_400_000;
@@ -284,6 +285,8 @@ function DealsTable({
         <RecordTable
           wid={wid}
           type="deals"
+          // Bulk actions only ever apply to rows the person can see.
+          onQueryChange={() => setSelected(new Set())}
           params={{
             pipeline_id: pipelineId,
             q: q || undefined,
@@ -307,9 +310,6 @@ function DealsTable({
   );
 }
 
-export function StageBadge({ kind, name }: { kind: string; name: string }) {
-  return <Badge tone={kind === "won" ? "success" : kind === "lost" ? "danger" : "accent"}>{name}</Badge>;
-}
 
 /** Board-shaped placeholder: the same columns, headers and cards the board renders. */
 function BoardSkeleton({ columns = 5 }: { columns?: number }) {
@@ -728,3 +728,5 @@ const DealCardBody = memo(function DealCardBody({ deal, wid }: { deal: Rec; wid:
     </div>
   );
 });
+
+export { StageBadge };

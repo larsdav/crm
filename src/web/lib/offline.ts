@@ -43,6 +43,12 @@ export async function clearOfflineData(): Promise<void> {
   } catch {
     // IndexedDB can be unavailable (private mode): nothing was saved then.
   }
+  // Unsent note drafts are this person's too: they don't stay on a shared device after sign-out.
+  try {
+    for (const k of Object.keys(localStorage)) if (k.startsWith("clearline-draft:")) localStorage.removeItem(k);
+  } catch {
+    // Storage blocked: nothing was kept.
+  }
 }
 
 const subscribe = (cb: () => void) => {

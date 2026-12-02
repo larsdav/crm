@@ -146,6 +146,7 @@ export function purgeOneDeletedRecord(
     sql.exec(`UPDATE records SET person_id = NULL WHERE person_id = ?`, id);
     sql.exec(`DELETE FROM sequence_enrollments WHERE person_id = ?`, id);
     sql.exec(`DELETE FROM reply_tokens WHERE person_id = ?`, id);
+    sql.exec(`DELETE FROM unsubscribe_tokens WHERE person_id = ?`, id);
   } else if (type === "companies") {
     sql.exec(`UPDATE people SET company_id = NULL WHERE company_id = ?`, id);
     sql.exec(`UPDATE deals SET company_id = NULL WHERE company_id = ?`, id);
@@ -171,16 +172,19 @@ export function purgeTrashRecords(
   sql: SqlStorage,
   cutoffMs: number | null,
   unindex: (objectType: string, objectId: string) => void,
-): TrashPurgeResult {
+  /** At most this many rows per call, so each call fits in one short transaction; call again until `more` is false. */
+  limit = 500,
+): TrashPurgeResult & { more: boolean } {
   const r2_keys: string[] = [];
   const activity_ids: string[] = [];
   let deleted = 0;
+  let budget = limit;
+  const cutoff = cutoffMs ?? Number.MAX_SAFE_INTEGER;
 
   for (const type of ALL_TYPES) {
-    const rows =
-      cutoffMs === null
-        ? sql.exec(`SELECT id FROM ${type} WHERE deleted_at IS NOT NULL`).toArray()
-        : sql.exec(`SELECT id FROM ${type} WHERE deleted_at IS NOT NULL AND deleted_at < ?`, cutoffMs).toArray();
+    if (budget <= 0) break;
+    const rows = sql.exec(`SELECT id FROM ${type} WHERE deleted_at IS NOT NULL AND deleted_at < ? LIMIT ?`, cutoff, budget).toArray();
+    budget -= rows.length;
     for (const r of rows) {
       const res = purgeOneDeletedRecord(sql, type, r.id as string, unindex);
       r2_keys.push(...res.r2_keys);
@@ -190,10 +194,8 @@ export function purgeTrashRecords(
   }
 
   // Also purge soft-deleted activities past retention (or all on Empty Trash).
-  const delActs =
-    cutoffMs === null
-      ? sql.exec(`SELECT id, metadata FROM activities WHERE deleted_at IS NOT NULL`).toArray()
-      : sql.exec(`SELECT id, metadata FROM activities WHERE deleted_at IS NOT NULL AND deleted_at < ?`, cutoffMs).toArray();
+  const delActs = budget > 0 ? sql.exec(`SELECT id, metadata FROM activities WHERE deleted_at IS NOT NULL AND deleted_at < ? LIMIT ?`, cutoff, budget).toArray() : [];
+  budget -= delActs.length;
   for (const a of delActs) {
     const aid = a.id as string;
     if (a.metadata) {
@@ -211,7 +213,7 @@ export function purgeTrashRecords(
     unindex("activities", aid);
   }
 
-  return { deleted, r2_keys, activity_ids };
+  return { deleted, r2_keys, activity_ids, more: budget <= 0 };
 }
 
 export function trashRetentionCutoff(now: number): number {

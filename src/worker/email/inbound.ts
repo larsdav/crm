@@ -25,18 +25,25 @@ export async function handleInboundEmail(message: ForwardableEmailMessage, env: 
   const token = replyTokenFromAddress(message.to);
   if (token) return handleReply(message, env, workspace.id, alias, token);
 
-  const sender = message.from.toLowerCase();
   const { results: members } = await env.DB.prepare(
     `SELECT u.id, u.email, m.role FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.workspace_id = ?`,
   )
     .bind(workspace.id)
     .all<{ id: string; email: string; role: string }>();
-  const actor = members.find((m) => m.email === sender);
-  if (!actor || actor.role === "viewer") return message.setReject("Sender is not allowed to log to this workspace");
+  const envelope = message.from.toLowerCase();
+  if (!members.some((m) => m.email === envelope && m.role !== "viewer")) return message.setReject("Sender is not allowed to log to this workspace");
 
   const raw = await new Response(message.raw).arrayBuffer();
   const parsed = await PostalMime.parse(raw);
-  if (!senderAuthenticated(trustedAuthResults(parsed.headers, message.headers), sender)) return message.setReject("Sender could not be authenticated");
+  // Identify the member by the From header, which DKIM signs and DMARC checks: the envelope sender
+  // alone is whatever the sending server claims. Otherwise a DKIM-valid message from the attacker's
+  // own account at a shared provider (gmail.com) could pass as any member who uses that provider.
+  const sender = (parsed.from?.address ?? "").toLowerCase();
+  const actor = members.find((m) => m.email === sender);
+  if (!actor || actor.role === "viewer" || sender !== envelope) return message.setReject("Sender is not allowed to log to this workspace");
+  if (!senderAuthenticated(trustedAuthResults(parsed.headers, message.headers), sender, { envelopeSender: envelope })) {
+    return message.setReject("Sender could not be authenticated");
+  }
   const messageId = (parsed.messageId ?? `<${ulid()}@generated>`).slice(0, 500);
 
   const stub = env.WORKSPACE.getByName(workspace.id);

@@ -261,6 +261,7 @@ export function Dialog({
   wide?: boolean;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const pressedBackdrop = useRef(false);
   const titleId = useId();
   useEffect(() => {
     const d = ref.current;
@@ -277,7 +278,13 @@ export function Dialog({
       ref={ref}
       aria-labelledby={titleId}
       onClose={onClose}
-      onClick={(e) => e.target === ref.current && onClose()}
+      // Close on a click on the backdrop only when the press also started there: a text selection
+      // dragged out of a field and released outside the dialog must not throw away the form.
+      onMouseDown={(e) => (pressedBackdrop.current = e.target === ref.current)}
+      onClick={(e) => {
+        if (e.target === ref.current && pressedBackdrop.current) onClose();
+        pressedBackdrop.current = false;
+      }}
       className={cx(
         "m-auto max-h-[90dvh] w-[calc(100%-2rem)] overflow-y-auto rounded-[var(--radius-card)] border border-border bg-bg p-0 text-fg shadow-2xl",
         wide ? "max-w-3xl" : "max-w-lg",

@@ -31,7 +31,9 @@ const PUBLIC = new Set([
 /** Token-authenticated endpoints that mail providers or embedded web forms POST to: no cookies involved, so no CSRF risk. */
 const CSRF_EXEMPT = new Set(["/api/digest/unsubscribe"]);
 const isCsrfExempt = (path: string) =>
-  CSRF_EXEMPT.has(path) || /^\/api\/public\/forms\/[0-9A-HJKMNP-TV-Z]{26}\/[A-Za-z0-9_-]{16,120}\/submit$/.test(path);
+  CSRF_EXEMPT.has(path) ||
+  /^\/api\/public\/forms\/[0-9A-HJKMNP-TV-Z]{26}\/[A-Za-z0-9_-]{16,120}\/submit$/.test(path) ||
+  /^\/api\/public\/unsubscribe\/[0-9A-HJKMNP-TV-Z]{26}\/[A-Za-z0-9_-]{16,120}$/.test(path);
 const isPublic = (path: string) =>
   PUBLIC.has(path) || path.startsWith("/api/public/") || /^\/api\/auth\/oauth\/[a-z]+\/(start|callback)$/.test(path);
 const WORKSPACE_PATH = /^\/api\/w\/([0-9A-HJKMNP-TV-Z]{26})(?:\/|$)/;

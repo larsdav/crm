@@ -69,16 +69,19 @@ export function EditableField({
     committing.current = true;
     const next = parse();
     const changed = next !== (value ?? null);
+    let failed = false;
     try {
       if (changed && !(typeof next === "number" && Number.isNaN(next))) {
         setSaving(true);
         await onSave(next);
       }
     } catch {
-      // The caller already surfaced the error (toast); keep the old value.
+      // The caller already showed why (toast). Stay in the editor with what was typed, so it
+      // can be fixed and saved again (Esc discards it) instead of having to retype it.
+      failed = true;
     } finally {
       setSaving(false);
-      setEditing(false);
+      if (!failed) setEditing(false);
       committing.current = false;
     }
   };

@@ -3,6 +3,7 @@ import { useParams } from "@tanstack/react-router";
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { PoweredByLegalFooter } from "../components/LegalFooter";
 import { Button, Card, cx, Field, Input, Spinner, Textarea } from "../components/ui";
+import { slotStarts } from "../../shared/booking";
 import { api } from "../lib/api";
 
 const TURNSTILE_SRC = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
@@ -63,40 +64,27 @@ interface BookingResult {
   ics: string;
 }
 
-/** Generate upcoming open slots in the browser's local view using the link's UTC availability window. */
+/**
+ * Upcoming open slots. The link's hours are in its own time zone (the same grid
+ * the server accepts); they are shown, and grouped by day, in the visitor's.
+ */
 function buildAvailableDays(link: PublicBookingData["link"], busy: PublicBookingData["busy"]) {
   const days: { dateKey: string; label: string; slots: { startAt: number; label: string }[] }[] = [];
   const now = Date.now() + 30 * 60_000; // at least 30 min notice
   const durMs = link.duration_min * 60_000;
-  const base = new Date();
-  base.setUTCHours(0, 0, 0, 0);
-
-  for (let offset = 0; offset < 14; offset++) {
-    const dayStart = new Date(base.getTime() + offset * 86_400_000);
-    const dow = dayStart.getUTCDay();
-    if (!link.days_of_week.includes(dow)) continue;
-
-    const slots: { startAt: number; label: string }[] = [];
-    for (let min = link.start_hour * 60; min + link.duration_min <= link.end_hour * 60; min += link.duration_min) {
-      const startAt = dayStart.getTime() + min * 60_000;
-      const endAt = startAt + durMs;
-      if (startAt < now) continue;
-      const overlaps = busy.some((b) => b.start_at < endAt && b.end_at > startAt);
-      if (overlaps) continue;
-      slots.push({
-        startAt,
-        label: new Date(startAt).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }),
-      });
+  for (const startAt of slotStarts(link, Date.now(), 15)) {
+    const endAt = startAt + durMs;
+    if (startAt < now || busy.some((b) => b.start_at < endAt && b.end_at > startAt)) continue;
+    const d = new Date(startAt);
+    const dateKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    let day = days.find((x) => x.dateKey === dateKey);
+    if (!day) {
+      day = { dateKey, label: d.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" }), slots: [] };
+      days.push(day);
     }
-    if (slots.length) {
-      days.push({
-        dateKey: dayStart.toISOString().slice(0, 10),
-        label: dayStart.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" }),
-        slots,
-      });
-    }
+    day.slots.push({ startAt, label: d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }) });
   }
-  return days;
+  return days.slice(0, 14);
 }
 
 export function PublicBookingPage() {

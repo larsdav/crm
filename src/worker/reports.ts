@@ -25,10 +25,19 @@ function bucketExpr(f: ReportField, bucket: "day" | "week" | "month" | "quarter"
 
 const toDay = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 
-export function compileReport(spec: ReportSpec, catalog: ReportObjectInfo[], ctx: { now: number; userId: string; defaultCurrency: string }): CompiledReport {
+export function compileReport(
+  spec: ReportSpec,
+  catalog: ReportObjectInfo[],
+  ctx: { now: number; userId: string; defaultCurrency: string; ownerOnly?: boolean },
+): CompiledReport {
   const { obj, field } = checkSpec(spec, catalog);
   const where: string[] = [BASE_WHERE[spec.object]];
   const args: (string | number)[] = [];
+  // Owner-only workspaces: a member's reports count only what they own (tasks: assigned to them; activities: theirs).
+  if (ctx.ownerOnly) {
+    where.push(`t.${spec.object === "tasks" ? "assignee_id" : spec.object === "activities" ? "actor_id" : "owner_id"} = ?`);
+    args.push(ctx.userId);
+  }
   if (spec.object === "records") {
     where.push("t.object_id = ?");
     args.push(obj.object_id!);

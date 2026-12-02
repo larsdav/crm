@@ -27,10 +27,13 @@ export function Home() {
   });
 
   useEffect(() => {
-    if (session.data?.signed_in) {
+    // Only when it's newer than what we have: an old probe would bring back a workspace
+    // that was just deleted or left.
+    const meAt = qc.getQueryState(["me"])?.dataUpdatedAt ?? 0;
+    if (session.data?.signed_in && session.dataUpdatedAt > meAt) {
       qc.setQueryData<Me>(["me"], { user: session.data.user, workspaces: session.data.workspaces });
     }
-  }, [session.data, qc]);
+  }, [session.data, session.dataUpdatedAt, qc]);
 
   const signedIn = Boolean(session.data?.signed_in);
 

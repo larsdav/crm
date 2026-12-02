@@ -6,6 +6,9 @@
 import { chunk, embed, extractFromEmail, vectorsEnabled, aiEnabled } from "./ai";
 import { isSafeOutboundUrl, signPayload } from "./lib/net";
 import { lookupCompany } from "./enrich";
+import { runWorkspaceQuoteNudges } from "./lib/quote-nudges";
+import { runWorkspaceReportSchedules } from "./lib/report-scheduler";
+import { runWorkspaceSequences } from "./lib/sequence-runner";
 import { deletePrefix } from "./jobs";
 import { batchesBySize } from "./lib/batch";
 import { sendDigest } from "./digest";
@@ -37,6 +40,8 @@ export type QueueMessage =
   | { kind: "purge"; workspace_id: string; r2_keys: string[]; vector_ids: string[] }
   /** Nightly backup and housekeeping for one workspace. */
   | { kind: "backup"; workspace_id: string; date: string }
+  /** Hourly work for one workspace: due sequence steps, quote expiry reminders, scheduled reports. */
+  | { kind: "hourly"; workspace_id: string; at: number }
   | { kind: "digest"; user_id: string; date: string };
 
 const MAX_CHUNKS = 4;
@@ -57,23 +62,52 @@ export async function handleQueue(batch: MessageBatch<QueueMessage>, env: Env): 
     }
     return;
   }
-  await Promise.all(
-    batch.messages.map((msg) => {
-      switch (msg.body.kind) {
-        case "webhook":
-          return deliver(msg as Message<Extract<QueueMessage, { kind: "webhook" }>>, env);
-        case "enrich":
-          return enrichJob(msg as Message<Extract<QueueMessage, { kind: "enrich" }>>, env);
-        case "digest":
-          return digestJob(msg as Message<Extract<QueueMessage, { kind: "digest" }>>, env);
-        case "purge":
-        case "backup":
-          return maintenanceJob(msg, env);
-        default:
-          return aiJob(msg, env);
-      }
-    }),
+  // Each message settles on its own: one failure must not fail the batch, which would redeliver
+  // messages that already went out (webhooks a receiver already got, emails already sent).
+  await Promise.allSettled(
+    batch.messages.map((msg) => handleOne(msg, env).catch((err) => {
+      console.error(JSON.stringify({ level: "error", where: "queue", message: describeForLog(msg.body), attempt: msg.attempts, error: String(err).slice(0, 300) }));
+      msg.retry({ delaySeconds: Math.min(60 * 2 ** Math.min(msg.attempts, 6), 3600) });
+    })),
   );
+}
+
+function handleOne(msg: Message<QueueMessage>, env: Env): Promise<void> {
+  switch (msg.body.kind) {
+    case "webhook":
+      return deliver(msg as Message<Extract<QueueMessage, { kind: "webhook" }>>, env);
+    case "enrich":
+      return enrichJob(msg as Message<Extract<QueueMessage, { kind: "enrich" }>>, env);
+    case "digest":
+      return digestJob(msg as Message<Extract<QueueMessage, { kind: "digest" }>>, env);
+    case "purge":
+    case "backup":
+      return maintenanceJob(msg, env);
+    case "hourly":
+      return hourlyJob(msg as Message<Extract<QueueMessage, { kind: "hourly" }>>, env);
+    default:
+      return aiJob(msg, env);
+  }
+}
+
+/**
+ * One workspace's hourly work. Each runner claims what it sends before sending, so a redelivered
+ * message can't send anything twice; a runner's failure is logged and doesn't stop the others.
+ */
+async function hourlyJob(msg: Message<Extract<QueueMessage, { kind: "hourly" }>>, env: Env): Promise<void> {
+  const { workspace_id: wid, at } = msg.body;
+  if (!(await workspaceExists(env, wid))) return msg.ack();
+  const results = await Promise.allSettled([
+    runWorkspaceSequences(env, wid, at),
+    runWorkspaceQuoteNudges(env, wid, at),
+    runWorkspaceReportSchedules(env, wid, at),
+  ]);
+  results.forEach((r, i) => {
+    if (r.status === "rejected") {
+      console.error(JSON.stringify({ level: "error", where: ["sequences", "quote-nudges", "report-schedules"][i], workspace: wid, error: String(r.reason).slice(0, 300) }));
+    }
+  });
+  msg.ack();
 }
 
 /**
@@ -83,6 +117,7 @@ export async function handleQueue(batch: MessageBatch<QueueMessage>, env: Env): 
  */
 export function describeForLog(m: QueueMessage): Record<string, unknown> {
   if (m.kind === "digest") return { kind: m.kind, user_id: m.user_id, date: m.date };
+  if (m.kind === "hourly") return { kind: m.kind, workspace_id: m.workspace_id, at: m.at };
   const base = { kind: m.kind, workspace_id: m.workspace_id };
   switch (m.kind) {
     case "webhook":

@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import { z } from "zod";
 import { reportSpec } from "../../shared/reports";
 import { aiEnabled, reportFromQuestion, ReportSpecError } from "../ai";
-import { type AppEnv, type Ctx, hasRole, jsonBody, parse, requireRole, workspaceStub } from "../lib/context";
+import { type AppEnv, type Ctx, hasRole, jsonBody, parse, requireRole, workspaceStub, viewerOf } from "../lib/context";
 import { AppError } from "../lib/errors";
 
 /** Reports: run a spec, ask in plain English, and save reports. Mounted at /api/w/:wid. */
@@ -23,7 +23,7 @@ reports.post("/reports/run", async (c) => {
   const { spec } = parse(z.object({ spec: reportSpec }), await jsonBody(c, 50_000));
   const rl = await c.env.RL_SEARCH.limit({ key: `user:${c.get("user").id}` });
   if (!rl.success) throw new AppError("rate_limited", "Slow down a little");
-  return c.json(await stub(c).runReport(spec, c.get("user").id));
+  return c.json(await stub(c).runReport(spec, c.get("user").id, undefined, viewerOf(c)));
 });
 
 /** Plain-English question -> validated spec -> result. The spec is returned so the UI can show and edit it. */
@@ -47,7 +47,7 @@ reports.post("/reports/ask", async (c) => {
     if (err instanceof ReportSpecError) throw new AppError("validation", `I couldn't turn that into a report (${err.message}). Try rephrasing, or build it below.`);
     throw new AppError("unavailable", "The AI service didn't respond. Try again in a moment, or build the report below.");
   }
-  return c.json({ spec, result: await stub(c).runReport(spec, c.get("user").id) });
+  return c.json({ spec, result: await stub(c).runReport(spec, c.get("user").id, undefined, viewerOf(c)) });
 });
 
 reports.get("/reports", async (c) => c.json({ items: await stub(c).listReports() }));

@@ -17,6 +17,7 @@ import {
   todayQuery,
   warm,
 } from "./lib/queries";
+import { RouteError } from "./components/RouteError";
 import { AppLauncher, Home } from "./routes/Home";
 
 const root = createRootRouteWithContext<{ queryClient: QueryClient }>()({ component: Outlet });
@@ -226,6 +227,7 @@ export const router = createRouter({
   // Supplied by <RouterProvider context={{ queryClient }}> in main.tsx.
   context: { queryClient: undefined! },
   defaultPreload: "intent",
+  defaultErrorComponent: RouteError,
   defaultPendingComponent: FullPageSpinner,
   defaultPendingMs: 250,
   defaultPendingMinMs: 300,

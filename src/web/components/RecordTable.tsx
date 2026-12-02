@@ -3,6 +3,7 @@ import { Link } from "@tanstack/react-router";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { type ReactNode, useEffect, useRef } from "react";
 import type { Rec } from "../lib/api";
+import { recordTitle } from "../lib/format";
 import { listQuery } from "../lib/queries";
 import { Button, cx, EmptyState, openRowLink, QueryError, ROW_LINK, Skeleton, Spinner } from "./ui";
 
@@ -29,6 +30,7 @@ export function RecordTable({
   onToggle,
   onToggleAll,
   onRows,
+  onQueryChange,
 }: {
   wid: string;
   type: string;
@@ -41,8 +43,19 @@ export function RecordTable({
   onToggle?: (id: string) => void;
   onToggleAll?: (ids: string[]) => void;
   onRows?: (rows: Rec[]) => void;
+  /** Called when the search, filters or sort change, e.g. to clear a selection of rows that are no longer listed. */
+  onQueryChange?: () => void;
 }) {
   const query = useInfiniteQuery({ ...listQuery(wid, type, params), placeholderData: (prev) => prev });
+  const paramsKey = JSON.stringify(params);
+  const firstParams = useRef(paramsKey);
+  const onQueryChangeRef = useRef(onQueryChange);
+  onQueryChangeRef.current = onQueryChange;
+  useEffect(() => {
+    if (paramsKey === firstParams.current) return;
+    firstParams.current = paramsKey;
+    onQueryChangeRef.current?.();
+  }, [paramsKey]);
   const rows = query.data?.pages.flatMap((p) => p.items) ?? [];
   const parentRef = useRef<HTMLDivElement>(null);
   const virtual = useVirtualizer({ count: rows.length, getScrollElement: () => parentRef.current, estimateSize: () => 44, overscan: 12 });
@@ -140,7 +153,7 @@ export function RecordTable({
                 <div role="cell" onClick={(e) => e.stopPropagation()}>
                   <input
                     type="checkbox"
-                    aria-label="Select row"
+                    aria-label={`Select ${recordTitle(type, r)}`}
                     className="size-4 accent-[var(--color-accent)]"
                     checked={isChecked}
                     onChange={() => onToggle?.(r.id)}

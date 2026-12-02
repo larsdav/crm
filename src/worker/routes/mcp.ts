@@ -12,7 +12,7 @@ import { Hono } from "hono";
 import { z } from "zod";
 import { companyInput, dealInput, personInput } from "../../shared/schema";
 import { dealSignals } from "../../shared/health";
-import { type AppEnv, type Ctx, jsonBody, workspaceStub } from "../lib/context";
+import { type AppEnv, type Ctx, jsonBody, workspaceStub, viewerOf } from "../lib/context";
 import { reportSpec } from "../../shared/reports";
 import { AppError, fromUnknown } from "../lib/errors";
 import { hybridSearch } from "../lib/search";
@@ -89,7 +89,7 @@ const TOOLS: Record<string, Tool> = {
     description:
       "Run a report: count, sum, average, min or max of a field over deals, people, companies, tasks, activities or custom-object records, optionally grouped (e.g. by stage, owner, or created_at per month) and filtered. Money is in minor units of the returned currency. Example: {\"object\":\"deals\",\"measure\":{\"fn\":\"sum\",\"field\":\"amount\"},\"group_by\":{\"field\":\"stage\"},\"filters\":[{\"field\":\"status\",\"op\":\"eq\",\"value\":\"open\"}]}. Call report_fields first to see the fields.",
     input: reportSpec,
-    run: async (c, a) => stub(c).runReport(a, c.get("user").id),
+    run: async (c, a) => stub(c).runReport(a, c.get("user").id, undefined, viewerOf(c)),
   },
   report_fields: {
     description: "List the objects and fields that run_report can use, with their types and known values.",
@@ -242,7 +242,7 @@ const TOOLS: Record<string, Tool> = {
     description: "Pipeline totals by stage, 6-month weighted forecast, 90-day win rate, and open deals with health warnings.",
     input: z.object({}),
     run: async (c) => {
-      const d = (await stub(c).dashboard({})) as Record<string, any>;
+      const d = (await stub(c).dashboard({}, undefined, viewerOf(c))) as Record<string, any>;
       return {
         currency: d.currency,
         by_stage: d.by_stage.map((s: any) => ({ stage: s.name, count: s.count, amount: s.amount / 100, weighted: Math.round(s.weighted) / 100 })),

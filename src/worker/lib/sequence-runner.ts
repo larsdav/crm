@@ -1,7 +1,7 @@
 import { renderEmailTemplate } from "../../shared/extras";
 import { workspaceStub } from "./context";
 import { prepareTrackedEmail } from "./email-tracking";
-import { replyAddress } from "./mail";
+import { replyAddress, withUnsubscribe } from "./mail";
 
 /** Check if `now` falls inside a sequence's configured local send window. */
 export function isWithinSendWindow(
@@ -46,6 +46,9 @@ export async function runWorkspaceSequences(env: Env, wid: string, now = Date.no
 
   let sentCount = 0;
   const userCache = new Map<string, { id: string; email: string; name: string | null } | null>();
+  // Outside their send window: look again in an hour, so they don't fill the batch and starve others.
+  const waiting = due.filter((item) => !isWithinSendWindow(now, item)).map((item) => item.enrollment_id);
+  if (waiting.length) await stub.deferEnrollments(waiting, now + 60 * 60 * 1000);
   for (const item of due) {
     if (!isWithinSendWindow(now, item)) continue;
     if (!(await stub.reserveDaily("email", undefined, now))) break;
@@ -60,8 +63,11 @@ export async function runWorkspaceSequences(env: Env, wid: string, now = Date.no
     if (!sender) continue;
 
     try {
-      const prep = (await stub.prepareNextSequenceStep(item.enrollment_id)) as unknown as {
+      // Claim first: the enrollment moves past this step before anything is sent.
+      const prep = (await stub.claimNextSequenceStep(item.enrollment_id)) as unknown as {
         enrollment_id: string;
+        step_index: number;
+        unsubscribe_token: string;
         step: { delay_days: number; subject: string; body: string };
         person: { id: string; first_name: string; last_name: string | null; email: string; company_name: string | null };
       };
@@ -73,7 +79,8 @@ export async function runWorkspaceSequences(env: Env, wid: string, now = Date.no
         sender_name: sender.name ?? sender.email,
       };
       const subject = renderEmailTemplate(prep.step.subject, vars);
-      const body = renderEmailTemplate(prep.step.body, vars);
+      const unsub = withUnsubscribe(env, ws.id, prep.unsubscribe_token, renderEmailTemplate(prep.step.body, vars));
+      const body = unsub.body;
       const emailCfg = await stub.emailSettings();
       const track = emailCfg.track_opens || emailCfg.track_clicks;
       const prepared = track
@@ -82,15 +89,26 @@ export async function runWorkspaceSequences(env: Env, wid: string, now = Date.no
             trackClicks: emailCfg.track_clicks,
           })
         : null;
-      const replyTo = await replyAddress(env, ws.id, ws.inbound_alias, prep.person.id, sender);
-      const sent = await env.EMAIL.send({
-        from: { email: env.MAIL_FROM, name: sender.name ?? ws.name },
-        replyTo,
-        to: prep.person.email,
-        subject,
-        text: body,
-        ...(prepared ? { html: prepared.html } : {}),
-      });
+      let sent: unknown;
+      let replyTo: Awaited<ReturnType<typeof replyAddress>>;
+      try {
+        replyTo = await replyAddress(env, ws.id, ws.inbound_alias, prep.person.id, sender);
+        sent = await env.EMAIL.send({
+          from: { email: env.MAIL_FROM, name: sender.name ?? ws.name },
+          replyTo,
+          to: prep.person.email,
+          subject,
+          text: body,
+          ...(prepared ? { html: prepared.html } : {}),
+          headers: unsub.headers,
+        });
+      } catch (err) {
+        // Not sent: give the step back so the next run tries again.
+        await stub.releaseSequenceStep(item.enrollment_id, prep.step_index);
+        throw err;
+      }
+      sentCount++;
+      // From here the email is out: problems recording it are logged, never a reason to send it again.
       const messageId = (sent as { messageId?: string } | void)?.messageId ?? null;
       const activity = (await stub.logOutboundEmail(
         {
@@ -114,29 +132,9 @@ export async function runWorkspaceSequences(env: Env, wid: string, now = Date.no
           links: prepared.links.map((l) => ({ token: l.token, target_url: l.targetUrl })),
         });
       }
-      await stub.advanceEnrollmentStep(item.enrollment_id);
-      sentCount++;
     } catch (err) {
       console.error(JSON.stringify({ level: "warn", where: "sequence-runner", wid, enrollment: item.enrollment_id, error: String(err) }));
     }
   }
   return sentCount;
-}
-
-/** Hourly cron runner across workspaces for automated follow-up sequences. */
-export async function runScheduledSequences(env: Env, now = Date.now()): Promise<number> {
-  let after = "";
-  let total = 0;
-  for (;;) {
-    const { results } = await env.DB.prepare(`SELECT id FROM workspaces WHERE id > ? ORDER BY id LIMIT 100`).bind(after).all<{ id: string }>();
-    if (!results.length) return total;
-    for (const w of results) {
-      try {
-        total += await runWorkspaceSequences(env, w.id, now);
-      } catch (err) {
-        console.error(JSON.stringify({ level: "error", where: "sequence-runner", workspace: w.id, error: String(err) }));
-      }
-    }
-    after = results[results.length - 1].id;
-  }
 }

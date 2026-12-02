@@ -47,6 +47,8 @@ export function DashboardPage() {
     queryFn: ({ signal }) => api<DashboardData>(`/w/${wid}/dashboard?${params}`, { signal }),
     // Changing a filter keeps the current numbers on screen (dimmed) until the new ones arrive.
     placeholderData: keepPreviousData,
+    // Live updates refresh it whenever data changes; recomputing on every tab switch is wasted work.
+    refetchOnWindowFocus: false,
   });
   const d = q.data;
   const cur = d?.currency ?? "USD";
@@ -438,6 +440,7 @@ function TeamLeaderboardCard({ wid, pipelineId, currency }: { wid: string; pipel
   const [days, setDays] = useState(30);
   const q = useQuery({
     queryKey: ["w", wid, "leaderboard", days, pipelineId ?? "", currency],
+    refetchOnWindowFocus: false, // refreshed by live updates
     queryFn: () => {
       const sp = new URLSearchParams({ days: String(days) });
       if (pipelineId) sp.set("pipeline_id", pipelineId);

@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { z } from "zod";
 import { aiEnabled, summarize, vectorsEnabled } from "../ai";
-import { type AppEnv, type Ctx, jsonBody, parse, requireRole, workspaceStub } from "../lib/context";
+import { type AppEnv, type Ctx, jsonBody, parse, requireRole, workspaceStub, viewerOf } from "../lib/context";
 import { AppError } from "../lib/errors";
 import { runEnrichment } from "../queue";
 import { fetchPublicRecord, RECORD_SOURCES, type RecordSource, samEnabled, searchPublicRecords } from "../records";
@@ -27,7 +27,7 @@ intel.post("/:type{people|companies|deals}/:id/summary", async (c) => {
   if (!aiEnabled(c.env)) throw new AppError("bad_request", "AI isn't enabled for this workspace");
   const type = c.req.param("type") as "people" | "companies" | "deals";
   const { refresh } = parse(z.object({ refresh: z.boolean().optional() }), await jsonBody(c, 1000));
-  const ctx = (await stub(c).summaryContext(type, recordId(c))) as unknown as { key: string; context: string; cached: Record<string, unknown> | null };
+  const ctx = (await stub(c).summaryContext(type, recordId(c), viewerOf(c))) as unknown as { key: string; context: string; cached: Record<string, unknown> | null };
   if (ctx.cached && !refresh) return c.json({ ...ctx.cached, cached: true });
   const rl = await c.env.RL_AI.limit({ key: `user:${c.get("user").id}` });
   if (!rl.success) throw new AppError("rate_limited", "Too many AI requests. Try again in a minute.");
@@ -38,7 +38,7 @@ intel.post("/:type{people|companies|deals}/:id/summary", async (c) => {
 });
 
 intel.get("/:type{people|companies|deals}/:id/suggestions", async (c) => {
-  return c.json({ items: await stub(c).listSuggestions(c.req.param("type"), recordId(c)) });
+  return c.json({ items: await stub(c).listSuggestions(c.req.param("type"), recordId(c), viewerOf(c)) });
 });
 
 intel.post("/suggestions/:id/:action{accept|dismiss}", async (c) => {
@@ -48,6 +48,13 @@ intel.post("/suggestions/:id/:action{accept|dismiss}", async (c) => {
 });
 
 /** Look the company's website up now (also happens automatically when a domain is added). */
+// Owner-only workspaces: lookups and public records act on a company the person must be able to see.
+intel.use("/companies/:id/*", async (c, next) => {
+  const v = viewerOf(c);
+  if (!v.isAdmin) await stub(c).assertVisible("companies", recordId(c), v);
+  await next();
+});
+
 intel.post("/companies/:id/enrich", async (c) => {
   requireRole(c, "member");
   const id = recordId(c);
@@ -113,5 +120,5 @@ intel.get("/dashboard", async (c) => {
     }),
     c.req.query(),
   );
-  return c.json(await stub(c).dashboard(q));
+  return c.json(await stub(c).dashboard(q, undefined, viewerOf(c)));
 });

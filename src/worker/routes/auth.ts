@@ -11,6 +11,8 @@ import { DAY, escapeHtml, randomSixDigitCode, randomToken, sha256, ulid } from "
 
 const LINK_TTL = 15 * 60 * 1000;
 const MAX_CODE_ATTEMPTS = 5;
+/** Wrong codes allowed per email per hour, summed over every code sent to it. */
+const MAX_CODE_FAILURES_PER_HOUR = 10;
 
 const codeHashFor = (email: string, code: string) => sha256(`login-code:${email}:${code}`);
 
@@ -49,11 +51,14 @@ auth.post("/auth/magic-link", async (c) => {
   const code = randomSixDigitCode();
   const now = Date.now();
   const [tokenHash, codeHash] = await Promise.all([sha256(token), codeHashFor(email, code)]);
-  await c.env.DB.prepare(
-    `INSERT INTO login_tokens (token_hash, email, created_at, expires_at, code_hash, code_attempts) VALUES (?, ?, ?, ?, ?, 0)`,
-  )
-    .bind(tokenHash, email, now, now + LINK_TTL, codeHash)
-    .run();
+  await c.env.DB.batch([
+    // Only the newest code is live: otherwise requesting many emails would give a guesser many codes to hit.
+    // Earlier links keep working (they are long random tokens, not guessable).
+    c.env.DB.prepare(`UPDATE login_tokens SET code_hash = NULL WHERE email = ? AND used_at IS NULL AND code_hash IS NOT NULL`).bind(email),
+    c.env.DB.prepare(
+      `INSERT INTO login_tokens (token_hash, email, created_at, expires_at, code_hash, code_attempts) VALUES (?, ?, ?, ?, ?, 0)`,
+    ).bind(tokenHash, email, now, now + LINK_TTL, codeHash),
+  ]);
 
   // The link opens a page with a button; the token is only consumed by POST,
   // so email link scanners that prefetch URLs can't burn it.
@@ -106,6 +111,13 @@ auth.post("/auth/verify-code", async (c) => {
   if (!byIp.success || !byEmail.success) throw new AppError("rate_limited", "Too many attempts. Try again in a minute.");
 
   const now = Date.now();
+  // Wrong codes for this email in the last hour, across every code sent: past the cap, only the link works.
+  const recent = await c.env.DB.prepare(`SELECT coalesce(sum(code_attempts), 0) AS n FROM login_tokens WHERE email = ? AND created_at > ?`)
+    .bind(email, now - 60 * 60 * 1000)
+    .first<{ n: number }>();
+  if ((recent?.n ?? 0) >= MAX_CODE_FAILURES_PER_HOUR) {
+    throw new AppError("rate_limited", "Too many wrong codes. Use the sign-in link in your email, or try the code again in an hour.");
+  }
   const hash = await codeHashFor(email, code);
   // Atomically consume the matching active token (which also invalidates its magic link).
   const row = await c.env.DB.prepare(
@@ -119,7 +131,7 @@ auth.post("/auth/verify-code", async (c) => {
     // Count failed guesses against all active codes for this email so re-sending cannot multiply guesses.
     await c.env.DB.prepare(
       `UPDATE login_tokens SET code_attempts = code_attempts + 1
-       WHERE email = ? AND used_at IS NULL AND expires_at > ? AND code_attempts < ?`,
+       WHERE email = ? AND used_at IS NULL AND expires_at > ? AND code_attempts < ? AND code_hash IS NOT NULL`,
     )
       .bind(email, now, MAX_CODE_ATTEMPTS)
       .run();
@@ -289,10 +301,10 @@ auth.delete("/me/sessions/:id", async (c) => {
   return c.json({ ok: true, revoked_current: current });
 });
 
-const unsubscribePage = (title: string, body: string) =>
+export const unsubscribePage = (title: string, body: string) =>
   `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title>
 <style>body{font-family:system-ui,sans-serif;max-width:480px;margin:15vh auto;padding:0 16px;color:#111;line-height:1.5}button{font:inherit;background:#4f46e5;color:#fff;border:0;border-radius:6px;padding:10px 18px;cursor:pointer}</style></head><body>${body}</body></html>`;
-const unsubscribeHeaders = { "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'" };
+export const unsubscribeHeaders = { "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'" };
 async function unsubscribeUser(c: Ctx): Promise<boolean> {
   const u = c.req.query("u") ?? "";
   const t = c.req.query("t") ?? "";

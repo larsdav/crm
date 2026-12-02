@@ -1,12 +1,12 @@
 /**
  * RFC 4180 CSV serialization with spreadsheet formula-injection neutralization.
  */
-const FORMULA_PREFIX = /^[=+\-@\t\r]/;
+import { neutralizeFormula } from "../../shared/csv-safe";
 
 export function csvCell(value: unknown): string {
   if (value === null || value === undefined) return "";
   let str = typeof value === "object" ? JSON.stringify(value) : String(value);
-  if (FORMULA_PREFIX.test(str)) str = `'${str}`;
+  str = neutralizeFormula(str);
   if (/[",\r\n]/.test(str)) return `"${str.replace(/"/g, '""')}"`;
   return str;
 }

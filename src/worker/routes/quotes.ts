@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { z } from "zod";
 import { productInput, quoteInput, quotePatch, quoteSettingsInput, type QuoteSettings } from "../../shared/quotes";
-import { type AppEnv, type Ctx, jsonBody, parse, parseIfMatch, requireRole, workspaceStub } from "../lib/context";
+import { type AppEnv, type Ctx, jsonBody, parse, parseIfMatch, requireRole, viewerOf, workspaceStub } from "../lib/context";
 import { AppError } from "../lib/errors";
 import { ensureQuotePdf, PdfUnavailable, quoteFilename, quoteHtml, renderQuotePdfBytes, storeQuotePdf } from "../quote-pdf";
 import { replyAddress } from "../lib/mail";
@@ -46,11 +46,22 @@ quotes.put("/quote-settings", async (c) => {
 quotes.get("/quotes", async (c) => {
   const deal = c.req.query("deal_id");
   if (deal && !ID.test(deal)) throw new AppError("validation", "Invalid deal id");
-  return c.json({ items: await stub(c).listQuotes(deal) });
+  return c.json({ items: await stub(c).listQuotes(deal, viewerOf(c)) });
 });
+
+// Owner-only workspaces: every action on a quote requires access to its deal. Admins skip the check.
+const checkQuote = async (c: Ctx, next: () => Promise<void>) => {
+  const v = viewerOf(c);
+  if (!v.isAdmin) await stub(c).assertQuoteVisible(idParam(c), v);
+  await next();
+};
+quotes.use("/quotes/:id", checkQuote);
+quotes.use("/quotes/:id/*", checkQuote);
 quotes.post("/quotes", async (c) => {
   requireRole(c, "member");
-  return c.json(await stub(c).createQuote(parse(quoteInput, await jsonBody(c, 500_000)), actor(c)), 201);
+  const input = parse(quoteInput, await jsonBody(c, 500_000));
+  await stub(c).assertVisible("deals", input.deal_id, viewerOf(c));
+  return c.json(await stub(c).createQuote(input, actor(c)), 201);
 });
 quotes.get("/quotes/:id", async (c) => c.json(await stub(c).getQuote(idParam(c))));
 quotes.patch("/quotes/:id", async (c) => {

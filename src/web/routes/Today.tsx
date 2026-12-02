@@ -7,7 +7,7 @@ import { api, type Rec } from "../lib/api";
 import { date, money, relative } from "../lib/format";
 import { invalidateRecords } from "../lib/hooks";
 import { todayQuery } from "../lib/queries";
-import { EditTaskDialog, snoozeDueAt } from "./Tasks";
+import { EditTaskDialog, snoozeDueAt } from "../components/TaskRow";
 
 
 export function Today() {
