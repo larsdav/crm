@@ -161,7 +161,13 @@ const SORTS = {
   updated_desc: { expr: () => "t.updated_at", dir: "DESC" },
   created_desc: { expr: () => "t.created_at", dir: "DESC" },
   name_asc: { expr: (t: ObjectType) => NAME_EXPR[t], dir: "ASC" },
+  name_desc: { expr: (t: ObjectType) => NAME_EXPR[t], dir: "DESC" },
+  activity_desc: { expr: () => "coalesce(t.last_activity_at, 0)", dir: "DESC" },
+  activity_asc: { expr: () => "coalesce(t.last_activity_at, 0)", dir: "ASC" },
+  amount_desc: { expr: () => "coalesce(t.amount_minor, 0)", dir: "DESC" },
+  amount_asc: { expr: () => "coalesce(t.amount_minor, 0)", dir: "ASC" },
   close_date_asc: { expr: () => "coalesce(t.close_date, '9999-12-31')", dir: "ASC" },
+  close_date_desc: { expr: () => "coalesce(t.close_date, '0000-01-01')", dir: "DESC" },
   due_asc: { expr: () => "coalesce(t.due_at, 9007199254740991)", dir: "ASC" },
 } as const;
 
@@ -326,6 +332,9 @@ export class WorkspaceDO extends DurableObject<Env> {
     }
 
     const sortKey = q.sort ?? (type === "tasks" ? "due_asc" : "updated_desc");
+    if ((/^(amount|close_date)_/.test(sortKey) && type !== "deals") || (sortKey.startsWith("activity_") && !["people", "companies", "deals"].includes(type))) {
+      throw new AppError("validation", `${type} can't be sorted that way`);
+    }
     const sort = SORTS[sortKey];
     const expr = sort.expr(type);
     const cmp = sort.dir === "DESC" ? "<" : ">";
@@ -1083,12 +1092,19 @@ export class WorkspaceDO extends DurableObject<Env> {
       const current = this.sql.exec(`SELECT * FROM ${type} WHERE id = ? AND deleted_at IS NULL`, id).toArray()[0];
       if (!current) throw new AppError("not_found", "Record not found");
       this.assertVisibleTo(type, current, viewer);
-      this.sql.exec(
-        `UPDATE ${type} SET deleted_at = ?, updated_at = ?, version = version + 1 WHERE id = ? AND deleted_at IS NULL`,
-        Date.now(),
-        Date.now(),
-        id,
-      );
+      const now = Date.now();
+      this.sql.exec(`UPDATE ${type} SET deleted_at = ?, updated_at = ?, version = version + 1 WHERE id = ? AND deleted_at IS NULL`, now, now, id);
+      // Its tasks go to the trash with it (same timestamp), so they leave Today, the digest and the
+      // calendar feed, and restoring the record brings exactly those tasks back.
+      if (type !== "tasks") {
+        this.sql.exec(
+          `UPDATE tasks SET deleted_at = ?, updated_at = ?, version = version + 1 WHERE related_type = ? AND related_id = ? AND deleted_at IS NULL`,
+          now,
+          now,
+          type,
+          id,
+        );
+      }
       this.event("deleted", type, id, actor.id);
       this.unindex(type, id);
     });
@@ -1102,6 +1118,15 @@ export class WorkspaceDO extends DurableObject<Env> {
       this.assertVisibleTo(type, row, viewer);
       this.assertUnique(type, row, id);
       this.sql.exec(`UPDATE ${type} SET deleted_at = NULL, updated_at = ?, version = version + 1 WHERE id = ?`, Date.now(), id);
+      if (type !== "tasks") {
+        this.sql.exec(
+          `UPDATE tasks SET deleted_at = NULL, updated_at = ?, version = version + 1 WHERE related_type = ? AND related_id = ? AND deleted_at = ?`,
+          Date.now(),
+          type,
+          id,
+          row.deleted_at,
+        );
+      }
       this.event("restored", type, id, actor.id);
       this.index(type, id);
     });

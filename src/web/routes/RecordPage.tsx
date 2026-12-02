@@ -21,6 +21,7 @@ import { Button, Card, cx, EmptyState, openRowLink, QueryError, ROW_LINK, Skelet
 import { api, ApiError, type FieldDef, type Rec } from "../lib/api";
 import { date, initials, money, personName, recordTitle, relative, TYPE_LABEL } from "../lib/format";
 import { invalidateConfig, invalidateRecords, useFields, useMembers, useObjects, usePipelines } from "../lib/hooks";
+import { OFFLINE_MUTATIONS, type PatchRecordVars } from "../lib/offlineMutations";
 import { type FullRecord, recordQuery } from "../lib/queries";
 import { DealQuotes } from "./DealQuotes";
 import { StageBadge } from "../components/StageBadge";
@@ -58,7 +59,9 @@ function RecordPageBody() {
     // Saves for one record run one after another, each sending the version the previous save
     // produced. Two quick edits therefore never conflict with each other.
     scope: { id: `record:${id}` },
-    mutationFn: (patch: Record<string, unknown>) =>
+    // Keyed so an edit made offline is still sent after a reload (see lib/offlineMutations).
+    mutationKey: OFFLINE_MUTATIONS.patchRecord,
+    mutationFn: ({ patch }: PatchRecordVars) =>
       api<Full>(`/w/${wid}/${type}/${id}`, { method: "PATCH", body: patch, version: qc.getQueryData<Full>(key)?.version ?? rec.data?.version }),
     onSuccess: (data) => {
       qc.setQueryData(key, (old: Full | undefined) => ({ ...data, related: old?.related ?? data.related }));
@@ -69,8 +72,8 @@ function RecordPageBody() {
       toast({ message: err.message, tone: "error" });
     },
   });
-  const set = (field: string) => (v: unknown) => save.mutateAsync({ [field]: v });
-  const setCustom = (k: string) => (v: unknown) => save.mutateAsync({ custom: { [k]: v } });
+  const set = (field: string) => (v: unknown) => save.mutateAsync({ wid, type: String(type), id, patch: { [field]: v } });
+  const setCustom = (k: string) => (v: unknown) => save.mutateAsync({ wid, type: String(type), id, patch: { custom: { [k]: v } } });
 
   const remove = useMutation({
     mutationFn: () => api(`/w/${wid}/${type}/${id}`, { method: "DELETE" }),

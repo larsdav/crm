@@ -19,12 +19,18 @@ const storePersister = createAsyncStoragePersister({
 });
 
 /**
- * Always saves; only restores when the app starts without a connection. Online,
- * pages load fresh as usual (no day-old data flashing up before the real thing).
+ * Always saves. Saved *pages* are only restored when the app starts without a connection (online,
+ * pages load fresh: no day-old data flashing up). Edits made offline that weren't sent yet are
+ * restored either way, so a reload doesn't lose them; main.tsx sends them once restored.
  */
 export const persister: typeof storePersister = {
   ...storePersister,
-  restoreClient: () => (navigator.onLine ? Promise.resolve(undefined) : storePersister.restoreClient()),
+  restoreClient: async () => {
+    const saved = await storePersister.restoreClient();
+    if (!saved || !navigator.onLine) return saved;
+    const mutations = saved.clientState.mutations ?? [];
+    return mutations.length ? { ...saved, clientState: { ...saved.clientState, queries: [] } } : undefined;
+  },
 };
 
 /** Only successful workspace and profile reads are kept; never search, directory or report runs. */

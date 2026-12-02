@@ -2,7 +2,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { useWorkspace } from "../../components/Shell";
-import { Badge, Button, Card, Field, FieldAction, Input, QueryError, SkeletonList, Textarea, TypeToConfirm, useConfirm, useToast } from "../../components/ui";
+import { Badge, Button, Card, Field, FieldAction, Input, QueryError, Select, SkeletonList, Textarea, TypeToConfirm, useConfirm, useToast } from "../../components/ui";
+import { getTheme, setTheme, type Theme } from "../../lib/theme";
 import { api, type NotifyPrefs, type SessionInfo } from "../../lib/api";
 import { relative } from "../../lib/format";
 import { useMe } from "../../lib/hooks";
@@ -15,11 +16,44 @@ export function AccountTab() {
   return (
     <>
       <Account />
+      <Appearance />
       <ActiveSessionsCard />
       {canEdit && <BookingLinksCard />}
       <CalendarFeedCard />
       <Passkeys />
     </>
+  );
+}
+
+/** Theme and keyboard shortcuts: personal, kept on this device. */
+function Appearance() {
+  const [theme, set] = useState<Theme>(getTheme);
+  return (
+    <Card title="Appearance">
+      <div className="flex flex-wrap items-end gap-4">
+        <Field label="Theme" hint="Saved on this device">
+          {(p) => (
+            <Select
+              {...p}
+              className="w-40"
+              value={theme}
+              onChange={(e) => {
+                const t = e.target.value as Theme;
+                set(t);
+                setTheme(t);
+              }}
+            >
+              <option value="system">Match system</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </Select>
+          )}
+        </Field>
+        <p className="pb-2 text-sm text-muted">
+          Press <kbd className="rounded border border-border bg-surface px-1.5 text-xs">?</kbd> anywhere to see keyboard shortcuts.
+        </p>
+      </div>
+    </Card>
   );
 }
 

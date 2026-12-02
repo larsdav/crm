@@ -1,5 +1,5 @@
 import { app } from "./app";
-import { handleInboundEmail } from "./email/inbound";
+import { receiveEmail } from "./email/inbound";
 import { backupWorkspace, handleQueue, type QueueMessage } from "./queue";
 
 export { WorkspaceDO } from "./do/workspace";
@@ -16,12 +16,7 @@ export default {
   },
 
   async email(message: ForwardableEmailMessage, env: Env, _ctx?: ExecutionContext) {
-    try {
-      await handleInboundEmail(message, env);
-    } catch (err) {
-      console.error(JSON.stringify({ level: "error", where: "email", error: String(err) }));
-      message.setReject("Temporary failure, please retry");
-    }
+    await receiveEmail(message, env);
   },
 
   /** Hourly: queue daily summaries. Nightly: queue a backup for every workspace and purge expired auth rows. */

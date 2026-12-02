@@ -232,6 +232,17 @@ npm run deploy
 - **Login codes:** only the newest code for an email works; 10 wrong codes in an hour locks the code path (the emailed link still works).
 - **Inbound email** identifies the member by the authenticated From header, not the envelope sender.
 
+### Follow-ups (same week)
+
+- **Lists keep their state in the URL** (`q`, `sort`, `owner`, `quiet`, `tag`, `filters`, `sv` for the saved view): Back restores a filtered list and filtered lists can be bookmarked or shared. People and Companies share one list component (`RecordList`); the Deals table uses the same `useListState` hook.
+- **Saved views** also keep the tag and "Quiet 14d+" filters and store the owner as `"me"`, so a shared "Mine" view means the viewer.
+- **Columns:** a "Columns" menu on People, Companies and the Deals table shows any built-in or custom field (remembered per workspace and list on this device). Headers sort where the API can: name (A–Z/Z–A), last activity, amount, close date (tenant migration 21 adds the indexes).
+- **Tasks follow their record to the trash** (same timestamp), so they leave Today, the digest and the calendar feed, and come back when the record is restored.
+- **Inbound email** is read once up front; if processing fails it's kept in R2 (`inbound-retry/`) and retried from `crm-jobs` (`kind: "inbound"`) instead of bouncing.
+- **Offline:** field edits, notes and completed tasks made offline are kept across reloads and sent on reconnect (`lib/offlineMutations.ts`).
+- **Theme:** Settings → Your account → Appearance (system, light, dark), on this device.
+- **Keyboard shortcuts** (press `?`): `⌘K` or `/` search, `c` create, `g` then `t/p/c/d/k/h/r/s` to go to a page, `j`/`k` to move through a list, `Enter` to open, `x` to select.
+
 ## Sign-in methods
 
 - **Email link** (always on) with Turnstile bot protection.

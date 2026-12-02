@@ -751,4 +751,13 @@ export const TENANT_MIGRATIONS: string[] = [
   );
   CREATE INDEX unsubscribe_tokens_person ON unsubscribe_tokens(person_id);
   `,
+  /* 21: sort lists by a column header (last activity, amount, close date; Z-A reuses the name indexes) */ `
+  CREATE INDEX people_activity ON people(coalesce(last_activity_at, 0), id) WHERE deleted_at IS NULL;
+  CREATE INDEX companies_activity ON companies(coalesce(last_activity_at, 0), id) WHERE deleted_at IS NULL;
+  CREATE INDEX deals_activity ON deals(coalesce(last_activity_at, 0), id) WHERE deleted_at IS NULL;
+  CREATE INDEX deals_amount ON deals(coalesce(amount_minor, 0), id) WHERE deleted_at IS NULL;
+  CREATE INDEX deals_close_asc ON deals(coalesce(close_date, '9999-12-31'), id) WHERE deleted_at IS NULL;
+  CREATE INDEX deals_close_desc ON deals(coalesce(close_date, '0000-01-01'), id) WHERE deleted_at IS NULL;
+  CREATE INDEX companies_name_live ON companies(lower(name), id) WHERE deleted_at IS NULL;
+  `,
 ];

@@ -3,6 +3,7 @@ import { Link } from "@tanstack/react-router";
 import { type CSSProperties, type FormEvent, type Ref, useEffect, useState } from "react";
 import { RECURRENCE_LABELS, TASK_RECURRENCES, type TaskRecurrence } from "../../shared/task-recurrence";
 import { api, type Rec } from "../lib/api";
+import { OFFLINE_MUTATIONS, type TaskDoneVars } from "../lib/offlineMutations";
 import { relative } from "../lib/format";
 import { invalidateRecords, useMembers } from "../lib/hooks";
 import { useWorkspace } from "./Shell";
@@ -257,14 +258,16 @@ export function TaskRow({
   const { canEdit } = useWorkspace();
   const [editing, setEditing] = useState(false);
   const toggle = useMutation({
-    mutationFn: (done: boolean) => api(`/w/${wid}/tasks/${task.id}`, { method: "PATCH", body: { done } }),
-    onSuccess: (_d, done) => {
+    // Keyed so ticking a task off offline still counts after a reload (see lib/offlineMutations).
+    mutationKey: OFFLINE_MUTATIONS.setTaskDone,
+    mutationFn: (v: TaskDoneVars) => api(`/w/${v.wid}/tasks/${v.taskId}`, { method: "PATCH", body: { done: v.done } }),
+    onSuccess: (_d, { done }) => {
       invalidateRecords(qc, wid, "tasks");
       if (done) {
         toast({
           message: task.recurrence ? "Task completed — next occurrence scheduled" : "Task completed",
           tone: "info",
-          action: { label: "Undo", onClick: () => toggle.mutate(false) },
+          action: { label: "Undo", onClick: () => toggle.mutate({ wid, taskId: task.id, done: false }) },
         });
       }
     },
@@ -315,7 +318,7 @@ export function TaskRow({
         aria-checked={done}
         aria-label={`Mark "${task.title}" ${done ? "not done" : "done"}`}
         disabled={!canEdit || toggle.isPending}
-        onClick={() => toggle.mutate(!done)}
+        onClick={() => toggle.mutate({ wid, taskId: task.id, done: !done })}
         className={cx(
           "mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-full border text-[10px] transition-colors",
           done ? "border-accent bg-accent text-white" : "border-border bg-bg text-transparent hover:border-accent",

@@ -414,6 +414,54 @@ const BASE = process.env.E2E_BASE || "http://localhost:5173";
     await page.getByText(/\(507\) \d{3}-\d{4}/).first().waitFor();
     await page.screenshot({ path: `${OUT}/15-company-from-directory.png` });
   });
+  await step("lists: search and sort live in the URL, Back restores them; columns and header sort", async () => {
+    await page.getByRole("link", { name: "People", exact: true }).click();
+    await page.getByLabel("Search people").fill("Hank");
+    await page.waitForURL(/[?&]q=Hank/);
+    await page.getByRole("link", { name: "Hank Scorpio" }).first().click();
+    await page.getByRole("heading", { name: "Hank Scorpio" }).waitFor();
+    await page.goBack();
+    await page.waitForURL(/[?&]q=Hank/);
+    if ((await page.getByLabel("Search people").inputValue()) !== "Hank") throw new Error("search box lost its text after Back");
+    // Header sort: first click A-Z, second Z-A; both in the URL.
+    await page.getByRole("columnheader", { name: /Name/ }).getByRole("button").click();
+    await page.waitForURL(/sort=name_asc/);
+    await page.getByRole("columnheader", { name: /Name/ }).getByRole("button").click();
+    await page.waitForURL(/sort=name_desc/);
+    // Column picker: show Phone.
+    if (await page.getByRole("columnheader", { name: "Phone" }).count()) throw new Error("Phone shown before it was chosen");
+    await page.getByRole("button", { name: "Columns" }).click();
+    await page.getByRole("group", { name: "Columns to show" }).getByLabel("Phone").check();
+    await page.keyboard.press("Escape");
+    await page.getByRole("columnheader", { name: "Phone" }).waitFor();
+    await page.getByLabel("Search people").fill("");
+    await page.waitForURL((u) => !/[?&]q=/.test(u.search));
+  });
+  await step("keyboard shortcuts and theme", async () => {
+    await page.locator("body").click({ position: { x: 5, y: 5 } }).catch(() => {});
+    await page.keyboard.press("Shift+?");
+    await page.getByRole("dialog", { name: "Keyboard shortcuts" }).waitFor();
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("g");
+    await page.keyboard.press("d");
+    await page.waitForURL(/\/deals/);
+    await page.keyboard.press("g");
+    await page.keyboard.press("p");
+    await page.waitForURL(/\/people/);
+    // j highlights the first row, Enter opens it.
+    await page.getByRole("row").nth(1).waitFor();
+    await page.evaluate(() => document.activeElement instanceof HTMLElement && document.activeElement.blur());
+    await page.keyboard.press("j");
+    await page.locator('[role=row][class*="outline-accent"]').waitFor();
+    await page.keyboard.press("Enter");
+    await page.waitForURL(/\/people\/[0-9A-Z]{26}/);
+    await openSettings("Your account");
+    await page.getByLabel("Theme").selectOption("dark");
+    if ((await page.evaluate(() => document.documentElement.dataset.theme)) !== "dark") throw new Error("dark theme not applied");
+    await page.reload();
+    if ((await page.evaluate(() => document.documentElement.dataset.theme)) !== "dark") throw new Error("theme not remembered");
+    await page.getByLabel("Theme").selectOption("system");
+  });
   await step("offline: the app and recently viewed data open without a connection", async () => {
     await page.getByRole("link", { name: "People" }).click();
     await page.getByRole("link", { name: "Hank Scorpio" }).first().waitFor();
@@ -429,6 +477,20 @@ const BASE = process.env.E2E_BASE || "http://localhost:5173";
     await page.reload();
     await page.getByRole("link", { name: "Hank Scorpio" }).first().waitFor();
     if (await page.getByText(/^You're offline/).count()) throw new Error("offline banner still showing");
+  });
+  await step("offline: a note written offline survives a reload and is sent on reconnect", async () => {
+    await page.getByRole("link", { name: "Hank Scorpio" }).first().click();
+    await page.getByRole("heading", { name: "Hank Scorpio" }).waitFor();
+    await page.waitForTimeout(2500);
+    await page.context().setOffline(true);
+    await page.getByLabel("Log a note").fill("Written on the train with no signal");
+    await page.getByRole("button", { name: "Log note" }).click();
+    await page.waitForTimeout(2500); // saved with the offline cache (throttled to 2s)
+    await page.reload();
+    await page.getByRole("heading", { name: "Hank Scorpio" }).waitFor();
+    await page.context().setOffline(false);
+    await page.reload();
+    await page.getByText("Written on the train with no signal").waitFor({ timeout: 15000 });
   });
   await step("mobile layout", async () => {
     await page.setViewportSize({ width: 390, height: 844 });

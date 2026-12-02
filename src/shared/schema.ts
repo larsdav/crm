@@ -95,6 +95,22 @@ export const dealInput = z.object({
 });
 
 import { TASK_RECURRENCES } from "./task-recurrence";
+
+/** List orders the API supports (each backed by an index). Column headers toggle between pairs of these. */
+export const LIST_SORTS = [
+  "updated_desc",
+  "created_desc",
+  "name_asc",
+  "name_desc",
+  "activity_desc",
+  "activity_asc",
+  "amount_desc",
+  "amount_asc",
+  "close_date_asc",
+  "close_date_desc",
+  "due_asc",
+] as const;
+export type ListSort = (typeof LIST_SORTS)[number];
 export { TASK_RECURRENCES, type TaskRecurrence } from "./task-recurrence";
 
 export const taskInput = z.object({
@@ -221,7 +237,7 @@ export const listQuery = z.object({
   object_id: id.optional(),
   tag_id: id.optional(),
   status: z.enum(["open", "done", "all"]).optional(),
-  sort: z.enum(["updated_desc", "created_desc", "name_asc", "close_date_asc", "due_asc"]).optional(),
+  sort: z.enum(LIST_SORTS).optional(),
   filters: z
     .preprocess((v) => {
       if (typeof v !== "string" || !v.trim()) return undefined;

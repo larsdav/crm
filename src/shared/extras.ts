@@ -3,6 +3,7 @@
  * email templates, web-to-lead forms, deal contacts, and public quote actions.
  */
 import { z } from "zod";
+import { LIST_SORTS } from "./schema";
 
 const ID = /^[0-9A-HJKMNP-TV-Z]{26}$/;
 const id = z.string().regex(ID, "Invalid id");
@@ -20,8 +21,11 @@ export type ListFilter = z.infer<typeof listFilterSchema>;
 
 export const savedViewConfigSchema = z.object({
   q: z.string().max(200).optional(),
-  sort: z.enum(["updated_desc", "created_desc", "name_asc", "close_date_asc", "due_asc"]).optional(),
+  sort: z.enum(LIST_SORTS).optional(),
+  /** A member id, "unassigned", or "me" (whoever opens the view). */
   owner_id: z.string().max(64).optional(),
+  tag_id: id.optional(),
+  stale_days: z.number().int().min(1).max(365).optional(),
   stage_id: id.optional(),
   pipeline_id: id.optional(),
   status: z.enum(["open", "done", "all"]).optional(),

@@ -4,6 +4,7 @@ import { type Activity, api, type Member, type TimelinePage } from "../lib/api";
 import { dateTime, initials, relative } from "../lib/format";
 import { invalidateRecords, useMembers } from "../lib/hooks";
 import { useWorkspace } from "./Shell";
+import { type AddNoteVars, OFFLINE_MUTATIONS } from "../lib/offlineMutations";
 import { Badge, Button, cx, Input, QueryError, Skeleton, Textarea, useConfirm, useToast } from "./ui";
 
 const ICON: Record<Activity["type"], string> = { note: "📝", email: "✉", call: "📞", meeting: "👥", system: "•" };
@@ -586,19 +587,9 @@ function Composer({
   }, [draftKey, body]);
 
   const add = useMutation({
-    mutationFn: () => {
-      const occurredAt =
-        backdate && (kind === "call" || kind === "meeting") && whenLocal ? new Date(whenLocal).getTime() : undefined;
-      return api(`/w/${wid}/notes`, {
-        body: {
-          target_type: type,
-          target_id: id,
-          body,
-          type: kind,
-          ...(occurredAt && Number.isFinite(occurredAt) ? { occurred_at: occurredAt } : {}),
-        },
-      });
-    },
+    // Keyed so a note written offline is still sent after a reload (see lib/offlineMutations).
+    mutationKey: OFFLINE_MUTATIONS.addNote,
+    mutationFn: (v: AddNoteVars) => api(`/w/${v.wid}/notes`, { body: v.note }),
     onSuccess: () => {
       setBody("");
       setBackdate(false);
@@ -613,7 +604,12 @@ function Composer({
   });
   const KINDS = ["note", "call", "meeting"] as const;
   const submit = () => {
-    if (body.trim() && !add.isPending) add.mutate();
+    if (!body.trim() || add.isPending) return;
+    const occurredAt = backdate && (kind === "call" || kind === "meeting") && whenLocal ? new Date(whenLocal).getTime() : undefined;
+    add.mutate({
+      wid,
+      note: { target_type: type, target_id: id, body, type: kind, ...(occurredAt && Number.isFinite(occurredAt) ? { occurred_at: occurredAt } : {}) },
+    });
   };
   const quickTeammates = teammates.slice(0, 5);
 

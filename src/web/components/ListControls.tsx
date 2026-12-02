@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import type { ListFilter, ListFilterOp, SavedViewConfig } from "../../shared/extras";
 import { api } from "../lib/api";
 import { invalidateRecords, useMembers } from "../lib/hooks";
@@ -382,6 +382,63 @@ export function BulkBar({
       <Button size="sm" variant="ghost" className="ml-auto" onClick={onClear}>
         Clear
       </Button>
+    </div>
+  );
+}
+
+/** "Columns" menu: choose which columns a list shows (remembered on this device). */
+export function ColumnPicker({
+  all,
+  shown,
+  fixed,
+  onToggle,
+  onReset,
+  customised,
+}: {
+  all: { key: string; label: string }[];
+  shown: Set<string>;
+  fixed: string[];
+  onToggle: (key: string) => void;
+  onReset: () => void;
+  customised: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => !ref.current?.contains(e.target as Node) && setOpen(false);
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+  return (
+    <div ref={ref} className="relative">
+      <Button aria-expanded={open} aria-haspopup="true" onClick={() => setOpen((o) => !o)}>
+        Columns
+      </Button>
+      {open && (
+        <div role="group" aria-label="Columns to show" className="absolute right-0 top-full z-30 mt-1 w-56 rounded-[var(--radius-card)] border border-border bg-bg p-2 shadow-lg">
+          <ul className="max-h-72 space-y-0.5 overflow-auto">
+            {all.map((c) => (
+              <li key={c.key}>
+                <label className={cx("flex items-center gap-2 rounded px-2 py-1.5 text-sm", fixed.includes(c.key) ? "text-muted" : "hover:bg-surface-2")}>
+                  <input type="checkbox" checked={shown.has(c.key)} disabled={fixed.includes(c.key)} onChange={() => onToggle(c.key)} />
+                  {c.label}
+                </label>
+              </li>
+            ))}
+          </ul>
+          {customised && (
+            <button type="button" className="mt-1 w-full rounded px-2 py-1.5 text-left text-xs text-muted hover:bg-surface-2 hover:text-fg" onClick={onReset}>
+              Reset to default columns
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 }

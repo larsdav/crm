@@ -5,6 +5,7 @@
  */
 import { chunk, embed, extractFromEmail, vectorsEnabled, aiEnabled } from "./ai";
 import { isSafeOutboundUrl, signPayload } from "./lib/net";
+import { retryInboundEmail } from "./email/inbound";
 import { lookupCompany } from "./enrich";
 import { runWorkspaceQuoteNudges } from "./lib/quote-nudges";
 import { runWorkspaceReportSchedules } from "./lib/report-scheduler";
@@ -42,7 +43,9 @@ export type QueueMessage =
   | { kind: "backup"; workspace_id: string; date: string }
   /** Hourly work for one workspace: due sequence steps, quote expiry reminders, scheduled reports. */
   | { kind: "hourly"; workspace_id: string; at: number }
-  | { kind: "digest"; user_id: string; date: string };
+  | { kind: "digest"; user_id: string; date: string }
+  /** An inbound email whose first processing attempt failed, kept in R2 under `key`. */
+  | { kind: "inbound"; key: string };
 
 const MAX_CHUNKS = 4;
 
@@ -85,6 +88,8 @@ function handleOne(msg: Message<QueueMessage>, env: Env): Promise<void> {
       return maintenanceJob(msg, env);
     case "hourly":
       return hourlyJob(msg as Message<Extract<QueueMessage, { kind: "hourly" }>>, env);
+    case "inbound":
+      return retryInboundEmail(env, (msg.body as Extract<QueueMessage, { kind: "inbound" }>).key).then(() => msg.ack());
     default:
       return aiJob(msg, env);
   }
@@ -118,6 +123,7 @@ async function hourlyJob(msg: Message<Extract<QueueMessage, { kind: "hourly" }>>
 export function describeForLog(m: QueueMessage): Record<string, unknown> {
   if (m.kind === "digest") return { kind: m.kind, user_id: m.user_id, date: m.date };
   if (m.kind === "hourly") return { kind: m.kind, workspace_id: m.workspace_id, at: m.at };
+  if (m.kind === "inbound") return { kind: m.kind, key: m.key };
   const base = { kind: m.kind, workspace_id: m.workspace_id };
   switch (m.kind) {
     case "webhook":

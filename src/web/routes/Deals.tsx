@@ -19,7 +19,7 @@ import { defaultRangeExtractor, type Range, useVirtualizer } from "@tanstack/rea
 import { memo, useCallback, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { type Column, RecordTable } from "../components/RecordTable";
-import { BulkBar, FilterBar, type FilterFieldOption, type SavedView, SavedViewsBar } from "../components/ListControls";
+import { BulkBar, ColumnPicker, FilterBar, type FilterFieldOption, SavedViewsBar } from "../components/ListControls";
 import { useWorkspace } from "../components/Shell";
 import { TagBadge, TagFilterBar, useTags } from "../components/TagBadge";
 import { Badge, Button, cx, Dialog, EmptyState, Field, Input, QueryError, Select, Skeleton, useToast } from "../components/ui";
@@ -27,10 +27,10 @@ import { api, type Page, type Rec, type Stage } from "../lib/api";
 import { date, money, relative } from "../lib/format";
 import { invalidateRecords, useFields, useMembers, usePipelines } from "../lib/hooks";
 import { BOARD_LIMIT, boardQuery } from "../lib/queries";
-import type { ListFilter } from "../../shared/extras";
 import { dealSignals } from "../../shared/health";
 import { StageBadge } from "../components/StageBadge";
-import { ListHeader, useDebouncedState } from "./ListPage";
+import { useColumnChoice, useListState } from "../lib/listState";
+import { ListHeader } from "./ListPage";
 
 const DAY = 86_400_000;
 
@@ -60,10 +60,12 @@ export function DealsPage() {
   const members = useMembers(wid);
   const tags = useTags(wid);
   const pipeline = pipelines.data?.find((p) => p.id === search.pipeline) ?? pipelines.data?.[0];
-  const [q, dq, setQ] = useDebouncedState();
-  const [ownerId, setOwnerId] = useState("");
-  const [tagId, setTagId] = useState("");
-  const [staleOnly, setStaleOnly] = useState(false);
+  // Search, owner, tag and "quiet" live in the URL (shared with the table view), so Back restores them.
+  const list = useListState({ userId });
+  const { q, setQ, dq } = list;
+  const ownerId = list.owner === "mine" ? userId : list.owner;
+  const tagId = list.tag ?? "";
+  const staleOnly = list.quiet;
   const hasFilters = Boolean(ownerId || tagId || staleOnly);
 
   return (
@@ -83,7 +85,7 @@ export function DealsPage() {
             ))}
           </Select>
         )}
-        <Select aria-label="Owner" className="w-36" value={ownerId} onChange={(e) => setOwnerId(e.target.value)}>
+        <Select aria-label="Owner" className="w-36" value={ownerId} onChange={(e) => list.setOwner(e.target.value === userId ? "mine" : e.target.value)}>
           <option value="">All owners</option>
           <option value="unassigned">Unassigned</option>
           {members.data?.members.map((m) => (
@@ -93,7 +95,7 @@ export function DealsPage() {
           ))}
         </Select>
         {(tags.data?.length ?? 0) > 0 && (
-          <Select aria-label="Tag" className="w-36" value={tagId} onChange={(e) => setTagId(e.target.value)}>
+          <Select aria-label="Tag" className="w-36" value={tagId} onChange={(e) => list.setTag(e.target.value || undefined)}>
             <option value="">All tags</option>
             {tags.data!.map((t) => (
               <option key={t.id} value={t.id}>
@@ -105,7 +107,7 @@ export function DealsPage() {
         <button
           type="button"
           aria-pressed={staleOnly}
-          onClick={() => setStaleOnly((s) => !s)}
+          onClick={() => list.setQuiet(!staleOnly)}
           className={cx(
             "h-9 rounded-md border px-2.5 text-xs font-medium transition-colors",
             staleOnly ? "border-accent bg-accent-soft text-accent" : "border-border bg-bg text-muted hover:text-fg",
@@ -118,9 +120,9 @@ export function DealsPage() {
             size="sm"
             variant="ghost"
             onClick={() => {
-              setOwnerId("");
-              setTagId("");
-              setStaleOnly(false);
+              list.setOwner("");
+              list.setTag(undefined);
+              list.setQuiet(false);
             }}
           >
             Clear
@@ -153,7 +155,7 @@ export function DealsPage() {
         ) : search.view === "board" ? (
           <Board wid={wid} pipelineId={pipeline.id} stages={pipeline.stages} q={dq} ownerId={ownerId} tagId={tagId} staleOnly={staleOnly} />
         ) : (
-          <DealsTable wid={wid} pipelineId={pipeline.id} q={dq} ownerId={ownerId} tagId={tagId || undefined} staleOnly={staleOnly} onTagChange={(t) => setTagId(t ?? "")} />
+          <DealsTable wid={wid} pipelineId={pipeline.id} />
         )}
       </div>
     </div>
@@ -168,28 +170,10 @@ const DEAL_FILTER_FIELDS: FilterFieldOption[] = [
   { key: "close_date", label: "Close date", kind: "date" },
 ];
 
-function DealsTable({
-  wid,
-  pipelineId,
-  q,
-  ownerId,
-  tagId,
-  staleOnly,
-  onTagChange,
-}: {
-  wid: string;
-  pipelineId: string;
-  q: string;
-  ownerId: string;
-  tagId: string | undefined;
-  staleOnly: boolean;
-  onTagChange: (tagId: string | undefined) => void;
-}) {
-  const { canEdit } = useWorkspace();
+function DealsTable({ wid, pipelineId }: { wid: string; pipelineId: string }) {
+  const { canEdit, userId } = useWorkspace();
   const fields = useFields(wid);
-  const [sort, setSort] = useState("updated_desc");
-  const [filters, setFilters] = useState<ListFilter[]>([]);
-  const [activeView, setActiveView] = useState<string | null>(null);
+  const list = useListState({ userId });
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const rowsRef = useRef<Rec[]>([]);
 
@@ -215,37 +199,15 @@ function DealsTable({
     rowsRef.current = rows;
   }, []);
 
-  const applyView = (v: SavedView) => {
-    setActiveView(v.id);
-    setSort(v.config.sort ?? "updated_desc");
-    setFilters(v.config.filters ?? []);
-    setSelected(new Set());
-  };
-  const resetView = () => {
-    setActiveView(null);
-    setSort("updated_desc");
-    onTagChange(undefined);
-    setFilters([]);
-    setSelected(new Set());
-  };
-
-  const exportCsv = () => {
-    const qs = new URLSearchParams();
-    qs.set("pipeline_id", pipelineId);
-    if (q) qs.set("q", q);
-    if (sort) qs.set("sort", sort);
-    if (ownerId) qs.set("owner_id", ownerId);
-    if (tagId) qs.set("tag_id", tagId);
-    if (staleOnly) qs.set("stale_days", "14");
-    if (filters.length) qs.set("filters", JSON.stringify(filters));
-    window.location.assign(`/api/w/${wid}/export/deals.csv?${qs.toString()}`);
-  };
+  const apiParams = { ...list.apiParams, pipeline_id: pipelineId };
+  const exportCsv = () => window.location.assign(`/api/w/${wid}/export/deals.csv?${new URLSearchParams(Object.entries(apiParams).filter(([, v]) => v) as [string, string][])}`);
 
   const columns: Column[] = [
     {
       key: "name",
       label: "Deal",
       width: "minmax(180px,2fr)",
+      sort: ["name_asc", "name_desc"],
       render: (r) => (
         <span className="flex flex-wrap items-center gap-1.5">
           <span>{String(r.name)}</span>
@@ -254,32 +216,48 @@ function DealsTable({
       ),
     },
     { key: "stage", label: "Stage", width: "minmax(110px,1fr)", render: (r) => <StageBadge kind={r.stage_kind as string} name={r.stage_name as string} /> },
-    { key: "amount", label: "Amount", width: "120px", render: (r) => <span className="tabular-nums">{money(r.amount_minor as number, r.currency as string)}</span> },
+    { key: "amount", label: "Amount", width: "120px", sort: ["amount_desc", "amount_asc"], render: (r) => <span className="tabular-nums">{money(r.amount_minor as number, r.currency as string)}</span> },
     { key: "company", label: "Company", width: "minmax(120px,1fr)", render: (r) => (r.company_name as string) ?? "—" },
-    { key: "close", label: "Close date", width: "120px", render: (r) => date(r.close_date as string) },
-    { key: "last", label: "Last activity", width: "130px", render: (r) => relative(r.last_activity_at as number) },
+    { key: "contact", label: "Contact", width: "minmax(120px,1fr)", render: (r) => (r.person_name as string) ?? "—" },
+    { key: "close", label: "Close date", width: "120px", sort: ["close_date_asc", "close_date_desc"], render: (r) => date(r.close_date as string) },
+    ...(fields.data ?? [])
+      .filter((f) => f.object_type === "deals")
+      .map((f) => ({
+        key: `custom.${f.key}`,
+        label: f.label,
+        width: "minmax(100px,1fr)",
+        render: (r: Rec) => {
+          const v = r.custom?.[f.key];
+          return v === undefined ? "—" : typeof v === "boolean" ? (v ? "Yes" : "No") : String(v);
+        },
+      })),
+    { key: "last", label: "Last activity", width: "130px", sort: ["activity_desc", "activity_asc"], render: (r) => relative(r.last_activity_at as number) },
   ];
+  const cols = useColumnChoice(wid, "deals", columns, ["stage", "amount", "company", "close", "last"], ["name"]);
   return (
     <div className="flex h-full flex-col">
       <div className="flex flex-wrap items-center justify-end gap-2 border-b border-border px-4 py-2">
         <Button size="sm" onClick={exportCsv}>
           Export CSV
         </Button>
-        <Select aria-label="Sort" value={sort} onChange={(e) => setSort(e.target.value)} className="w-44">
+        <Select aria-label="Sort" value={list.sort} onChange={(e) => list.setSort(e.target.value)} className="w-44">
           <option value="updated_desc">Recently updated</option>
           <option value="close_date_asc">Close date</option>
+          <option value="amount_desc">Largest first</option>
           <option value="name_asc">Name A–Z</option>
+          <option value="activity_asc">Quietest first</option>
         </Select>
+        <ColumnPicker all={columns} shown={cols.shown} fixed={["name"]} onToggle={cols.toggle} onReset={cols.resetColumns} customised={cols.customised} />
       </div>
       <SavedViewsBar
         wid={wid}
         type="deals"
-        activeId={activeView}
-        currentConfig={{ pipeline_id: pipelineId, sort: sort as "updated_desc", filters }}
-        onSelect={applyView}
-        onReset={resetView}
+        activeId={list.activeView}
+        currentConfig={{ ...list.config, pipeline_id: pipelineId }}
+        onSelect={list.applyView}
+        onReset={list.reset}
       />
-      <FilterBar fields={filterFields} filters={filters} onChange={setFilters} extra={<TagFilterBar inline wid={wid} activeTagId={tagId} onChange={onTagChange} />} />
+      <FilterBar fields={filterFields} filters={list.filters} onChange={list.setFilters} extra={<TagFilterBar inline wid={wid} activeTagId={list.tag} onChange={list.setTag} />} />
       {canEdit && <BulkBar wid={wid} type="deals" selected={selected} onClear={() => setSelected(new Set())} />}
       <div className="min-h-0 flex-1">
         <RecordTable
@@ -287,23 +265,17 @@ function DealsTable({
           type="deals"
           // Bulk actions only ever apply to rows the person can see.
           onQueryChange={() => setSelected(new Set())}
-          params={{
-            pipeline_id: pipelineId,
-            q: q || undefined,
-            sort,
-            owner_id: ownerId || undefined,
-            tag_id: tagId,
-            stale_days: staleOnly ? "14" : undefined,
-            filters: filters.length ? JSON.stringify(filters) : undefined,
-          }}
-          columns={columns}
+          params={apiParams}
+          columns={cols.columns}
+          sort={list.sort}
+          onSort={list.setSort}
           selectable={canEdit}
           selected={selected}
           onToggle={toggleRow}
           onToggleAll={toggleAll}
           onRows={onRows}
           linkTo={(r) => ({ type: "deals", id: r.id })}
-          empty={<EmptyState title={q || ownerId || tagId || staleOnly || filters.length ? "No matches" : "No deals in this pipeline"} />}
+          empty={<EmptyState title={list.narrowed ? "No matches" : "No deals in this pipeline"} />}
         />
       </div>
     </div>

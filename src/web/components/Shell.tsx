@@ -9,6 +9,7 @@ import { LoadingOrOffline } from "../routes/Home";
 import { LegalLinks } from "./LegalFooter";
 import { NotificationsBell } from "./NotificationsBell";
 import type { CreateType } from "./RecordForms";
+import { WorkspaceShortcuts } from "./Shortcuts";
 import { Button, cx, FullPageSpinner, QueryError, useToast } from "./ui";
 
 const DESKTOP = "(min-width: 768px)";
@@ -45,7 +46,6 @@ export function useWorkspace() {
 }
 
 const isPalette = (e: KeyboardEvent) => (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k";
-const isCreate = (e: KeyboardEvent) => e.key === "c" && !e.metaKey && !e.ctrlKey && !e.altKey;
 
 const NAV = [
   { to: "/w/$wid", label: "Today", icon: "☀", exact: true },
@@ -111,8 +111,10 @@ export function Shell() {
       // Storage can be unavailable (private mode, quota); remembering the workspace is optional.
     }
   }, [wid]);
-  useHotkey(isPalette, () => setPalette(true));
-  useHotkey(isCreate, () => ws && ws.role !== "viewer" && setCreate({ type: "people" }));
+  const openPalette = useCallback(() => setPalette(true), []);
+  useHotkey(isPalette, openPalette);
+  const canCreate = !!ws && ws.role !== "viewer";
+  const openCreatePerson = useCallback(() => setCreate({ type: "people" }), []);
 
   // Mobile drawer: Escape closes it, focus moves in when it opens and back to the menu button when it closes.
   const closeNav = useCallback(() => {
@@ -311,7 +313,7 @@ export function Shell() {
             <div role="status" className="flex items-center gap-2 border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-950 dark:text-amber-200">
               <span className="inline-block h-2 w-2 shrink-0 rounded-full bg-amber-500" aria-hidden />
               <span>
-                You're offline — browsing saved data on this device. Note drafts are kept here; other changes are sent when you reconnect, as long as this tab stays open.
+                You're offline — browsing saved data on this device. Field edits, notes and completed tasks are kept here and sent when you reconnect.
               </span>
             </div>
           )}
@@ -357,6 +359,7 @@ export function Shell() {
           />
         </Suspense>
       )}
+      <WorkspaceShortcuts wid={wid} onSearch={openPalette} onCreate={canCreate ? openCreatePerson : undefined} />
       {palette && (
         <Suspense fallback={null}>
           <CommandPalette open={palette} onClose={() => setPalette(false)} />

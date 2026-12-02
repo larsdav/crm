@@ -59,7 +59,15 @@ export function listDeletedRecords(sql: SqlStorage, viewer?: ViewerScope, limit 
   }
   for (const r of sql
     .exec(
-      `SELECT id, title, notes, deleted_at FROM tasks WHERE deleted_at IS NOT NULL ${taskOwnerFilter} ORDER BY deleted_at DESC LIMIT ?`,
+      // Tasks that went to the trash with their record are listed (and restored) with it, not on their own.
+      `SELECT t.id, t.title, t.notes, t.deleted_at FROM tasks t WHERE t.deleted_at IS NOT NULL ${taskOwnerFilter.replace(/\bassignee_id\b/g, "t.assignee_id")}
+         AND NOT (t.related_type IN ('people', 'companies', 'deals', 'records') AND coalesce(
+           (SELECT deleted_at FROM people WHERE t.related_type = 'people' AND id = t.related_id),
+           (SELECT deleted_at FROM companies WHERE t.related_type = 'companies' AND id = t.related_id),
+           (SELECT deleted_at FROM deals WHERE t.related_type = 'deals' AND id = t.related_id),
+           (SELECT deleted_at FROM records WHERE t.related_type = 'records' AND id = t.related_id)
+         ) IS t.deleted_at)
+       ORDER BY t.deleted_at DESC LIMIT ?`,
       ...ownerArgs,
       perTable,
     )

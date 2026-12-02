@@ -1,10 +1,11 @@
 import { useInfiniteQuery } from "@tanstack/react-query";
-import { Link } from "@tanstack/react-router";
+import { Link, useNavigate } from "@tanstack/react-router";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { type ReactNode, useEffect, useRef } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import type { Rec } from "../lib/api";
 import { recordTitle } from "../lib/format";
 import { listQuery } from "../lib/queries";
+import { inGoSequence } from "./Shortcuts";
 import { Button, cx, EmptyState, openRowLink, QueryError, ROW_LINK, Skeleton, Spinner } from "./ui";
 
 export interface Column {
@@ -12,6 +13,8 @@ export interface Column {
   label: string;
   width: string;
   render: (r: Rec) => ReactNode;
+  /** Sort orders for this column: [first click, second click] (API sort keys). */
+  sort?: [string, string];
 }
 
 /**
@@ -31,6 +34,8 @@ export function RecordTable({
   onToggleAll,
   onRows,
   onQueryChange,
+  sort,
+  onSort,
 }: {
   wid: string;
   type: string;
@@ -45,6 +50,9 @@ export function RecordTable({
   onRows?: (rows: Rec[]) => void;
   /** Called when the search, filters or sort change, e.g. to clear a selection of rows that are no longer listed. */
   onQueryChange?: () => void;
+  /** Current sort, and a setter: columns with `sort` get a clickable header. */
+  sort?: string;
+  onSort?: (sort: string) => void;
 }) {
   const query = useInfiniteQuery({ ...listQuery(wid, type, params), placeholderData: (prev) => prev });
   const paramsKey = JSON.stringify(params);
@@ -64,6 +72,39 @@ export function RecordTable({
   useEffect(() => {
     onRows?.(rows);
   }, [query.data, onRows]);
+
+  // j/k move a highlight through the rows, Enter opens the highlighted record, x selects it.
+  const [active, setActive] = useState(-1);
+  const navigate = useNavigate();
+  const keys = useRef({ rows, active, linkTo, onToggle, selectable });
+  keys.current = { rows, active, linkTo, onToggle, selectable };
+  useEffect(() => setActive(-1), [paramsKey]);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement;
+      if (e.metaKey || e.ctrlKey || e.altKey || t.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName) || document.querySelector("dialog[open]")) return;
+      const { rows: list, active: at, linkTo: link, onToggle: toggle, selectable: sel } = keys.current;
+      if (!list.length || inGoSequence(e)) return;
+      let next = at;
+      if (e.key === "j" || e.key === "ArrowDown") next = Math.min(at + 1, list.length - 1);
+      else if (e.key === "k" || e.key === "ArrowUp") next = Math.max(at - 1, 0);
+      else if (e.key === "Enter" && at >= 0 && !t.closest("a, button, [role=button], summary")) {
+        const target = link?.(list[at]);
+        if (target) navigate({ to: "/w/$wid/$type/$id", params: { wid, ...target } });
+        return;
+      } else if (e.key === "x" && at >= 0 && sel) {
+        toggle?.(list[at].id);
+        return;
+      } else return;
+      // Arrow keys keep scrolling the page normally unless a row is already highlighted.
+      if (e.key.startsWith("Arrow") && at < 0) return;
+      e.preventDefault();
+      setActive(next);
+      virtual.scrollToIndex(next, { align: "auto" });
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [navigate, wid, virtual]);
 
   const lastIndex = items[items.length - 1]?.index ?? -1;
   const { hasNextPage, isFetchingNextPage, isFetchNextPageError, fetchNextPage } = query;
@@ -88,11 +129,27 @@ export function RecordTable({
             />
           </div>
         )}
-        {columns.map((c) => (
-          <div key={c.key} role="columnheader" className="truncate py-2 pr-3">
-            {c.label}
-          </div>
-        ))}
+        {columns.map((c) => {
+          const dir = c.sort && sort ? (sort === c.sort[0] ? 0 : sort === c.sort[1] ? 1 : -1) : -1;
+          const ariaSort = dir === -1 ? undefined : (c.sort![dir].endsWith("_asc") ? "ascending" : "descending");
+          return (
+            <div key={c.key} role="columnheader" aria-sort={ariaSort} className="truncate py-2 pr-3">
+              {c.sort && onSort ? (
+                <button
+                  type="button"
+                  className={cx("-mx-1 inline-flex items-center gap-1 rounded px-1 hover:text-fg", dir !== -1 && "text-fg")}
+                  onClick={() => onSort(dir === 0 ? c.sort![1] : c.sort![0])}
+                  title={`Sort by ${c.label.toLowerCase()}`}
+                >
+                  {c.label}
+                  <span aria-hidden className="text-[10px]">{ariaSort === "ascending" ? "▲" : ariaSort === "descending" ? "▼" : ""}</span>
+                </button>
+              ) : (
+                c.label
+              )}
+            </div>
+          );
+        })}
       </div>
     </div>
   );
@@ -144,6 +201,7 @@ export function RecordTable({
               className={cx(
                 "absolute left-0 grid w-full items-center border-b border-border px-4 text-sm hover:bg-surface",
                 isChecked && "bg-accent-soft/30",
+                vi.index === active && "outline outline-2 -outline-offset-2 outline-accent",
                 target && ROW_LINK,
               )}
               onClick={target ? openRowLink : undefined}

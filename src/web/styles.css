@@ -1,5 +1,17 @@
 @import "tailwindcss";
 
+/* dark: utilities follow the chosen theme (Settings > Your account), or the system when it's "System". */
+@custom-variant dark {
+  &:where([data-theme="dark"], [data-theme="dark"] *) {
+    @slot;
+  }
+  @media (prefers-color-scheme: dark) {
+    &:where(:root:not([data-theme="light"]), :root:not([data-theme="light"]) *) {
+      @slot;
+    }
+  }
+}
+
 /* Design tokens. Components use these semantic names, never raw colours. */
 @theme {
   --color-bg: #ffffff;
@@ -86,6 +98,31 @@
     --color-series-2: #e76624;
     --color-grid: #232833;
   }
+}
+
+/* Chosen in Settings: dark whatever the system says. */
+:root[data-theme="dark"] {
+  --color-bg: #0f1115;
+  --color-surface: #161920;
+  --color-surface-2: #1d212a;
+  --color-border: #2a2f3a;
+  --color-fg: #e8eaef;
+  --color-muted: #9aa2b1;
+  --color-accent: #8b85ff;
+  --color-accent-fg: #0f1115;
+  --color-accent-soft: #24234a;
+  --color-danger: #ff7a7a;
+  --color-success: #5fd19b;
+  --color-warning: #f0b45a;
+  --color-series-1: #338ced;
+  --color-series-2: #e76624;
+  --color-grid: #232833;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
+:root[data-theme="light"] {
+  color-scheme: light;
 }
 
 :root {

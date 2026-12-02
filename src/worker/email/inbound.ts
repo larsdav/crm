@@ -13,6 +13,62 @@ import { ulid } from "../lib/util";
 
 const MAX_RAW_BYTES = 10 * 1024 * 1024;
 
+/**
+ * Entry point for Email Routing. The message is read once up front; if processing then fails
+ * (a database or storage blip), it is kept in R2 and retried from the jobs queue with backoff,
+ * instead of permanently bouncing a customer's reply. Retries can't log it twice: messages are
+ * de-duplicated by Message-ID.
+ */
+export async function receiveEmail(message: ForwardableEmailMessage, env: Env): Promise<void> {
+  if (message.rawSize > MAX_RAW_BYTES) return message.setReject("Message too large");
+  const bytes = await new Response(message.raw).arrayBuffer();
+  const replay = replayable({ from: message.from, to: message.to, auth: message.headers.get("authentication-results") ?? "" }, bytes, (r) => message.setReject(r));
+  try {
+    await handleInboundEmail(replay, env);
+  } catch (err) {
+    console.error(JSON.stringify({ level: "error", where: "email", error: String(err).slice(0, 300) }));
+    try {
+      const key = `inbound-retry/${ulid()}.eml`;
+      await env.FILES.put(key, bytes, {
+        httpMetadata: { contentType: "message/rfc822" },
+        customMetadata: { from: message.from, to: message.to, auth: (message.headers.get("authentication-results") ?? "").slice(0, 1800) },
+      });
+      await env.JOBS.send({ kind: "inbound", key });
+    } catch (err2) {
+      console.error(JSON.stringify({ level: "error", where: "email-retry-queue", error: String(err2).slice(0, 300) }));
+      message.setReject("Temporary failure, please retry");
+    }
+  }
+}
+
+/** A message that can be read again (for processing now or on a retry from the queue). */
+function replayable(meta: { from: string; to: string; auth: string }, bytes: ArrayBuffer, reject: (reason: string) => void): ForwardableEmailMessage {
+  return {
+    from: meta.from,
+    to: meta.to,
+    rawSize: bytes.byteLength,
+    headers: new Headers(meta.auth ? { "authentication-results": meta.auth } : {}),
+    get raw() {
+      return new Response(bytes).body!;
+    },
+    setReject: reject,
+  } as unknown as ForwardableEmailMessage;
+}
+
+/** Queue job: process an email kept after a failed first attempt. Throws to be retried; deletes the copy when done. */
+export async function retryInboundEmail(env: Env, key: string): Promise<void> {
+  const obj = await env.FILES.get(key);
+  if (!obj) return; // already handled
+  const meta = obj.customMetadata ?? {};
+  const bytes = await obj.arrayBuffer();
+  // Too late to bounce now: a message we'd have refused is just dropped (and logged).
+  const replay = replayable({ from: meta.from ?? "", to: meta.to ?? "", auth: meta.auth ?? "" }, bytes, (reason) =>
+    console.warn(JSON.stringify({ level: "warn", where: "email-retry", key, dropped: reason })),
+  );
+  await handleInboundEmail(replay, env);
+  await env.FILES.delete(key);
+}
+
 export async function handleInboundEmail(message: ForwardableEmailMessage, env: Env): Promise<void> {
   const alias = aliasFromAddress(message.to, env.INBOUND_DOMAIN);
   if (!alias) return message.setReject("Unknown address");

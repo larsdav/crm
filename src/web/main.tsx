@@ -6,6 +6,8 @@ import { createRoot } from "react-dom/client";
 import { ConfirmProvider, ToastProvider } from "./components/ui";
 import { ApiError } from "./lib/api";
 import { router } from "./router";
+import { registerOfflineMutations } from "./lib/offlineMutations";
+import { applyTheme } from "./lib/theme";
 import { clearOfflineData, PERSIST_MAX_AGE, persister, registerServiceWorker, shouldPersist } from "./lib/offline";
 import "./styles.css";
 
@@ -45,15 +47,20 @@ const queryClient = new QueryClient({
     },
   },
 });
+// Functions for edits saved while offline, so they can be sent after a reload.
+registerOfflineMutations(queryClient);
+applyTheme();
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <PersistQueryClientProvider
       client={queryClient}
       persistOptions={{ persister, maxAge: PERSIST_MAX_AGE, buster: __BUILD_ID__, dehydrateOptions: { shouldDehydrateQuery: shouldPersist } }}
-      // Saved data is only a stand-in: when online, refresh everything right away.
-      onSuccess={() => {
-        if (navigator.onLine) queryClient.invalidateQueries();
+      // Send edits made offline (kept across reloads), then refresh: saved data is only a stand-in.
+      onSuccess={async () => {
+        if (!navigator.onLine) return;
+        await queryClient.resumePausedMutations().catch(() => {});
+        queryClient.invalidateQueries();
       }}
     >
       <ToastProvider>

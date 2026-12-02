@@ -18,6 +18,7 @@ import {
   warm,
 } from "./lib/queries";
 import { RouteError } from "./components/RouteError";
+import { validateListSearch } from "./lib/listState";
 import { AppLauncher, Home } from "./routes/Home";
 
 const root = createRootRouteWithContext<{ queryClient: QueryClient }>()({ component: Outlet });
@@ -100,6 +101,7 @@ const today = createRoute({
 const people = createRoute({
   getParentRoute: () => wsRoute,
   path: "/people",
+  validateSearch: validateListSearch,
   loader: ({ context: { queryClient }, params: { wid } }) => {
     // The list's default view: no search, recently updated first.
     warm(() => queryClient.ensureInfiniteQueryData(listQuery(wid, "people", { sort: "updated_desc" })));
@@ -110,6 +112,7 @@ const people = createRoute({
 const companies = createRoute({
   getParentRoute: () => wsRoute,
   path: "/companies",
+  validateSearch: validateListSearch,
   loader: ({ context: { queryClient }, params: { wid } }) => {
     warm(() => queryClient.ensureInfiniteQueryData(listQuery(wid, "companies", { sort: "updated_desc" })));
     warm(() => queryClient.ensureQueryData(fieldsQuery(wid)));
@@ -120,6 +123,7 @@ const deals = createRoute({
   getParentRoute: () => wsRoute,
   path: "/deals",
   validateSearch: (s: Record<string, unknown>) => ({
+    ...validateListSearch(s),
     view: s.view === "table" ? ("table" as const) : ("board" as const),
     pipeline: typeof s.pipeline === "string" ? s.pipeline : undefined,
   }),
