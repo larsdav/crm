@@ -149,19 +149,15 @@ workspaceAdmin.patch("/members/:uid", async (c) => {
   const { role } = parse(roleInput, await jsonBody(c, 10_000));
   const wid = c.get("membership").workspace_id;
   const uid = c.req.param("uid");
-  const res = await c.env.DB.prepare(
-    `UPDATE memberships SET role = ? WHERE workspace_id = ? AND user_id = ? AND role <> 'owner'`,
-  )
-    .bind(role, wid, uid)
-    .run();
+  // Only admins make API keys, so anyone who stops being one loses theirs, in the same transaction.
+  const [res] = await c.env.DB.batch([
+    c.env.DB.prepare(`UPDATE memberships SET role = ? WHERE workspace_id = ? AND user_id = ? AND role <> 'owner'`).bind(role, wid, uid),
+    c.env.DB.prepare(
+      `UPDATE api_keys SET revoked_at = ? WHERE workspace_id = ? AND created_by = ? AND revoked_at IS NULL
+         AND EXISTS (SELECT 1 FROM memberships WHERE workspace_id = ? AND user_id = ? AND role IN ('member', 'viewer'))`,
+    ).bind(Date.now(), wid, uid, wid, uid),
+  ]);
   if (!res.meta.changes) throw new AppError("not_found", "Member not found (owners can't be changed)");
-  if (role === "viewer") {
-    await c.env.DB.prepare(
-      `UPDATE api_keys SET revoked_at = ? WHERE workspace_id = ? AND created_by = ? AND role = 'member' AND revoked_at IS NULL`,
-    )
-      .bind(Date.now(), wid, uid)
-      .run();
-  }
   await workspaceStub(c.env, wid).logSecurityEvent("member_role_changed", "members", uid, c.get("user").id, { role });
   return c.json({ ok: true });
 });

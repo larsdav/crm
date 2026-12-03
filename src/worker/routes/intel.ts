@@ -43,7 +43,7 @@ intel.get("/:type{people|companies|deals}/:id/suggestions", async (c) => {
 
 intel.post("/suggestions/:id/:action{accept|dismiss}", async (c) => {
   requireRole(c, "member");
-  await stub(c).resolveSuggestion(recordId(c), c.req.param("action") === "accept", { id: c.get("user").id });
+  await stub(c).resolveSuggestion(recordId(c), c.req.param("action") === "accept", { id: c.get("user").id }, viewerOf(c));
   return c.json({ ok: true });
 });
 
@@ -63,7 +63,7 @@ intel.post("/companies/:id/enrich", async (c) => {
   if (!(await stub(c).companyDomain(id))) throw new AppError("validation", "Add the company's website domain first");
   if (!(await stub(c).reserveDaily("enrich"))) throw new AppError("rate_limited", "This workspace has reached today's limit for website lookups. It resets at midnight UTC.");
   const suggestions = await runEnrichment(c.env, c.get("membership").workspace_id, id);
-  return c.json({ suggestions, company: await stub(c).get("companies", id) });
+  return c.json({ suggestions, company: await stub(c).get("companies", id, viewerOf(c)) });
 });
 
 /**
@@ -99,7 +99,7 @@ intel.post("/companies/:id/public-records", async (c) => {
   const record = await fetchPublicRecord(c.env, body.source, body.id);
   if (!record) throw new AppError("not_found", "That record wasn't found at the source");
   const suggestions = await stub(c).setPublicRecord(id, body.source, record as never, { id: c.get("user").id });
-  return c.json({ suggestions, company: await stub(c).get("companies", id) });
+  return c.json({ suggestions, company: await stub(c).get("companies", id, viewerOf(c)) });
 });
 
 intel.delete("/companies/:id/public-records/:source", async (c) => {

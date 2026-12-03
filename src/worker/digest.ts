@@ -142,15 +142,15 @@ export async function sendDigest(env: Env, userId: string, date: string, now = D
     .first<{ email: string; name: string | null; timezone: string | null; unsubscribe_token: string }>();
   if (!claim) return "skipped";
   const { results: workspaces } = await env.DB.prepare(
-    `SELECT w.id, w.name FROM memberships m JOIN workspaces w ON w.id = m.workspace_id WHERE m.user_id = ? AND m.role <> 'viewer' ORDER BY w.created_at`,
+    `SELECT w.id, w.name, m.role FROM memberships m JOIN workspaces w ON w.id = m.workspace_id WHERE m.user_id = ? AND m.role <> 'viewer' ORDER BY w.created_at`,
   )
     .bind(userId)
-    .all<{ id: string; name: string }>();
+    .all<{ id: string; name: string; role: string }>();
   const tzOffset = claim.timezone ? tzOffsetMinutes(now, claim.timezone) : 0;
   const sections: DigestSection[] = await Promise.all(
-    workspaces.map(async (w) => ({
+    workspaces.map(async ({ role, ...w }) => ({
       workspace: w,
-      today: (await env.WORKSPACE.getByName(w.id).today(userId, now, tzOffset)) as unknown as TodayData,
+      today: (await env.WORKSPACE.getByName(w.id).today(userId, now, tzOffset, { userId, isAdmin: role === "owner" || role === "admin" })) as unknown as TodayData,
     })),
   );
   const unsubscribeUrl = `${env.APP_URL}/api/digest/unsubscribe?u=${encodeURIComponent(userId)}&t=${encodeURIComponent(claim.unsubscribe_token)}`;

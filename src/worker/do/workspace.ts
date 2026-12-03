@@ -398,7 +398,8 @@ export class WorkspaceDO extends DurableObject<Env> {
   }
 
   async get(type: ObjectType, id: string, viewer?: ViewerScope): Promise<Values & { related: Values }> {
-    const row = this.sql.exec(`${SELECT[type]} WHERE t.id = ?`, id).toArray()[0];
+    // Trashed records are only reachable through the trash.
+    const row = this.sql.exec(`${SELECT[type]} WHERE t.id = ? AND t.deleted_at IS NULL`, id).toArray()[0];
     if (!row) throw new AppError("not_found", "Record not found");
     this.assertVisibleTo(type, row, viewer);
     const record = parseRow(row);
@@ -597,7 +598,9 @@ export class WorkspaceDO extends DurableObject<Env> {
   }
 
   /** The rep's "Today" view: what to do now and what is slipping. */
-  async today(userId: string, now = Date.now(), tzOffsetMinutes = 0): Promise<Values> {
+  async today(userId: string, now = Date.now(), tzOffsetMinutes = 0, viewer?: ViewerScope): Promise<Values> {
+    // Unassigned work shows up for everyone, except members of owner-only workspaces (who can't open it).
+    const unassigned = (col: string) => (this.isOwnerOnly(viewer) ? "" : ` OR ${col} IS NULL`);
     // Day boundaries are the user's local day. `tzOffsetMinutes` is what the
     // browser's Date.getTimezoneOffset() returns (UTC minus local, in minutes).
     const shift = tzOffsetMinutes * 60_000;
@@ -607,26 +610,26 @@ export class WorkspaceDO extends DurableObject<Env> {
     const in14 = new Date(local + 14 * DAY).toISOString().slice(0, 10);
     return {
       overdue: this.rows(
-        `SELECT * FROM tasks WHERE deleted_at IS NULL AND done_at IS NULL AND (assignee_id = ? OR assignee_id IS NULL)
+        `SELECT * FROM tasks WHERE deleted_at IS NULL AND done_at IS NULL AND (assignee_id = ?${unassigned("assignee_id")})
          AND due_at < ? ORDER BY due_at LIMIT 100`,
         userId,
         startOfDay,
       ),
       due_today: this.rows(
-        `SELECT * FROM tasks WHERE deleted_at IS NULL AND done_at IS NULL AND (assignee_id = ? OR assignee_id IS NULL)
+        `SELECT * FROM tasks WHERE deleted_at IS NULL AND done_at IS NULL AND (assignee_id = ?${unassigned("assignee_id")})
          AND due_at >= ? AND due_at < ? ORDER BY due_at LIMIT 100`,
         userId,
         startOfDay,
         startOfDay + DAY,
       ),
       closing_soon: this.rows(
-        `${SELECT.deals} WHERE t.deleted_at IS NULL AND s.kind = 'open' AND (t.owner_id = ? OR t.owner_id IS NULL)
+        `${SELECT.deals} WHERE t.deleted_at IS NULL AND s.kind = 'open' AND (t.owner_id = ?${unassigned("t.owner_id")})
          AND t.close_date IS NOT NULL AND t.close_date <= ? ORDER BY t.close_date LIMIT 50`,
         userId,
         in14,
       ),
       gone_quiet: this.rows(
-        `${SELECT.deals} WHERE t.deleted_at IS NULL AND s.kind = 'open' AND (t.owner_id = ? OR t.owner_id IS NULL)
+        `${SELECT.deals} WHERE t.deleted_at IS NULL AND s.kind = 'open' AND (t.owner_id = ?${unassigned("t.owner_id")})
          AND coalesce(t.last_activity_at, t.created_at) < ? ORDER BY coalesce(t.last_activity_at, t.created_at) LIMIT 50`,
         userId,
         now - 14 * DAY,
@@ -966,17 +969,37 @@ export class WorkspaceDO extends DurableObject<Env> {
   }
 
   /** Insert raw rows from a backup into this (new, empty) workspace. Columns are checked against the schema. */
-  async restoreRows(table: string, rows: Values[]): Promise<number> {
+  async restoreRows(table: string, rows: Values[], sourceWorkspaceId?: string): Promise<{ rows: number; copies: [string, string][] }> {
     if (!EXPORT_TABLES[table]) throw new AppError("bad_request", "Unknown table");
     const known = new Set(this.sql.exec(`SELECT name FROM pragma_table_info(?)`, table).toArray().map((r) => r.name as string));
     let n = 0;
     this.dashboardCache.clear();
+    // Stored files (attachments, original emails) belong to the source workspace: the restored rows
+    // point at copies under this workspace, which the caller makes. Anything else is dropped.
+    const wid = this.workspaceId();
+    const copies: [string, string][] = [];
+    const rekey = (key: unknown, kind: "attachments" | "emails"): string | null => {
+      if (typeof key !== "string" || !wid || !sourceWorkspaceId) return null;
+      const [k, from, rest] = key.split("/", 3);
+      if (k !== kind || from !== sourceWorkspaceId || !rest || rest.includes("/") || key.includes("..")) return null;
+      const to = `${kind}/${wid}/${rest}`;
+      copies.push([key, to]);
+      return to;
+    };
     this.ctx.storage.transactionSync(() => {
       for (const r of rows) {
         // Settings and counters come along; the workspace's own id never does.
         if (table === "meta" && r.key === "workspace_id") continue;
         // Rendered PDFs belong to the source workspace's storage: render fresh copies instead.
         if (table === "quotes") Object.assign(r, { pdf_key: null, pdf_version: null });
+        if (table === "attachments") {
+          r.r2_key = rekey(r.r2_key, "attachments");
+          if (!r.r2_key) continue;
+        }
+        if (table === "activities" && r.metadata) {
+          const meta = (typeof r.metadata === "string" ? JSON.parse(r.metadata) : r.metadata) as Values;
+          if (meta && typeof meta === "object" && meta.raw_key) r.metadata = { ...meta, raw_key: rekey(meta.raw_key, "emails") };
+        }
         const cols = Object.keys(r).filter((c) => known.has(c));
         if (!cols.length) continue;
         const values = cols.map((c) => {
@@ -989,7 +1012,7 @@ export class WorkspaceDO extends DurableObject<Env> {
         n++;
       }
     });
-    return n;
+    return { rows: n, copies };
   }
 
   /** Rebuild the full-text index one page at a time (after a restore). Returns the next cursor. */
@@ -1073,7 +1096,7 @@ export class WorkspaceDO extends DurableObject<Env> {
 
   // ---------------------------------------------------------------- writes
 
-  async create(type: ObjectType, input: Values, actor: Actor): Promise<Values> {
+  async create(type: ObjectType, input: Values, actor: Actor, viewer?: ViewerScope): Promise<Values> {
     let notifyAssignee: { userId: string; title: string } | null = null;
     const id = this.ctx.storage.transactionSync(() => {
       let data = input;
@@ -1107,7 +1130,7 @@ export class WorkspaceDO extends DurableObject<Env> {
       });
     }
     this.broadcast({ type: "change", object_type: type, id, op: "create", actor_id: actor.id });
-    return this.get(type, id);
+    return this.getAfterWrite(type, id, viewer);
   }
 
   async update(type: ObjectType, id: string, patch: Values, actor: Actor, expectedVersion?: number, viewer?: ViewerScope): Promise<Values> {
@@ -1182,7 +1205,19 @@ export class WorkspaceDO extends DurableObject<Env> {
       });
     }
     this.broadcast({ type: "change", object_type: type, id, op: "update", actor_id: actor.id });
-    return this.get(type, id);
+    return this.getAfterWrite(type, id, viewer);
+  }
+
+  /**
+   * The record as the writer may now see it: related lists filtered to what they can see. If the
+   * edit handed the record to someone else (owner-only mode), just the record, without related lists.
+   */
+  private getAfterWrite(type: ObjectType, id: string, viewer?: ViewerScope): Promise<Values & { related: Values }> | (Values & { related: Values }) {
+    const row = this.sql.exec(`${SELECT[type]} WHERE t.id = ?`, id).toArray()[0];
+    if (row && this.isOwnerOnly(viewer) && (type === "tasks" ? row.assignee_id : row.owner_id) !== viewer!.userId) {
+      return { ...parseRow(row), related: {} };
+    }
+    return this.get(type, id, viewer);
   }
 
   async remove(type: ObjectType, id: string, actor: Actor, viewer?: ViewerScope): Promise<void> {
@@ -1469,18 +1504,23 @@ export class WorkspaceDO extends DurableObject<Env> {
     rows: { index: number; data: Values; company_name?: string | null }[],
     actor: Actor,
     onMatch: "fill" | "overwrite" | "skip" = "fill",
+    viewer?: ViewerScope,
   ): Promise<{ created: number; updated: number; skipped: { index: number; reason: string }[] }> {
     const skipped: { index: number; reason: string }[] = [];
     let created = 0;
     let updated = 0;
+    // Members in owner-only workspaces may only touch their own records, and only give a row to themselves.
+    const scoped = this.isOwnerOnly(viewer);
     this.ctx.storage.transactionSync(() => {
       for (const row of rows) {
         try {
           const data = { ...row.data };
+          if (scoped && data.owner_id !== undefined && data.owner_id !== viewer!.userId) delete data.owner_id;
           if (type === "records" && data.custom) data.custom = this.coerceCustom(data.object_id as string, data.custom as Values);
           const match = type === "records" ? null : this.findImportMatch(type, data);
           if (match) {
-            if (onMatch === "skip") {
+            // A match the viewer can't see is reported like any other duplicate, and left alone.
+            if (onMatch === "skip" || (scoped && match.owner_id !== viewer!.userId)) {
               skipped.push({ index: row.index, reason: "Already in the CRM" });
               continue;
             }
@@ -1561,10 +1601,24 @@ export class WorkspaceDO extends DurableObject<Env> {
    * through the source's own ids (kept in import_map), so batches can arrive
    * in any size and re-running an import updates instead of duplicating.
    */
-  async importBatch(source: string, kind: "companies" | "people" | "deals" | "notes" | "tasks", rows: Values[], actor: Actor): Promise<{ created: number; updated: number; skipped: { index: number; reason: string }[] }> {
+  async importBatch(
+    source: string,
+    kind: "companies" | "people" | "deals" | "notes" | "tasks",
+    rows: Values[],
+    actor: Actor,
+    viewer?: ViewerScope,
+  ): Promise<{ created: number; updated: number; skipped: { index: number; reason: string }[] }> {
     let created = 0;
     let updated = 0;
     const skipped: { index: number; reason: string }[] = [];
+    // Members in owner-only workspaces can't update, or attach notes and tasks to, records they can't see.
+    const scoped = this.isOwnerOnly(viewer);
+    const visible = (type: string, id: string | null) => {
+      if (!id || !scoped) return id;
+      const col = type === "tasks" ? "assignee_id" : "owner_id";
+      return this.sql.exec(`SELECT 1 FROM ${type} WHERE id = ? AND ${col} = ?`, id, viewer!.userId).toArray().length ? id : null;
+    };
+    const unseen = () => new AppError("forbidden", "Already in the CRM, assigned to someone else");
     const mapGet = (type: string, ext: unknown) =>
       ext == null || ext === ""
         ? null
@@ -1597,6 +1651,7 @@ export class WorkspaceDO extends DurableObject<Env> {
             if (!id && r.domain) id = (this.sql.exec(`SELECT id FROM companies WHERE domain = ? AND deleted_at IS NULL`, r.domain as string).toArray()[0]?.id as string) ?? null;
             if (!id) id = (this.sql.exec(`SELECT id FROM companies WHERE lower(name) = lower(?) AND deleted_at IS NULL LIMIT 1`, r.name as string).toArray()[0]?.id as string) ?? null;
             const data = { name: r.name, domain: r.domain ?? undefined, industry: r.industry ?? undefined, size: r.size ?? undefined, description: r.description ?? undefined };
+            if (id && !visible("companies", id)) throw unseen();
             if (id) {
               this.fillEmpty("companies", id, data, actor);
               updated++;
@@ -1608,6 +1663,7 @@ export class WorkspaceDO extends DurableObject<Env> {
           } else if (kind === "people") {
             let id = alive("people", mapGet("people", r.ext_id));
             if (!id && r.email) id = (this.sql.exec(`SELECT id FROM people WHERE email = ? AND deleted_at IS NULL`, r.email as string).toArray()[0]?.id as string) ?? null;
+            if (id && !visible("people", id)) throw unseen();
             const data = { first_name: r.first_name, last_name: r.last_name ?? undefined, email: r.email ?? undefined, phone: r.phone ?? undefined, title: r.title ?? undefined, company_id: companyFor(r) ?? undefined };
             if (id) {
               this.fillEmpty("people", id, data, actor);
@@ -1630,6 +1686,7 @@ export class WorkspaceDO extends DurableObject<Env> {
               person_id: personFor(r) ?? undefined,
             };
             let id = alive("deals", mapGet("deals", r.ext_id));
+            if (id && !visible("deals", id)) throw unseen();
             if (id) {
               const cur = this.sql.exec(`SELECT * FROM deals WHERE id = ?`, id).one();
               const values = this.prepareValues("deals", data, cur as never);
@@ -1657,7 +1714,7 @@ export class WorkspaceDO extends DurableObject<Env> {
             const types = r.target_type ? [r.target_type as string] : ["deals", "people", "companies"];
             let target: [string, string] | null = null;
             for (const t of types) {
-              const id = alive(t, mapGet(t, r.target_ext_id));
+              const id = visible(t, alive(t, mapGet(t, r.target_ext_id)));
               if (id) {
                 target = [t, id];
                 break;
@@ -2954,7 +3011,9 @@ export class WorkspaceDO extends DurableObject<Env> {
       type,
       id,
     );
-    const key = `summary:${type}:${id}:v${r.version}:${acts[0]?.id ?? "none"}:f2`;
+    // Owner-only members see fewer related records, so their summary is cached separately.
+    const scope = this.isOwnerOnly(viewer) ? `u:${viewer!.userId}` : "all";
+    const key = `summary:${type}:${id}:v${r.version}:${acts[0]?.id ?? "none"}:${scope}:f2`;
     const hit = this.sql.exec(`SELECT value FROM ai_cache WHERE key = ?`, key).toArray()[0];
     const day = (t: unknown) => new Date(Number(t)).toISOString().slice(0, 10);
     const formatAmount = (minor: unknown, currency: unknown) => {
@@ -3067,13 +3126,22 @@ export class WorkspaceDO extends DurableObject<Env> {
     }));
   }
 
-  async resolveSuggestion(id: string, accept: boolean, actor: Actor): Promise<void> {
+  async resolveSuggestion(id: string, accept: boolean, actor: Actor, viewer?: ViewerScope): Promise<void> {
     const s = this.sql.exec(`SELECT * FROM suggestions WHERE id = ? AND status = 'open'`, id).toArray()[0];
     if (!s) throw new AppError("not_found", "Suggestion not found or already handled");
+    // Owner-only mode: only for records this person can see (same answer as a missing one).
+    if (this.isOwnerOnly(viewer)) {
+      const rec = ["people", "companies", "deals"].includes(s.object_type as string)
+        ? this.sql.exec(`SELECT * FROM ${s.object_type as ObjectType} WHERE id = ?`, s.object_id).toArray()[0]
+        : undefined;
+      if (!rec || (s.object_type === "tasks" ? rec.assignee_id : rec.owner_id) !== viewer!.userId) {
+        throw new AppError("not_found", "Suggestion not found or already handled");
+      }
+    }
     const payload = JSON.parse(s.payload as string);
     if (accept) {
       if (s.kind === "update_field") {
-        await this.update(s.object_type as ObjectType, s.object_id as string, { [payload.field]: payload.value }, actor);
+        await this.update(s.object_type as ObjectType, s.object_id as string, { [payload.field]: payload.value }, actor, undefined, viewer);
       } else {
         this.ctx.storage.transactionSync(() =>
           this.insertRecord(
@@ -4336,18 +4404,24 @@ export class WorkspaceDO extends DurableObject<Env> {
     this.sql.exec(`DELETE FROM calendar_tokens WHERE user_id = ?`, userId);
   }
 
-  async calendarFeedData(tokenHash: string): Promise<{ tasks: Values[]; deals: Values[] } | null> {
+  /** Whose private calendar feed a token is, so the caller can check they're still in the workspace. */
+  async calendarTokenUser(tokenHash: string): Promise<string | null> {
+    return (this.sql.exec(`SELECT user_id FROM calendar_tokens WHERE token_hash = ?`, tokenHash).toArray()[0]?.user_id as string) ?? null;
+  }
+
+  async calendarFeedData(tokenHash: string, viewer?: ViewerScope): Promise<{ tasks: Values[]; deals: Values[] } | null> {
     const tok = this.sql.exec(`SELECT user_id FROM calendar_tokens WHERE token_hash = ?`, tokenHash).toArray()[0];
     if (!tok) return null;
     const uid = tok.user_id as string;
+    const scoped = this.isOwnerOnly(viewer);
     const tasks = this.rows(
-      `SELECT id, title, notes, due_at, related_type, related_id, updated_at FROM tasks WHERE (assignee_id = ? OR assignee_id IS NULL) AND done_at IS NULL AND due_at IS NOT NULL AND deleted_at IS NULL ORDER BY due_at ASC LIMIT 200`,
+      `SELECT id, title, notes, due_at, related_type, related_id, updated_at FROM tasks WHERE (assignee_id = ?${scoped ? "" : " OR assignee_id IS NULL"}) AND done_at IS NULL AND due_at IS NOT NULL AND deleted_at IS NULL ORDER BY due_at ASC LIMIT 200`,
       uid,
     );
     const deals = this.rows(
       `SELECT d.id, d.name, d.close_date, d.amount_minor, d.currency, d.updated_at, s.name AS stage_name, c.name AS company_name
        FROM deals d JOIN stages s ON s.id = d.stage_id LEFT JOIN companies c ON c.id = d.company_id
-       WHERE (d.owner_id = ? OR d.owner_id IS NULL) AND s.kind = 'open' AND d.close_date IS NOT NULL AND d.deleted_at IS NULL ORDER BY d.close_date ASC LIMIT 200`,
+       WHERE (d.owner_id = ?${scoped ? "" : " OR d.owner_id IS NULL"}) AND s.kind = 'open' AND d.close_date IS NOT NULL AND d.deleted_at IS NULL ORDER BY d.close_date ASC LIMIT 200`,
       uid,
     );
     return { tasks, deals };
@@ -4730,9 +4804,10 @@ export class WorkspaceDO extends DurableObject<Env> {
     });
   }
 
-  async updateEnrollmentStatus(enrollmentId: string, status: "active" | "paused"): Promise<Values> {
+  async updateEnrollmentStatus(enrollmentId: string, status: "active" | "paused", viewer?: ViewerScope): Promise<Values> {
     const row = this.sql.exec(`SELECT * FROM sequence_enrollments WHERE id = ?`, enrollmentId).toArray()[0];
     if (!row) throw new AppError("not_found", "Enrollment not found");
+    this.assertEnrollmentVisible(row, viewer);
     if (row.status === "completed") throw new AppError("conflict", "Completed enrollments cannot be resumed");
     const now = Date.now();
     this.sql.exec(`UPDATE sequence_enrollments SET status = ?, updated_at = ? WHERE id = ?`, status, now, enrollmentId);
@@ -4791,7 +4866,14 @@ export class WorkspaceDO extends DurableObject<Env> {
    * failure after the email went out can't make it go out again. If the send
    * itself fails, releaseSequenceStep() puts the step back.
    */
-  async claimNextSequenceStep(enrollmentId: string): Promise<
+  /** Owner-only mode: an enrollment is visible to whoever can see its person. */
+  private assertEnrollmentVisible(row: Row, viewer?: ViewerScope): void {
+    if (!this.isOwnerOnly(viewer)) return;
+    const person = this.sql.exec(`SELECT owner_id FROM people WHERE id = ?`, row.person_id).toArray()[0];
+    if (person?.owner_id !== viewer!.userId) throw new AppError("not_found", "Enrollment not found");
+  }
+
+  async claimNextSequenceStep(enrollmentId: string, viewer?: ViewerScope): Promise<
     Awaited<ReturnType<WorkspaceDO["prepareNextSequenceStep"]>> & { advanced: { current_step: number; status: string; next_run_at: number | null }; unsubscribe_token: string }
   > {
     let out!: Awaited<ReturnType<WorkspaceDO["claimNextSequenceStep"]>>;
@@ -4799,6 +4881,11 @@ export class WorkspaceDO extends DurableObject<Env> {
     this.ctx.storage.transactionSync(() => {
       // prepareNextSequenceStep is synchronous apart from its async signature; run its checks inline.
       try {
+        if (viewer) {
+          const row = this.sql.exec(`SELECT * FROM sequence_enrollments WHERE id = ?`, enrollmentId).toArray()[0];
+          if (!row) throw new AppError("not_found", "Enrollment not found");
+          this.assertEnrollmentVisible(row, viewer);
+        }
         const prep = this.readNextSequenceStep(enrollmentId);
         if (this.isSuppressedSync(prep.person.email)) {
           this.sql.exec(`UPDATE sequence_enrollments SET status = 'paused', next_run_at = NULL, updated_at = ? WHERE id = ?`, Date.now(), enrollmentId);

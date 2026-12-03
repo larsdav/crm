@@ -177,7 +177,10 @@ async function authenticateApiKey(c: Ctx, key: string) {
   if (!/^crm_[A-Za-z0-9_-]{20,80}$/.test(key)) throw new AppError("unauthorized", "Invalid API key");
   const row = await c.env.DB.prepare(
     `SELECT k.id, k.workspace_id, k.name, k.role, k.last_used_at, w.name AS workspace_name, w.inbound_alias
-     FROM api_keys k JOIN workspaces w ON w.id = k.workspace_id WHERE k.key_hash = ? AND k.revoked_at IS NULL`,
+     FROM api_keys k JOIN workspaces w ON w.id = k.workspace_id
+     -- A key stops working when whoever made it is no longer an admin of the workspace.
+     JOIN memberships m ON m.workspace_id = k.workspace_id AND m.user_id = k.created_by AND m.role IN ('owner', 'admin')
+     WHERE k.key_hash = ? AND k.revoked_at IS NULL`,
   )
     .bind(await sha256(key))
     .first<{ id: string; workspace_id: string; name: string; role: "member" | "viewer"; last_used_at: number | null; workspace_name: string; inbound_alias: string }>();

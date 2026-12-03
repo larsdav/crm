@@ -333,7 +333,13 @@ publicRoutes.get("/cal/:wid/:tokenFile", async (c) => {
   const rawParam = c.req.param("tokenFile") ?? "";
   const token = rawParam.endsWith(".ics") ? rawParam.slice(0, -4) : rawParam;
   const hash = await sha256(validToken(token));
-  const data = (await workspaceStub(c.env, ws.id).calendarFeedData(hash)) as unknown as {
+  // The feed stops when its owner leaves the workspace, and shows only what they may see there.
+  const uid = await workspaceStub(c.env, ws.id).calendarTokenUser(hash);
+  const role = uid
+    ? await c.env.DB.prepare(`SELECT role FROM memberships WHERE workspace_id = ? AND user_id = ?`).bind(ws.id, uid).first<string>("role")
+    : null;
+  if (!uid || !role) return await throttleMiss(c);
+  const data = (await workspaceStub(c.env, ws.id).calendarFeedData(hash, { userId: uid, isAdmin: role === "owner" || role === "admin" })) as unknown as {
     tasks: Record<string, unknown>[];
     deals: Record<string, unknown>[];
   } | null;

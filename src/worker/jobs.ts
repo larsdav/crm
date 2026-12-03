@@ -10,6 +10,7 @@
  * simply concatenates the stored parts.
  */
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep, type WorkflowStepConfig } from "cloudflare:workers";
+import { vectorIds } from "./ai";
 import { EXPORT_TABLES } from "./do/workspace";
 
 export const EXPORT_FORMAT = "crm-export/v2";
@@ -105,7 +106,15 @@ export class RestoreWorkflow extends WorkflowEntrypoint<Env, RestoreParams> {
             list.push(r);
           }
           let n = 0;
-          for (const [table, rows] of byTable) n += await stub.restoreRows(table, rows);
+          for (const [table, rows] of byTable) {
+            const res = await stub.restoreRows(table, rows, manifest.workspace_id);
+            n += res.rows;
+            // Copy the files those rows point at into the new workspace's own storage.
+            for (const [from, to] of res.copies) {
+              const file = await this.env.FILES.get(from);
+              if (file) await this.env.FILES.put(to, file.body, { httpMetadata: file.httpMetadata, customMetadata: file.customMetadata });
+            }
+          }
           return n;
         })) as number;
       }
@@ -180,7 +189,7 @@ export class WorkspaceDeletionWorkflow extends WorkflowEntrypoint<Env, DeletionP
       after = (await step.do(`vectors ${page}`, STEP_RETRY, async () => {
         const ids = (await stub.activityIdPage(cursor, 250)) as string[];
         if (ids.length && (this.env as { VECTORS?: unknown }).VECTORS) {
-          await this.env.VECTORS.deleteByIds(ids.flatMap((id) => [0, 1, 2, 3].map((i) => `${id}:${i}`)));
+          await this.env.VECTORS.deleteByIds(ids.flatMap((id) => vectorIds(wid, id, true)));
         }
         return ids.length === 250 ? ids[ids.length - 1] : null;
       })) as string | null;

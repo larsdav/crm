@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import { z } from "zod";
 import { productInput, quoteInput, quotePatch, quoteSettingsInput, type QuoteSettings } from "../../shared/quotes";
 import { type AppEnv, type Ctx, jsonBody, parse, parseIfMatch, requireRole, viewerOf, workspaceStub, requirePermission } from "../lib/context";
+import { ownsKey } from "../queue";
 import { AppError } from "../lib/errors";
 import { ensureQuotePdf, PdfUnavailable, quoteFilename, quoteHtml, renderQuotePdfBytes, storeQuotePdf } from "../quote-pdf";
 import { replyAddress, sendToContact } from "../lib/mail";
@@ -97,7 +98,7 @@ quotes.delete("/quotes/:id/share", async (c) => {
 quotes.delete("/quotes/:id", async (c) => {
   requireRole(c, "member");
   const key = await stub(c).deleteQuote(idParam(c), actor(c));
-  if (key) await c.env.FILES.delete(key);
+  if (key && ownsKey(c.get("membership").workspace_id, key)) await c.env.FILES.delete(key);
   return c.body(null, 204);
 });
 
@@ -148,11 +149,13 @@ quotes.post("/quotes/:id/send", async (c) => {
   if (!rl.success) throw new AppError("rate_limited", "You're sending a lot of email. Wait a minute and try again.");
   const id = idParam(c);
   const m = c.get("membership");
-  const [q, settings] = (await Promise.all([stub(c).getQuote(id), stub(c).quoteSettings()])) as [Record<string, unknown>, QuoteSettings];
+  // Owner-only workspaces: only a quote on a deal you can see, to a contact you can see.
+  const v = viewerOf(c);
+  const [q, settings] = (await Promise.all([stub(c).getQuote(id, v), stub(c).quoteSettings()])) as [Record<string, unknown>, QuoteSettings];
   if (q.status === "accepted" || q.status === "declined") throw new AppError("conflict", `This quote was already ${q.status}`);
   const personId = input.person_id ?? (q.deal_person_id as string | null);
   if (!personId) throw new AppError("validation", "Add a contact to the deal, or choose who to send it to");
-  const person = (await stub(c).get("people", personId)) as { email?: string | null };
+  const person = (await stub(c).get("people", personId, v)) as { email?: string | null };
   if (!person.email) throw new AppError("validation", "This person has no email address");
   if (!(await takeUserDaily(c.env.DB, user.id, "email"))) {
     throw new AppError("rate_limited", "You've reached today's email limit. It resets at midnight UTC.");

@@ -34,6 +34,7 @@ import { aiEnabled, draftFollowUp } from "../ai";
 import { postChatAlert } from "../lib/chat-alerts";
 import { type AppEnv, type Ctx, hasRole, jsonBody, parse, requireRole, workspaceStub, viewerOf, requirePermission } from "../lib/context";
 import { prepareTrackedEmail } from "../lib/email-tracking";
+import { ownsKey } from "../queue";
 import { AppError } from "../lib/errors";
 import { RecipientBlocked, replyAddress, sendToContact, withUnsubscribe } from "../lib/mail";
 import { requireEmailBudget } from "../lib/usage";
@@ -101,6 +102,8 @@ workspaceExtras.post("/bulk/:type{people|companies|deals|tasks|records}", async 
   const type = c.req.param("type") as ObjectType;
   const input = parse(bulkActionInput, await jsonBody(c, 100_000));
   if (input.action === "delete") {
+    // Deleting many is still deleting.
+    await requirePermission(c, "delete");
     return c.json(await stub(c).bulkDelete(type, input.ids, actor(c), viewer(c)));
   }
   if (input.action === "tag") {
@@ -219,7 +222,7 @@ workspaceExtras.post("/:type{people|companies|deals|records}/:id/attachments", a
 
 workspaceExtras.get("/attachments/:aid", async (c) => {
   const att = await stub(c).getAttachment(idParam(c, "aid", "Attachment"), viewer(c));
-  if (!att) throw new AppError("not_found", "Attachment not found");
+  if (!att || !ownsKey(c.get("membership").workspace_id, att.r2_key)) throw new AppError("not_found", "Attachment not found");
   const obj = await c.env.FILES.get(att.r2_key);
   if (!obj) throw new AppError("not_found", "File not found");
   const safeName = att.filename.replace(/["\\\r\n]/g, "_");
@@ -236,7 +239,7 @@ workspaceExtras.get("/attachments/:aid", async (c) => {
 workspaceExtras.delete("/attachments/:aid", async (c) => {
   requireRole(c, "member");
   const key = await stub(c).deleteAttachment(idParam(c, "aid", "Attachment"), actor(c), viewer(c));
-  if (key) await c.env.FILES.delete(key).catch(() => {});
+  if (key && ownsKey(c.get("membership").workspace_id, key)) await c.env.FILES.delete(key).catch(() => {});
   return c.body(null, 204);
 });
 
@@ -448,8 +451,14 @@ workspaceExtras.delete("/sequences/:id", async (c) => {
   return c.body(null, 204);
 });
 
+/** Sequence emails are sent as a person, so an API key can't start or send them. */
+const humanSender = (c: Ctx) => {
+  if (c.get("apiKey")) throw new AppError("forbidden", "Sequences send email as a person: sign in to do this");
+};
+
 workspaceExtras.post("/sequences/:id/enroll", async (c) => {
   requireRole(c, "member");
+  humanSender(c);
   await requirePermission(c, "send_email");
   const { person_id } = parse(sequenceEnrollInput, await jsonBody(c, 5_000));
   await stub(c).assertVisible("people", person_id, viewerOf(c));
@@ -465,11 +474,14 @@ workspaceExtras.get("/people/:id/enrollments", async (c) => {
 workspaceExtras.patch("/sequences/enrollments/:id", async (c) => {
   requireRole(c, "member");
   const { status } = parse(z.object({ status: z.enum(["active", "paused"]) }), await jsonBody(c, 2_000));
-  return c.json(await stub(c).updateEnrollmentStatus(idParam(c, "id", "Enrollment"), status));
+  // Resuming starts emails again; pausing is always allowed.
+  if (status === "active") await requirePermission(c, "send_email");
+  return c.json(await stub(c).updateEnrollmentStatus(idParam(c, "id", "Enrollment"), status, viewerOf(c)));
 });
 
 workspaceExtras.post("/sequences/enrollments/:id/send-next", async (c) => {
   requireRole(c, "member");
+  humanSender(c);
   await requirePermission(c, "send_email");
   const eid = idParam(c, "id", "Enrollment");
   await requireEmailBudget(c);
@@ -478,7 +490,7 @@ workspaceExtras.post("/sequences/enrollments/:id/send-next", async (c) => {
     throw new AppError("rate_limited", "Daily outbound email limit reached for this workspace.");
   }
   // Claim the step before sending: a double click or the hourly run can't send it twice.
-  const prep = (await doStub.claimNextSequenceStep(eid)) as unknown as {
+  const prep = (await doStub.claimNextSequenceStep(eid, viewerOf(c))) as unknown as {
     enrollment_id: string;
     sequence_name: string;
     step_index: number;
@@ -820,6 +832,11 @@ workspaceExtras.get("/leaderboard", async (c) => {
     };
   });
   rows.sort((a, b) => Number(b.won_minor ?? 0) - Number(a.won_minor ?? 0) || Number(b.weighted_open_minor ?? 0) - Number(a.weighted_open_minor ?? 0));
+  // Owner-only workspaces: members see their own numbers, not everyone's pipeline.
+  const v = viewerOf(c);
+  if (!v.isAdmin && (await stub(c).visibilityMode()).visibility_mode === "owner_only") {
+    return c.json({ currency: board.currency, days: board.days, reps: rows.filter((r) => r.user_id === v.userId) });
+  }
   return c.json({ currency: board.currency, days: board.days, reps: rows });
 });
 

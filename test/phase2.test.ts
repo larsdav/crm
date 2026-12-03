@@ -239,7 +239,7 @@ describe("duplicates and merge", () => {
     expect(merged.json.related.deals.map((d: { id: string }) => d.id)).toContain(deal.json.id);
     const tl = await api(w(`/people/${a.json.id}/timeline`), { session: admin });
     expect(tl.json.items.some((x: { body: string }) => x.body === "Note on the duplicate")).toBe(true);
-    expect((await api(w(`/people/${b.json.id}`), { session: admin })).json.deleted_at).toBeTypeOf("number");
+    expect((await api(w(`/people/${b.json.id}`), { session: admin })).status).toBe(404);
   });
 });
 

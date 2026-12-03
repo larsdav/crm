@@ -162,7 +162,7 @@ describe("custom objects", () => {
     expect(del.status).toBe(200);
     expect(del.json.records).toBe(1);
     expect((await api(w("/objects"), { session: owner })).json.items.map((o: any) => o.plural)).toEqual(["Contracts"]);
-    expect((await api(w(`/records/${rollout}`), { session: owner })).json.deleted_at).toBeTruthy();
+    expect((await api(w(`/records/${rollout}`), { session: owner })).status).toBe(404);
     expect((await api(w(`/companies/${company}`), { session: owner })).json.related.records).toEqual([]);
     expect((await api(w("/search?q=rollout"), { session: owner })).json.items.filter((i: any) => i.object_id === rollout)).toEqual([]);
   });

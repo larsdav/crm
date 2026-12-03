@@ -147,6 +147,8 @@ phase2.get("/duplicates/:type", async (c) => {
 });
 phase2.post("/:type{people|companies}/:id/merge", async (c) => {
   requireRole(c, "member");
+  // Merging deletes the duplicate.
+  await requirePermission(c, "delete");
   const type = c.req.param("type") as "people" | "companies";
   const { duplicate_id } = parse(mergeInput, await jsonBody(c, 1000));
   return c.json(await stub(c).merge(type, idParam(c), duplicate_id, actor(c), viewer(c)));

@@ -71,8 +71,9 @@ describe("saved views, multi-filters & bulk actions", () => {
     const bulkDel = await api(w("/bulk/people"), { body: { action: "delete", ids: [p2] }, session: owner });
     expect(bulkDel.status).toBe(200);
     expect(bulkDel.json.deleted).toBe(1);
-    const p2After = await api(w(`/people/${p2}`), { session: owner });
-    expect(p2After.json.deleted_at).toBeTruthy();
+    // Trashed: gone from normal reads, still in the trash.
+    expect((await api(w(`/people/${p2}`), { session: owner })).status).toBe(404);
+    expect((await api(w("/trash"), { session: owner })).json.items.some((x: { id: string }) => x.id === p2)).toBe(true);
     const listAfter = await api(w("/people"), { session: owner });
     expect(listAfter.json.items.some((x: { id: string }) => x.id === p2)).toBe(false);
   });

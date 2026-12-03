@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { z } from "zod";
-import { type AppEnv, type Ctx, jsonBody, parse, requireRole, workspaceStub } from "../lib/context";
+import { type AppEnv, type Ctx, jsonBody, parse, requirePermission, requireRole, viewerOf, workspaceStub } from "../lib/context";
 import { AppError } from "../lib/errors";
 
 /** Import from HubSpot, Pipedrive, Salesforce (or any CRM) exports. Mounted at /api/w/:wid. */
@@ -97,6 +97,8 @@ const ROW_SCHEMAS = {
 
 importer.post("/import/crm/:kind{companies|people|deals|notes|tasks}", async (c: Ctx) => {
   requireRole(c, "member");
+  // Re-importing updates records that are already here, so it's a bulk edit.
+  await requirePermission(c, "bulk_edit");
   const kind = c.req.param("kind") as keyof typeof ROW_SCHEMAS;
   const body = parse(
     z.object({ source: z.enum(["hubspot", "pipedrive", "salesforce", "other"]), rows: z.array(z.record(z.string(), z.unknown())).min(1).max(500) }),
@@ -115,6 +117,7 @@ importer.post("/import/crm/:kind{companies|people|deals|notes|tasks}", async (c:
     kind,
     valid.map((v) => v.row),
     { id: c.get("user").id },
+    viewerOf(c),
   )) as { created: number; updated: number; skipped: { index: number; reason: string }[] };
   if (!res) throw new AppError("bad_request", "Import failed");
   return c.json({

@@ -3,7 +3,7 @@
  * endpoint, retried with exponential backoff; persistent failures land in the
  * dead-letter queue and are reported back to the workspace.
  */
-import { chunk, embed, extractFromEmail, vectorsEnabled, aiEnabled } from "./ai";
+import { chunk, embed, extractFromEmail, MAX_CHUNKS, vectorIds, vectorsEnabled, aiEnabled } from "./ai";
 import { isSafeOutboundUrl, signPayload } from "./lib/net";
 import { retryInboundEmail } from "./email/inbound";
 import { lookupCompany } from "./enrich";
@@ -48,7 +48,6 @@ export type QueueMessage =
   /** An inbound email whose first processing attempt failed, kept in R2 under `key`. */
   | { kind: "inbound"; key: string };
 
-const MAX_CHUNKS = 4;
 
 export const MAX_ATTEMPTS = 10;
 const TIMEOUT_MS = 10_000;
@@ -165,15 +164,24 @@ async function maintenanceJob(msg: Message<QueueMessage>, env: Env): Promise<voi
   }
 }
 
+/** Whether a stored file belongs to this workspace (keys are `<kind>/<workspace id>/...`). */
+export function ownsKey(workspaceId: string, key: string): boolean {
+  const [kind, wid, rest] = key.split("/", 3);
+  return ["emails", "attachments", "quotes"].includes(kind) && wid === workspaceId && Boolean(rest) && !key.includes("..");
+}
+
 export async function runPurge(env: Env, m: Extract<QueueMessage, { kind: "purge" }>): Promise<void> {
-  if (m.r2_keys.length) await env.FILES.delete(m.r2_keys);
-  if (m.vector_ids.length && vectorsEnabled(env)) await env.VECTORS.deleteByIds(m.vector_ids);
+  // Only ever this workspace's own files and vectors (or legacy unprefixed vector ids).
+  const keys = m.r2_keys.filter((k) => ownsKey(m.workspace_id, k));
+  const vectors = m.vector_ids.filter((v) => v.startsWith(`${m.workspace_id}:`) || v.split(":").length === 2);
+  if (keys.length) await env.FILES.delete(keys);
+  if (vectors.length && vectorsEnabled(env)) await env.VECTORS.deleteByIds(vectors);
 }
 
 /** Queue the clean-up that follows an erasure, in messages small enough to always fit. */
 export async function enqueuePurge(env: Env, workspaceId: string, r2Keys: string[], activityIds: string[]): Promise<number> {
-  const vectorIds = activityIds.flatMap((a) => Array.from({ length: MAX_CHUNKS }, (_, i) => `${a}:${i}`));
-  return enqueuePurgeKeys(env, workspaceId, r2Keys, vectorIds);
+  const ids = activityIds.flatMap((a) => vectorIds(workspaceId, a, true));
+  return enqueuePurgeKeys(env, workspaceId, r2Keys, ids);
 }
 
 async function enqueuePurgeKeys(env: Env, workspaceId: string, r2Keys: string[], vectorIds: string[]): Promise<number> {
@@ -278,9 +286,9 @@ async function aiJob(msg: Message<QueueMessage>, env: Env): Promise<void> {
 }
 
 export async function runAiJob(m: Extract<QueueMessage, { kind: "embed" | "unembed" | "extract" }>, env: Env): Promise<void> {
-  const ids = Array.from({ length: MAX_CHUNKS }, (_, i) => `${m.activity_id}:${i}`);
+  const ids = vectorIds(m.workspace_id, m.activity_id);
   if (m.kind === "unembed") {
-    if (vectorsEnabled(env)) await env.VECTORS.deleteByIds(ids);
+    if (vectorsEnabled(env)) await env.VECTORS.deleteByIds(vectorIds(m.workspace_id, m.activity_id, true));
     return;
   }
   if (!aiEnabled(env)) return;
@@ -296,7 +304,7 @@ export async function runAiJob(m: Extract<QueueMessage, { kind: "embed" | "unemb
     if (!pieces.length) return;
     const vectors = await embed(env, pieces);
     await env.VECTORS.upsert(
-      vectors.map((values, i) => ({ id: `${a.id}:${i}`, values, metadata: { ws: m.workspace_id, activity_id: a.id, type: a.type } })),
+      vectors.map((values, i) => ({ id: ids[i], values, metadata: { ws: m.workspace_id, activity_id: a.id, type: a.type } })),
     );
     // Remove chunks left over from a longer earlier version.
     if (pieces.length < MAX_CHUNKS) await env.VECTORS.deleteByIds(ids.slice(pieces.length));

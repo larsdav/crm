@@ -108,8 +108,9 @@ describe("AI jobs (with fake Workers AI and Vectorize)", () => {
     const ai = fakeAi({});
     const fake = { ...env, AI: ai, VECTORS: vectors } as unknown as Env;
     await runAiJob({ kind: "embed", workspace_id: wid, activity_id: activityId }, fake);
-    expect([...vectors.store.keys()]).toEqual([`${activityId}:0`]);
-    expect(vectors.store.get(`${activityId}:0`)!.metadata.ws).toBe(wid);
+    // Ids carry the workspace, so a restored copy of the same activity can't overwrite or delete these.
+    expect([...vectors.store.keys()]).toEqual([`${wid}:${activityId}:0`]);
+    expect(vectors.store.get(`${wid}:${activityId}:0`)!.metadata.ws).toBe(wid);
 
     // "pricing concerns" shares no words with the note, so only semantic search finds it.
     const hits = await hybridSearch(fake, wid, "pricing concerns");

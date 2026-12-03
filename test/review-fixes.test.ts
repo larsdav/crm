@@ -264,9 +264,9 @@ describe("outbox and queue", () => {
     await env.FILES.put(`emails/${wid}/purge-b.eml`, "b");
     await runPurge(env, { kind: "purge", workspace_id: wid, r2_keys: [`emails/${wid}/purge-a.eml`], vector_ids: [] });
     expect(await env.FILES.get(`emails/${wid}/purge-a.eml`)).toBeNull();
-    // 450 keys -> 3 messages of at most 200 keys; 150 activities -> 600 vector ids -> 2 messages.
+    // 450 keys -> 3 messages of at most 200 keys; 150 activities -> 1200 vector ids (new and legacy) -> 3 messages.
     const keys = [`emails/${wid}/purge-b.eml`, ...Array.from({ length: 449 }, (_, i) => `emails/${wid}/none-${i}.eml`)];
-    expect(await enqueuePurge(env, wid, keys, Array.from({ length: 150 }, (_, i) => `act${i}`))).toBe(5);
+    expect(await enqueuePurge(env, wid, keys, Array.from({ length: 150 }, (_, i) => `act${i}`))).toBe(6);
     await waitFor(async () => (await env.FILES.get(`emails/${wid}/purge-b.eml`)) === null);
     expect(await enqueuePurge(env, wid, [], [])).toBe(0);
   }, 30_000);

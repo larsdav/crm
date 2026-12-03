@@ -49,18 +49,33 @@ export async function runWorkspaceSequences(env: Env, wid: string, now = Date.no
   // Outside their send window: look again in an hour, so they don't fill the batch and starve others.
   const waiting = due.filter((item) => !isWithinSendWindow(now, item)).map((item) => item.enrollment_id);
   if (waiting.length) await stub.deferEnrollments(waiting, now + 60 * 60 * 1000);
+  let perms: Awaited<ReturnType<typeof stub.memberPermissions>> | null = null;
   for (const item of due) {
     if (!isWithinSendWindow(now, item)) continue;
-    if (!(await stub.reserveDaily("email", undefined, now))) break;
 
+    // Emails go out in the name of whoever enrolled the person, so only while they're still in the
+    // workspace and allowed to send email. Otherwise the enrollment pauses until someone resumes it.
     let sender = userCache.get(item.created_by);
     if (sender === undefined) {
-      sender = await env.DB.prepare(`SELECT id, email, name FROM users WHERE id = ?`)
-        .bind(item.created_by)
-        .first<{ id: string; email: string; name: string | null }>();
-      userCache.set(item.created_by, sender ?? null);
+      const row = await env.DB.prepare(
+        `SELECT u.id, u.email, u.name, m.role FROM users u JOIN memberships m ON m.user_id = u.id AND m.workspace_id = ? WHERE u.id = ?`,
+      )
+        .bind(wid, item.created_by)
+        .first<{ id: string; email: string; name: string | null; role: string }>();
+      let allowed = row != null && row.role !== "viewer";
+      if (row?.role === "member") allowed = Boolean((perms ??= await stub.memberPermissions()).send_email);
+      sender = allowed && row ? { id: row.id, email: row.email, name: row.name } : null;
+      userCache.set(item.created_by, sender);
     }
-    if (!sender) continue;
+    if (!sender) {
+      try {
+        await stub.updateEnrollmentStatus(item.enrollment_id, "paused");
+      } catch {
+        // Already completed or gone: nothing to pause.
+      }
+      continue;
+    }
+    if (!(await stub.reserveDaily("email", undefined, now))) break;
 
     try {
       // Claim first: the enrollment moves past this step before anything is sent.

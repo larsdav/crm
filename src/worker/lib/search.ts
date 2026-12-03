@@ -1,4 +1,4 @@
-import { embed, vectorsEnabled } from "../ai";
+import { activityOfVector, embed, vectorsEnabled } from "../ai";
 
 export interface Hit {
   object_type: string;
@@ -34,7 +34,7 @@ export async function hybridSearch(
     try {
       const [vector] = await embed(env, [q.slice(0, 500)]);
       const res = await env.VECTORS.query(vector, { topK: 20, filter: { ws: workspaceId }, returnMetadata: "none" });
-      const ids = [...new Set(res.matches.filter((m) => m.score >= MIN_SEMANTIC_SCORE).map((m) => m.id.split(":")[0]))].slice(0, limit);
+      const ids = [...new Set(res.matches.filter((m) => m.score >= MIN_SEMANTIC_SCORE).map((m) => activityOfVector(m.id)))].slice(0, limit);
       if (!ids.length) return [];
       const resolved = (await stub.resolveActivities(ids)) as unknown as Record<string, unknown>[];
       return resolved.map((a) => ({

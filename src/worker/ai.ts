@@ -15,6 +15,25 @@ export const EMBED_DIMENSIONS = 768;
 export function aiEnabled(env: Env): boolean {
   return Boolean((env as { AI?: unknown }).AI);
 }
+/** Most chunks one activity is split into for semantic search. */
+export const MAX_CHUNKS = 4;
+
+/**
+ * Vector ids for one activity's chunks. The index is shared by every workspace and activity ids are
+ * copied by a restore, so ids carry the workspace: one workspace can never overwrite or delete
+ * another's. `legacy` adds the old unprefixed ids, still to be deleted wherever they exist.
+ */
+export function vectorIds(workspaceId: string, activityId: string, legacy = false): string[] {
+  const ids = Array.from({ length: MAX_CHUNKS }, (_, i) => `${workspaceId}:${activityId}:${i}`);
+  return legacy ? [...ids, ...Array.from({ length: MAX_CHUNKS }, (_, i) => `${activityId}:${i}`)] : ids;
+}
+
+/** The activity a vector id belongs to (either id format). */
+export function activityOfVector(id: string): string {
+  const parts = id.split(":");
+  return parts.length === 3 ? parts[1] : parts[0];
+}
+
 export function vectorsEnabled(env: Env): boolean {
   return aiEnabled(env) && Boolean((env as { VECTORS?: unknown }).VECTORS);
 }

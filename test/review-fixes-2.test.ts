@@ -110,7 +110,7 @@ describe("SSRF, headers, and input hardening", () => {
 });
 
 describe("access control and data privacy", () => {
-  it("revokes a demoted member's write API keys while keeping viewer keys", async () => {
+  it("revokes every API key of an admin who is demoted", async () => {
     const email = uniqueEmail("demote");
     const inv = await api(w("/invites"), { body: { email, role: "admin" }, session: owner });
     const member = await signIn(email);
@@ -122,8 +122,9 @@ describe("access control and data privacy", () => {
     expect((await bearer(writeKey, w("/companies"), { method: "POST", body: JSON.stringify({ name: "Before" }) })).status).toBe(201);
 
     expect((await api(w(`/members/${memberId}`), { method: "PATCH", body: { role: "viewer" }, session: owner })).status).toBe(200);
+    // Only admins make keys, so someone who stops being one loses all of theirs.
     expect((await bearer(writeKey, w("/pipelines"))).status).toBe(401);
-    expect((await bearer(readKey, w("/pipelines"))).status).toBe(200);
+    expect((await bearer(readKey, w("/pipelines"))).status).toBe(401);
   });
 
   it("restricts GET /restore-status to admins and omits r2_prefix", async () => {
