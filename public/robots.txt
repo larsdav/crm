@@ -1,0 +1,9 @@
+# Only the public marketing and legal pages are meant for search engines.
+User-agent: *
+Allow: /$
+Allow: /legal/
+Allow: /privacy
+Allow: /terms
+Disallow: /
+
+Sitemap: https://crm.predigg.com/sitemap.xml

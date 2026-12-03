@@ -4,7 +4,8 @@
   "main": "src/worker/index.ts",
   "compatibility_date": "2026-08-01",
   "compatibility_flags": ["nodejs_compat"],
-  "observability": { "enabled": true, "head_sampling_rate": 1 },
+  // Query strings can carry email addresses (SSO start) and tokens: keep them out of logs.
+  "observability": { "enabled": true, "head_sampling_rate": 1, "redact_query_string": true },
 
   // Cap CPU per invocation (requests, Durable Objects, queue consumers, Workflows)
   // to guard against runaway cost. Normal requests use well under 50 ms; the

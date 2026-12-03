@@ -206,7 +206,7 @@ Conventions: ULIDs for IDs; money as integer minor units + ISO currency; UTC tim
 - **Observability:** structured JSON logs (request ID, workspace ID, user ID; no PII in logs), Workers Traces, Analytics Engine metrics, alerts on error rate and queue backlog.
 
 ### 5.5 Testing and delivery
-- **Unit + integration:** Vitest with `@cloudflare/vitest-pool-workers` (real D1, DO, KV and R2 in Miniflare).
+- **Unit + integration:** Vitest with `@cloudflare/vitest-plugin` (real D1, DO, KV and R2 in Miniflare).
 - **E2E:** Playwright for critical flows (signup, create deal, drag stage, import, search), with axe accessibility assertions.
 - **Contract:** OpenAPI schema diff check in CI. **Security:** authorization test matrix (every route × every role × cross-tenant attempt).
 - **CI/CD:** GitHub Actions → lint, typecheck, test, build → `wrangler versions upload` for preview URLs on PRs → **gradual deployments** to production with instant rollback.

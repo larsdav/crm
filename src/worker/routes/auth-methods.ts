@@ -2,6 +2,7 @@
  * Additional sign-in methods: passkeys (WebAuthn) and Google / Microsoft
  * (OpenID Connect, authorization code + PKCE).
  */
+import { countSignup } from "../lib/metrics";
 import {
   generateAuthenticationOptions,
   generateRegistrationOptions,
@@ -314,7 +315,7 @@ async function findOrCreateUser(env: Env, provider: string, subject: string, ema
     await env.DB.prepare(`UPDATE users SET last_login_at = ? WHERE id = ?`).bind(now, linked.user_id).run();
     return linked.user_id;
   }
-  await env.DB.prepare(`INSERT OR IGNORE INTO users (id, email, name, created_at) VALUES (?, ?, ?, ?)`).bind(ulid(), email, name, now).run();
+  countSignup(env, await env.DB.prepare(`INSERT OR IGNORE INTO users (id, email, name, created_at) VALUES (?, ?, ?, ?)`).bind(ulid(), email, name, now).run(), provider);
   const user = await env.DB.prepare(`SELECT id FROM users WHERE email = ?`).bind(email).first<{ id: string }>();
   if (!user) throw new Error("Failed to resolve user");
   await env.DB.batch([

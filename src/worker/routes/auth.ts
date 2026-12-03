@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { countSignup } from "../lib/metrics";
 import { assertSsoNotRequired } from "./sso";
 import { z } from "zod";
 import { validTimeZone } from "../digest";
@@ -31,7 +32,7 @@ async function codeHashFor(env: Env, email: string, code: string): Promise<strin
 
 async function signInEmail(c: Ctx, email: string, now: number): Promise<void> {
   await assertSsoNotRequired(c.env, email);
-  await c.env.DB.prepare(`INSERT OR IGNORE INTO users (id, email, created_at) VALUES (?, ?, ?)`).bind(ulid(), email, now).run();
+  countSignup(c.env, await c.env.DB.prepare(`INSERT OR IGNORE INTO users (id, email, created_at) VALUES (?, ?, ?)`).bind(ulid(), email, now).run(), "email");
   const user = await c.env.DB.prepare(`SELECT id FROM users WHERE email = ?`).bind(email).first<{ id: string }>();
   if (!user) throw new AppError("unavailable", "Could not sign in. Please try again.");
   await c.env.DB.prepare(`UPDATE users SET last_login_at = ? WHERE id = ?`).bind(now, user.id).run();

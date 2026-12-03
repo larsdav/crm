@@ -1675,6 +1675,35 @@ function assert(cond, message) {
     assert(/No deals match/.test(await empty.innerText()), `says "${await empty.innerText()}"`);
   });
 
+  // ---- 12. Pre-launch audit, batch F: files crawlers, browsers and security researchers ask for
+  await check("launch files: robots, sitemap, security.txt, favicon.ico, PNG share image and icons are real files", async () => {
+    const files = [
+      ["/robots.txt", "text/plain", (t) => /Sitemap: https:\/\/crm\.predigg\.com\/sitemap\.xml/.test(t) && /Disallow: \//.test(t)],
+      ["/sitemap.xml", "xml", (t) => t.includes("<urlset") && t.includes("/legal/privacy")],
+      ["/.well-known/security.txt", "text/plain", (t) => /^Contact: mailto:security@predigg\.com$/m.test(t) && /^Expires: /m.test(t)],
+      ["/favicon.ico", "image/", null],
+      ["/og-image.png", "image/png", null],
+      ["/apple-touch-icon.png", "image/png", null],
+      ["/icon-512.png", "image/png", null],
+    ];
+    for (const [path, type, ok] of files) {
+      const res = await page.request.get(`${BASE}${path}`);
+      assert(res.status() === 200, `${path}: HTTP ${res.status()}`);
+      const ct = res.headers()["content-type"] ?? "";
+      assert(ct.includes(type), `${path}: served as ${ct} (the app's HTML?)`);
+      if (ok) assert(ok(await res.text()), `${path}: unexpected content`);
+    }
+    await page.goto(`${BASE}/`);
+    const og = await page.locator('meta[property="og:image"]').getAttribute("content");
+    assert(og === "https://crm.predigg.com/og-image.png", `og:image is ${og}`);
+    const manifest = await (await page.request.get(`${BASE}/manifest.webmanifest`)).json();
+    assert(manifest.icons.some((i) => i.type === "image/png" && i.sizes === "512x512"), "no PNG icon in the manifest");
+    // The legal pages name addresses we actually own.
+    await page.goto(`${BASE}/legal/security`);
+    await page.getByRole("link", { name: "security@predigg.com" }).first().waitFor();
+    assert(!/clearlinecrm\.com/.test(await page.locator("body").innerText()), "an address on a domain we don't own is still shown");
+  });
+
   // ---------------------------------------------------------------- summary
   const failed = results.filter((r) => !r.ok);
   console.log(`\n${results.length - failed.length}/${results.length} regression checks passed`);

@@ -1,4 +1,5 @@
 import { Link, useParams } from "@tanstack/react-router";
+import { CONTACT } from "../../shared/contact";
 import { LegalLinks } from "../components/LegalFooter";
 import { cx } from "../components/ui";
 
@@ -84,7 +85,7 @@ export const LEGAL_DOCS: Record<LegalSlug, LegalDoc> = {
         id: "contact",
         heading: "6. Contact & Privacy Requests",
         paragraphs: [
-          "If you are a contact whose data was entered by a Clearline customer, please reach out directly to that organization (the Data Controller). For questions about this policy or to exercise rights regarding your Clearline account, contact our privacy team at privacy@clearlinecrm.com.",
+          `If you are a contact whose data was entered by a Clearline customer, please reach out directly to that organization (the Data Controller). For questions about this policy or to exercise rights regarding your Clearline account, contact our privacy team at ${CONTACT.privacy}.`,
         ],
       },
     ],
@@ -202,7 +203,7 @@ export const LEGAL_DOCS: Record<LegalSlug, LegalDoc> = {
         id: "disclosure",
         heading: "5. Responsible Vulnerability Disclosure",
         paragraphs: [
-          "If you discover a potential security vulnerability in Clearline, please report it responsibly to security@clearlinecrm.com with reproduction steps. Please do not test against other customers' workspaces or publicly disclose issues before we have had a reasonable opportunity to investigate and remediate.",
+          `If you discover a potential security vulnerability in Clearline, please report it responsibly to ${CONTACT.security} with reproduction steps. Please do not test against other customers' workspaces or publicly disclose issues before we have had a reasonable opportunity to investigate and remediate.`,
         ],
       },
     ],
@@ -212,7 +213,7 @@ export const LEGAL_DOCS: Record<LegalSlug, LegalDoc> = {
     slug: "cookies",
     title: "Cookie Policy",
     shortTitle: "Cookies",
-    updated: "November 30, 2026",
+    updated: "December 3, 2026",
     summary: "Clearline uses only strictly necessary cookies and local browser storage—no ad networks, no cross-site tracking.",
     sections: [
       {
@@ -239,6 +240,7 @@ export const LEGAL_DOCS: Record<LegalSlug, LegalDoc> = {
         heading: "3. No Advertising or Behavioral Tracking Cookies",
         paragraphs: [
           "Clearline does not load Google Analytics, Meta Pixel, LinkedIn Insight Tag, or any third-party advertising or cross-site tracking scripts. Because we only use strictly necessary storage, there is no tracking profile to opt out of.",
+          "To know which pages are used and how fast they load, we use Cloudflare Web Analytics. It sets no cookies, stores nothing on your device, doesn't fingerprint your browser, and doesn't follow you across sites; it counts page views and load times in aggregate.",
         ],
       },
     ],
@@ -313,7 +315,7 @@ export const LEGAL_DOCS: Record<LegalSlug, LegalDoc> = {
         id: "changes",
         heading: "2. Updates & Notice",
         paragraphs: [
-          "We review sub-processors for security, privacy, and compliance before onboarding and update this page before authorizing any new sub-processor that handles Customer Personal Data. Questions or objections can be sent to privacy@clearlinecrm.com.",
+          `We review sub-processors for security, privacy, and compliance before onboarding and update this page before authorizing any new sub-processor that handles Customer Personal Data. Questions or objections can be sent to ${CONTACT.privacy}.`,
         ],
       },
     ],
@@ -433,12 +435,12 @@ export function LegalPage({ forcedSlug }: { forcedSlug?: LegalSlug }) {
 
           <div className="mt-12 rounded-xl border border-border bg-surface p-4 text-xs leading-relaxed text-muted sm:p-5">
             <strong className="font-semibold text-fg">Questions about legal or compliance?</strong> Reach out to{" "}
-            <a href="mailto:privacy@clearlinecrm.com" className="break-all text-accent hover:underline">
-              privacy@clearlinecrm.com
+            <a href={`mailto:${CONTACT.privacy}`} className="break-all text-accent hover:underline">
+              {CONTACT.privacy}
             </a>{" "}
             or{" "}
-            <a href="mailto:security@clearlinecrm.com" className="break-all text-accent hover:underline">
-              security@clearlinecrm.com
+            <a href={`mailto:${CONTACT.security}`} className="break-all text-accent hover:underline">
+              {CONTACT.security}
             </a>
             . Need a signed copy of the DPA for your vendor review? Contact us with your workspace ID.
           </div>

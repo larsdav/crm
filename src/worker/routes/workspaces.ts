@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { countEvent } from "../lib/metrics";
 import { requireEmailBudget, takeUserDaily } from "../lib/usage";
 import { reassignMemberInput } from "../../shared/extras";
 import { inviteInput, roleInput, tokenInput, workspaceInput } from "../../shared/schema";
@@ -32,6 +33,7 @@ export async function createWorkspaceFor(env: Env, userId: string, name: string,
     env.DB.prepare(`INSERT INTO workspaces (id, name, inbound_alias, created_by, created_at) VALUES (?, ?, ?, ?, ?)`).bind(id, name.slice(0, 80), randomAlias(), userId, now),
     env.DB.prepare(`INSERT INTO memberships (workspace_id, user_id, role, created_at) VALUES (?, ?, 'owner', ?)`).bind(id, userId, now),
   ]);
+  countEvent(env, "workspace_created", opts.seed === false ? "restore" : "new");
   return id;
 }
 

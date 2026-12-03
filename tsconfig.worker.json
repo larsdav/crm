@@ -4,7 +4,7 @@
     "composite": true,
     "tsBuildInfoFile": "node_modules/.tmp/worker.tsbuildinfo",
     "lib": ["ES2024", "ESNext.Disposable"],
-    "types": ["./src/worker/worker-configuration.d.ts", "@cloudflare/vitest-pool-workers/types"]
+    "types": ["./src/worker/worker-configuration.d.ts", "@cloudflare/vitest-plugin/types"]
   },
   "include": ["src/worker", "src/shared", "src/web/lib/csv.ts", "src/web/lib/importers.ts", "test"]
 }

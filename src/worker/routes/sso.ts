@@ -12,6 +12,7 @@
  *  4. "Require SSO" can only be turned on after a successful SSO sign-in, so a misconfigured IdP
  *     can't lock everyone out.
  */
+import { countSignup } from "../lib/metrics";
 import { type CacheItem, type CacheProvider, SAML, ValidateInResponseTo } from "@node-saml/node-saml";
 import { Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
@@ -356,7 +357,7 @@ ssoAuth.post("/auth/sso/:id/acs", async (c) => {
   if (!/^[^\s@]+@[^\s@]+$/.test(email) || email.split("@")[1] !== conn.domain) return fail(c, "sso_wrong_domain");
 
   const now = Date.now();
-  await c.env.DB.prepare(`INSERT OR IGNORE INTO users (id, email, created_at) VALUES (?, ?, ?)`).bind(ulid(), email, now).run();
+  countSignup(c.env, await c.env.DB.prepare(`INSERT OR IGNORE INTO users (id, email, created_at) VALUES (?, ?, ?)`).bind(ulid(), email, now).run(), "sso");
   const user = await c.env.DB.prepare(`SELECT id FROM users WHERE email = ?`).bind(email).first<{ id: string }>();
   if (!user) return fail(c, "sso_failed");
   await c.env.DB.batch([

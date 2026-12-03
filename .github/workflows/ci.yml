@@ -47,6 +47,8 @@ jobs:
           name: e2e-screenshots
           path: e2e-artifacts
 
-# Deploys are done by Cloudflare Workers Builds (Git integration) on pushes to main:
-#   build:  CLOUDFLARE_ENV=production npm run build
+# Deploys are done by Cloudflare Workers Builds (Git integration) on pushes to main. The build
+# step runs the typecheck and the worker tests first, so a failing test stops the deploy (and its
+# migrations); the browser suites above run here only.
+#   build:  npm run verify && CLOUDFLARE_ENV=production npm run build
 #   deploy: npx wrangler d1 migrations apply crm-control --remote --env production && npx wrangler deploy
