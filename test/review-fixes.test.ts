@@ -394,7 +394,8 @@ describe("control plane", () => {
     const key = (await api(w("/api-keys"), { body: { name: "Info", role: "viewer" }, session: owner })).json.key as string;
     const viaKey = (await (await bearer(key, `/w/${wid}`)).json()) as Record<string, unknown>;
     expect(viaKey).toMatchObject({ id: wid, name: "Review Co", role: "viewer", inbound_address: info.json.inbound_address });
-    const other = await createWorkspace(owner, "Other Co");
+    // (Someone else's workspace: this file's owner has used up today's workspace allowance.)
+    const other = await createWorkspace(await signIn(uniqueEmail("other-ws")), "Other Co");
     expect((await bearer(key, `/w/${other}/pipelines`)).status).toBe(403);
 
     const prepare = vi.spyOn(env.DB, "prepare");

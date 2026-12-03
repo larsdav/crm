@@ -252,7 +252,7 @@ export interface InboundEmail {
  * Per-workspace daily caps. ai_embed/ai_extract bound background AI cost (indexing activities for
  * search, suggesting tasks from emails); interactive AI has its own per-user rate limit.
  */
-export const DAILY_LIMITS = { email: 500, enrich: 300, records: 300, invites: 50, ai_embed: 3000, ai_extract: 300 } as const;
+export const DAILY_LIMITS = { email: 500, enrich: 300, records: 300, invites: 50, ai_embed: 3000, ai_extract: 300, ai_interactive: 500, lead_forms: 500 } as const;
 /** How long history that nobody reads any more is kept. The audit log (events) is kept longest. */
 export const RETENTION_DAYS = { events: 730, automation_runs: 90, suggestions: 90 } as const;
 

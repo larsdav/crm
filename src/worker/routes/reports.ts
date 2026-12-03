@@ -4,6 +4,7 @@ import { reportSpec } from "../../shared/reports";
 import { aiEnabled, reportFromQuestion, ReportSpecError } from "../ai";
 import { type AppEnv, type Ctx, hasRole, jsonBody, parse, requireRole, workspaceStub, viewerOf } from "../lib/context";
 import { AppError } from "../lib/errors";
+import { requireAiBudget } from "../lib/usage";
 
 /** Reports: run a spec, ask in plain English, and save reports. Mounted at /api/w/:wid. */
 export const reports = new Hono<AppEnv>();
@@ -30,8 +31,7 @@ reports.post("/reports/run", async (c) => {
 reports.post("/reports/ask", async (c) => {
   if (!aiEnabled(c.env)) throw new AppError("bad_request", "AI isn't enabled for this workspace. Build the report with the fields below instead.");
   const { question } = parse(z.object({ question: z.string().trim().min(3, "Ask a question").max(500) }), await jsonBody(c, 5_000));
-  const rl = await c.env.RL_AI.limit({ key: `user:${c.get("user").id}` });
-  if (!rl.success) throw new AppError("rate_limited", "Too many AI requests. Try again in a minute.");
+  await requireAiBudget(c);
   const { catalog } = (await stub(c).reportCatalog()) as unknown as { catalog: Parameters<typeof reportFromQuestion>[2] };
   const { results } = await c.env.DB.prepare(
     `SELECT u.id, coalesce(u.name, u.email) AS name FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.workspace_id = ?`,

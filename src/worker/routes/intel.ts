@@ -3,6 +3,7 @@ import { z } from "zod";
 import { aiEnabled, summarize, vectorsEnabled } from "../ai";
 import { type AppEnv, type Ctx, jsonBody, parse, requireRole, workspaceStub, viewerOf } from "../lib/context";
 import { AppError } from "../lib/errors";
+import { requireAiBudget } from "../lib/usage";
 import { runEnrichment } from "../queue";
 import { fetchPublicRecord, RECORD_SOURCES, type RecordSource, samEnabled, searchPublicRecords } from "../records";
 
@@ -29,8 +30,7 @@ intel.post("/:type{people|companies|deals}/:id/summary", async (c) => {
   const { refresh } = parse(z.object({ refresh: z.boolean().optional() }), await jsonBody(c, 1000));
   const ctx = (await stub(c).summaryContext(type, recordId(c), viewerOf(c))) as unknown as { key: string; context: string; cached: Record<string, unknown> | null };
   if (ctx.cached && !refresh) return c.json({ ...ctx.cached, cached: true });
-  const rl = await c.env.RL_AI.limit({ key: `user:${c.get("user").id}` });
-  if (!rl.success) throw new AppError("rate_limited", "Too many AI requests. Try again in a minute.");
+  await requireAiBudget(c);
   const summary = await summarize(c.env, ctx.context, Boolean(refresh));
   const value = { ...summary, generated_at: Date.now() };
   await stub(c).putCache(ctx.key, value);

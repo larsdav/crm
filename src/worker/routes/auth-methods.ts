@@ -13,7 +13,8 @@ import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { z } from "zod";
 import { type AppEnv, type Ctx, clientIp, jsonBody, parse } from "../lib/context";
 import { AppError } from "../lib/errors";
-import { createSession } from "../lib/session";
+import { createSession, requireRecentSignIn } from "../lib/session";
+import { sendActionEmail } from "../lib/mail";
 import { assertSsoNotRequired, connectionForEmail } from "./sso";
 import { safeNextPath } from "../lib/net";
 import { base64url, randomToken, sha256, ulid } from "../lib/util";
@@ -52,6 +53,7 @@ authMethods.get("/auth/passkeys", async (c) => {
 
 authMethods.post("/auth/passkeys/register/options", async (c) => {
   if (c.get("apiKey")) throw new AppError("forbidden", "Not available with an API key");
+  await requireRecentSignIn(c);
   const user = c.get("user");
   const { results: existing } = await c.env.DB.prepare(`SELECT id, transports FROM passkeys WHERE user_id = ?`).bind(user.id).all<{ id: string; transports: string }>();
   if (existing.length >= 10) throw new AppError("forbidden", "You can register up to 10 passkeys");
@@ -73,6 +75,8 @@ authMethods.post("/auth/passkeys/register/options", async (c) => {
 });
 
 authMethods.post("/auth/passkeys/register/verify", async (c) => {
+  if (c.get("apiKey")) throw new AppError("forbidden", "Not available with an API key");
+  await requireRecentSignIn(c);
   const user = c.get("user");
   const body = parse(z.object({ challenge_id: z.string().max(40), response: z.record(z.string(), z.unknown()), name: z.string().trim().max(60).optional() }), await jsonBody(c, 50_000));
   const ch = await consumeChallenge(c.env, body.challenge_id, "register");
@@ -95,6 +99,16 @@ authMethods.post("/auth/passkeys/register/verify", async (c) => {
   await c.env.DB.prepare(`INSERT INTO passkeys (id, user_id, public_key, counter, transports, name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`)
     .bind(cred.id, user.id, base64url(cred.publicKey), cred.counter, JSON.stringify(cred.transports ?? []), body.name || "Passkey", Date.now())
     .run();
+  // Tell the account's owner, so a passkey added by someone else doesn't go unnoticed.
+  c.executionCtx.waitUntil(
+    sendActionEmail(c.env, {
+      to: user.email,
+      subject: "A passkey was added to your account",
+      intro: `A passkey named "${(body.name || "Passkey").replace(/[\r\n]/g, " ")}" can now sign in to your account. If this wasn't you, remove it in Settings and sign out of your other sessions.`,
+      cta: "Review sign-in methods",
+      url: `${c.env.APP_URL}/settings`,
+    }).catch((err) => console.error("passkey added email failed", err)),
+  );
   return c.json({ ok: true, id: cred.id }, 201);
 });
 

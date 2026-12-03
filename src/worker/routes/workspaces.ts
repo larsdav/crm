@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { requireEmailBudget } from "../lib/usage";
+import { requireEmailBudget, takeUserDaily } from "../lib/usage";
 import { reassignMemberInput } from "../../shared/extras";
 import { inviteInput, roleInput, tokenInput, workspaceInput } from "../../shared/schema";
 import { type AppEnv, exposeDevLinks, jsonBody, parse, requireRole, workspaceStub } from "../lib/context";
@@ -12,6 +12,10 @@ export const workspaces = new Hono<AppEnv>();
 
 workspaces.post("/workspaces", async (c) => {
   const { name } = parse(workspaceInput, await jsonBody(c, 10_000));
+  // Each workspace has its own daily email and AI allowances, so making them is capped too.
+  if (!(await takeUserDaily(c.env.DB, c.get("user").id, "workspaces"))) {
+    throw new AppError("rate_limited", "You've created several workspaces today. You can create more tomorrow.");
+  }
   const id = await createWorkspaceFor(c.env, c.get("user").id, name);
   return c.json({ id, name }, 201);
 });

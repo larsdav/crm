@@ -15,4 +15,6 @@ interface Env {
   SEC_CONTACT_EMAIL?: string;
   /** Where operational alerts go (backups failing, erasure clean-up stuck). Optional: they're always logged too. */
   OPS_ALERT_EMAIL?: string;
+  /** Secret mixed into stored sign-in code hashes (HMAC key). Any long random string. */
+  AUTH_PEPPER?: string;
 }

@@ -193,6 +193,8 @@ publicRoutes.post("/forms/:wid/:token/submit", async (c) => {
 
   await verifyTurnstile(c.env, body.turnstile_token, ip);
   const doStub = workspaceStub(c.env, ws.id);
+  // A daily ceiling per workspace, so a form flood can't bury the CRM in fake leads.
+  if (!(await doStub.reserveDaily("lead_forms"))) throw new AppError("rate_limited", "This form isn't accepting more submissions today. Please try again tomorrow.");
   const res = (await doStub.submitPublicLeadForm(hash, body.values)) as unknown as {
     person_id: string;
     deal_id: string | null;
@@ -294,14 +296,21 @@ publicRoutes.post("/book/:wid/:token/submit", async (c) => {
     minute: "2-digit",
     timeZoneName: "short",
   }).format(new Date(res.booking.start_at));
+  // Anyone can book with any address, so the guest's copy carries nothing they typed beyond their
+  // first name (no notes: this must not work as a way to mail arbitrary text), and counts
+  // against the workspace's daily email allowance. Past it the booking still stands, unconfirmed.
+  const guestFirst = res.booking.guest_name.trim().split(/\s+/)[0]?.replace(/[^\p{L}\p{M}'-]/gu, "").slice(0, 40) || "there";
+  const confirmGuest = await workspaceStub(c.env, ws.id).reserveDaily("email");
   c.executionCtx.waitUntil(
     Promise.allSettled([
-      c.env.EMAIL.send({
-        from: { email: c.env.MAIL_FROM, name: host?.name ?? ws.name },
-        to: res.booking.guest_email,
-        subject: `Confirmed: ${res.link.title} with ${host?.name ?? ws.name}`,
-        text: `Hi ${res.booking.guest_name},\n\nYour ${res.link.duration_min}-minute meeting "${res.link.title}" is confirmed.\n\nWhen: ${whenText}\nWhere: ${res.link.location}\n${res.booking.notes ? `Notes: ${res.booking.notes}\n` : ""}\n— ${host?.name ?? ws.name} (${ws.name})`,
-      }),
+      confirmGuest
+        ? c.env.EMAIL.send({
+            from: { email: c.env.MAIL_FROM, name: host?.name ?? ws.name },
+            to: res.booking.guest_email,
+            subject: `Confirmed: ${res.link.title} with ${host?.name ?? ws.name}`,
+            text: `Hi ${guestFirst},\n\nYour ${res.link.duration_min}-minute meeting "${res.link.title}" is confirmed.\n\nWhen: ${whenText}\nWhere: ${res.link.location}\n\n— ${host?.name ?? ws.name} (${ws.name})`,
+          })
+        : Promise.resolve(),
       host?.email
         ? sendActionEmail(c.env, {
             to: host.email,

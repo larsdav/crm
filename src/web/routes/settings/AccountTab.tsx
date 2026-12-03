@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import { useWorkspace } from "../../components/Shell";
 import { Badge, Button, Card, Field, FieldAction, Input, QueryError, Select, SkeletonList, Textarea, TypeToConfirm, useConfirm, useToast } from "../../components/ui";
 import { getTheme, setTheme, type Theme } from "../../lib/theme";
-import { api, type NotifyPrefs, type SessionInfo } from "../../lib/api";
+import { api, needsReauth, type NotifyPrefs, reauthenticate, type SessionInfo } from "../../lib/api";
 import { relative } from "../../lib/format";
 import { useMe } from "../../lib/hooks";
 import { clearOfflineData } from "../../lib/offline";
@@ -124,6 +124,12 @@ function Account() {
       qc.clear();
       await clearOfflineData();
       navigate({ to: "/login", search: { next: undefined, error: undefined } });
+    },
+    onError: async (e) => {
+      if (!needsReauth(e)) return;
+      toast({ message: "For your security, sign in again, then delete your account.", tone: "info" });
+      await clearOfflineData();
+      await reauthenticate(window.location.pathname);
     },
   });
   const logoutAll = useMutation({
@@ -365,7 +371,15 @@ function Passkeys() {
       qc.invalidateQueries({ queryKey: ["passkeys"] });
       toast({ message: "Passkey added. You can now sign in with it.", tone: "info" });
     },
-    onError: (e) => !/NotAllowedError|AbortError/.test(`${e.name} ${e.message}`) && toast({ message: e.message, tone: "error" }),
+    onError: async (e) => {
+      if (/NotAllowedError|AbortError/.test(`${e.name} ${e.message}`)) return;
+      if (needsReauth(e)) {
+        toast({ message: "For your security, sign in again, then add the passkey.", tone: "info" });
+        await reauthenticate(window.location.pathname);
+        return;
+      }
+      toast({ message: e.message, tone: "error" });
+    },
   });
   const remove = useMutation({
     mutationFn: (id: string) => api(`/auth/passkeys/${encodeURIComponent(id)}`, { method: "DELETE" }),

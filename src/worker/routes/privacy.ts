@@ -4,6 +4,7 @@ import { aiEnabled } from "../ai";
 import { batchesBySize } from "../lib/batch";
 import { type AppEnv, type Ctx, jsonBody, parse, requireRole, workspaceStub } from "../lib/context";
 import { AppError } from "../lib/errors";
+import { requireRecentSignIn } from "../lib/session";
 import { destroySession } from "../lib/session";
 import { enqueuePurge, type QueueMessage } from "../queue";
 
@@ -106,6 +107,7 @@ export const account = new Hono<AppEnv>();
  */
 account.delete("/me", async (c) => {
   humanOnly(c);
+  await requireRecentSignIn(c);
   const user = c.get("user");
   const { confirm_email } = parse(z.object({ confirm_email: z.string() }), await jsonBody(c, 1000));
   if (confirm_email.trim().toLowerCase() !== user.email) throw new AppError("validation", "Type your email address exactly to confirm");

@@ -37,7 +37,7 @@ import { prepareTrackedEmail } from "../lib/email-tracking";
 import { ownsKey } from "../queue";
 import { AppError } from "../lib/errors";
 import { RecipientBlocked, replyAddress, sendToContact, withUnsubscribe } from "../lib/mail";
-import { requireEmailBudget } from "../lib/usage";
+import { requireAiBudget, requireEmailBudget } from "../lib/usage";
 import { isSafeOutboundUrl } from "../lib/net";
 import { deliverReportSchedule, memberEmails, type ReportScheduleRow } from "../lib/report-scheduler";
 import { ulid } from "../lib/util";
@@ -142,8 +142,7 @@ workspaceExtras.delete("/email-templates/:id", async (c) => {
 workspaceExtras.post("/people/:id/draft-followup", async (c) => {
   requireRole(c, "member");
   if (!aiEnabled(c.env)) throw new AppError("bad_request", "AI isn't enabled for this workspace");
-  const rl = await c.env.RL_AI.limit({ key: `user:${c.get("user").id}` });
-  if (!rl.success) throw new AppError("rate_limited", "Too many AI requests. Try again in a minute.");
+  await requireAiBudget(c);
   const { goal } = parse(z.object({ goal: z.string().trim().max(300).optional() }), await jsonBody(c, 2_000));
   const pid = idParam(c, "id", "Person");
   await stub(c).get("people", pid, viewer(c));

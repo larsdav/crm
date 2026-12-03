@@ -1,6 +1,7 @@
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import type { Role } from "../../shared/schema";
 import type { Ctx, Membership, User } from "./context";
+import { AppError } from "./errors";
 import { DAY, randomToken, sha256 } from "./util";
 
 export const SESSION_COOKIE = "__Host-sid";
@@ -73,4 +74,20 @@ export async function loadSession(c: Ctx, workspaceId?: string): Promise<{ user:
 export async function destroySession(c: Ctx, hash: string | undefined) {
   if (hash) await c.env.DB.prepare(`DELETE FROM sessions WHERE id_hash = ?`).bind(hash).run();
   deleteCookie(c, SESSION_COOKIE, { path: "/", secure: true });
+}
+
+/** How recently someone must have signed in to add a sign-in method or delete their account. */
+export const RECENT_SIGN_IN_MS = 10 * 60 * 1000;
+
+/**
+ * For changes a stolen session could use to stay in for good (adding a passkey) or do lasting
+ * damage with (deleting the account): the session must have been signed in within the last few
+ * minutes. The `reauth` detail lets the app send the person to sign in again.
+ */
+export async function requireRecentSignIn(c: Ctx, now = Date.now()): Promise<void> {
+  const hash = c.get("sessionHash");
+  const row = hash ? await c.env.DB.prepare(`SELECT created_at FROM sessions WHERE id_hash = ?`).bind(hash).first<{ created_at: number }>() : null;
+  if (!row || now - row.created_at > RECENT_SIGN_IN_MS) {
+    throw new AppError("forbidden", "For your security, sign in again to do this.", { reauth: true });
+  }
 }

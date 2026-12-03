@@ -1,6 +1,7 @@
 import { renderEmailTemplate } from "../../shared/extras";
 import { workspaceStub } from "./context";
 import { prepareTrackedEmail } from "./email-tracking";
+import { takeUserDaily } from "./usage";
 import { RecipientBlocked, replyAddress, sendToContact, withUnsubscribe } from "./mail";
 
 /** Check if `now` falls inside a sequence's configured local send window. */
@@ -75,6 +76,8 @@ export async function runWorkspaceSequences(env: Env, wid: string, now = Date.no
       }
       continue;
     }
+    // The sender's own daily cap (shared by all their workspaces), then the workspace's.
+    if (!(await takeUserDaily(env.DB, sender.id, "email", undefined, now))) continue;
     if (!(await stub.reserveDaily("email", undefined, now))) break;
 
     try {

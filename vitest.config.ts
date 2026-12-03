@@ -37,6 +37,8 @@ export default defineConfig(async () => {
             GOOGLE_CLIENT_SECRET: "test-google-secret",
             // Never fetch real company websites from tests; the enrichment tests inject a fake site.
             ENRICHMENT: "off",
+            // Sign-in codes are stored as HMACs when this is set (as in production).
+            AUTH_PEPPER: "test-pepper-not-secret",
           },
         },
       }),

@@ -9,6 +9,17 @@ export class ApiError extends Error {
   }
 }
 
+/** The server wants a fresh sign-in before this change (adding a passkey, deleting the account). */
+export function needsReauth(e: unknown): boolean {
+  return e instanceof ApiError && (e.errors as unknown as { reauth?: boolean } | undefined)?.reauth === true;
+}
+
+/** Sign out and come back to `next` after signing in again. */
+export async function reauthenticate(next: string): Promise<void> {
+  await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" }).catch(() => {});
+  window.location.assign(`/login?next=${encodeURIComponent(next)}`);
+}
+
 export async function api<T = unknown>(
   path: string,
   opts: { method?: string; body?: unknown; version?: number; signal?: AbortSignal } = {},

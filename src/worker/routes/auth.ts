@@ -6,6 +6,7 @@ import { magicLinkInput, notifyPrefsPatchSchema, parseNotifyPrefs, profileInput,
 import { type AppEnv, type Ctx, exposeDevLinks, clientIp, jsonBody, parse } from "../lib/context";
 import { AppError } from "../lib/errors";
 import { sendActionEmail } from "../lib/mail";
+import { takeUserDaily } from "../lib/usage";
 import { enabledProviders } from "./auth-methods";
 import { createSession, destroySession } from "../lib/session";
 import { DAY, escapeHtml, randomSixDigitCode, randomToken, sha256, ulid } from "../lib/util";
@@ -15,7 +16,18 @@ const MAX_CODE_ATTEMPTS = 5;
 /** Wrong codes allowed per email per hour, summed over every code sent to it. */
 const MAX_CODE_FAILURES_PER_HOUR = 10;
 
-const codeHashFor = (email: string, code: string) => sha256(`login-code:${email}:${code}`);
+/**
+ * A six-digit code has only a million values, so a plain hash in the database could be reversed
+ * in moments by anyone holding a copy. With AUTH_PEPPER set (a secret outside the database) it's
+ * an HMAC instead. Without it (local development), a plain hash.
+ */
+async function codeHashFor(env: Env, email: string, code: string): Promise<string> {
+  const message = `login-code:${email}:${code}`;
+  if (!env.AUTH_PEPPER) return sha256(message);
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(env.AUTH_PEPPER), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(message)));
+  return [...mac].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
 
 async function signInEmail(c: Ctx, email: string, now: number): Promise<void> {
   await assertSsoNotRequired(c.env, email);
@@ -49,15 +61,20 @@ auth.post("/auth/magic-link", async (c) => {
   if (!byIp.success || !byEmail.success) throw new AppError("rate_limited", "Too many attempts. Try again in a minute.");
   await verifyTurnstile(c.env, turnstile_token, ip);
   await assertSsoNotRequired(c.env, email);
+  // A daily cap per address, so the form can't be used to flood someone's inbox. Counted the same
+  // whether or not the address has an account, so it reveals nothing.
+  if (!(await takeUserDaily(c.env.DB, `email:${email}`, "sign_in_emails"))) {
+    throw new AppError("rate_limited", "We've sent several sign-in emails to this address today. Use the newest one, or try again tomorrow.");
+  }
 
   const token = randomToken();
   const code = randomSixDigitCode();
   const now = Date.now();
-  const [tokenHash, codeHash] = await Promise.all([sha256(token), codeHashFor(email, code)]);
+  const [tokenHash, codeHash] = await Promise.all([sha256(token), codeHashFor(c.env, email, code)]);
   await c.env.DB.batch([
-    // Only the newest code is live: otherwise requesting many emails would give a guesser many codes to hit.
-    // Earlier links keep working (they are long random tokens, not guessable).
-    c.env.DB.prepare(`UPDATE login_tokens SET code_hash = NULL WHERE email = ? AND used_at IS NULL AND code_hash IS NOT NULL`).bind(email),
+    // Only the newest link and code work: a new email retires every earlier one, so a pile of
+    // emails never means a pile of live ways in. (Kept, expired, for the hourly wrong-code count.)
+    c.env.DB.prepare(`UPDATE login_tokens SET code_hash = NULL, expires_at = min(expires_at, ?) WHERE email = ? AND used_at IS NULL`).bind(now, email),
     c.env.DB.prepare(
       `INSERT INTO login_tokens (token_hash, email, created_at, expires_at, code_hash, code_attempts) VALUES (?, ?, ?, ?, ?, 0)`,
     ).bind(tokenHash, email, now, now + LINK_TTL, codeHash),
@@ -114,32 +131,33 @@ auth.post("/auth/verify-code", async (c) => {
   if (!byIp.success || !byEmail.success) throw new AppError("rate_limited", "Too many attempts. Try again in a minute.");
 
   const now = Date.now();
-  // Wrong codes for this email in the last hour, across every code sent: past the cap, only the link works.
-  const recent = await c.env.DB.prepare(`SELECT coalesce(sum(code_attempts), 0) AS n FROM login_tokens WHERE email = ? AND created_at > ?`)
-    .bind(email, now - 60 * 60 * 1000)
-    .first<{ n: number }>();
-  if ((recent?.n ?? 0) >= MAX_CODE_FAILURES_PER_HOUR) {
-    throw new AppError("rate_limited", "Too many wrong codes. Use the sign-in link in your email, or try the code again in an hour.");
-  }
-  const hash = await codeHashFor(email, code);
-  // Atomically consume the matching active token (which also invalidates its magic link).
-  const row = await c.env.DB.prepare(
-    `UPDATE login_tokens SET used_at = ?
-     WHERE email = ? AND code_hash = ? AND used_at IS NULL AND expires_at > ? AND code_attempts < ?
-     RETURNING email`,
+  // Take one attempt before comparing, in a single statement: parallel guesses each use up an
+  // attempt, so none can slip past the per-code or per-hour caps. Only the newest code is live.
+  const live = await c.env.DB.prepare(
+    `UPDATE login_tokens SET code_attempts = code_attempts + 1
+     WHERE email = ? AND used_at IS NULL AND expires_at > ? AND code_hash IS NOT NULL AND code_attempts < ?
+       AND (SELECT coalesce(sum(code_attempts), 0) FROM login_tokens WHERE email = ? AND created_at > ?) < ?
+     RETURNING token_hash, code_hash`,
   )
-    .bind(now, email, hash, now, MAX_CODE_ATTEMPTS)
-    .first<{ email: string }>();
-  if (!row) {
-    // Count failed guesses against all active codes for this email so re-sending cannot multiply guesses.
-    await c.env.DB.prepare(
-      `UPDATE login_tokens SET code_attempts = code_attempts + 1
-       WHERE email = ? AND used_at IS NULL AND expires_at > ? AND code_attempts < ? AND code_hash IS NOT NULL`,
-    )
-      .bind(email, now, MAX_CODE_ATTEMPTS)
-      .run();
+    .bind(email, now, MAX_CODE_ATTEMPTS, email, now - 60 * 60 * 1000, MAX_CODE_FAILURES_PER_HOUR)
+    .first<{ token_hash: string; code_hash: string }>();
+  if (!live) {
+    const recent = await c.env.DB.prepare(`SELECT coalesce(sum(code_attempts), 0) AS n FROM login_tokens WHERE email = ? AND created_at > ?`)
+      .bind(email, now - 60 * 60 * 1000)
+      .first<{ n: number }>();
+    if ((recent?.n ?? 0) >= MAX_CODE_FAILURES_PER_HOUR) {
+      throw new AppError("rate_limited", "Too many wrong codes. Use the sign-in link in your email, or try the code again in an hour.");
+    }
     throw new AppError("unauthorized", "That code is invalid or has expired. Request a new sign-in email.");
   }
+  const right = timingSafeEqual(live.code_hash, await codeHashFor(c.env, email, code));
+  // Consume it (which also retires its link); only one request can.
+  const row = right
+    ? await c.env.DB.prepare(`UPDATE login_tokens SET used_at = ? WHERE token_hash = ? AND used_at IS NULL RETURNING email`)
+        .bind(now, live.token_hash)
+        .first<{ email: string }>()
+    : null;
+  if (!row) throw new AppError("unauthorized", "That code is invalid or has expired. Request a new sign-in email.");
 
   await signInEmail(c, row.email, now);
   return c.json({ ok: true });
@@ -346,10 +364,20 @@ function timingSafeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
+/** The app's own host name, which a Turnstile pass must have been solved on. */
+const appHost = (env: Env) => {
+  try {
+    return new URL(env.APP_URL).hostname;
+  } catch {
+    return "";
+  }
+};
+
 export async function verifyTurnstile(env: Env, token: string | undefined, ip: string) {
   if (!env.TURNSTILE_SECRET) {
-    // Only allowed outside production; production fails closed.
-    if (env.ENVIRONMENT === "production") throw new AppError("forbidden", "Bot protection is not configured");
+    // Skipped only in tests and local development; any deployed environment fails closed.
+    const local = env.ENVIRONMENT === "test" || (env.ENVIRONMENT === "development" && ["localhost", "127.0.0.1"].includes(appHost(env)));
+    if (!local) throw new AppError("forbidden", "Bot protection is not configured");
     return;
   }
   if (!token) throw new AppError("forbidden", "Please complete the bot check");
@@ -368,6 +396,8 @@ export async function verifyTurnstile(env: Env, token: string | undefined, ip: s
     throw new AppError("unavailable", "Bot check service unavailable. Please try again.");
   }
   if (!res.ok) throw new AppError("unavailable", "Bot check service unavailable. Please try again.");
-  const data = (await res.json()) as { success: boolean };
+  const data = (await res.json()) as { success: boolean; hostname?: string };
   if (!data.success) throw new AppError("forbidden", "Bot check failed. Please try again.");
+  // A pass solved on someone else's site (with our public site key) doesn't count.
+  if (env.ENVIRONMENT === "production" && data.hostname !== appHost(env)) throw new AppError("forbidden", "Bot check failed. Please try again.");
 }
