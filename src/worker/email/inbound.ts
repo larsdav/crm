@@ -10,6 +10,7 @@
 import PostalMime, { type Address } from "postal-mime";
 import type { EmailAddress } from "../do/workspace";
 import { ulid } from "../lib/util";
+import { sendMail } from "../lib/mail";
 
 const MAX_RAW_BYTES = 10 * 1024 * 1024;
 
@@ -313,7 +314,7 @@ async function handleReply(message: ForwardableEmailMessage, env: Env, workspace
       type: a.mimeType || "application/octet-stream",
       content: a.content as ArrayBuffer,
     }));
-  await env.EMAIL.send({
+  await sendMail(env, {
     from: { email: `${alias}@${env.INBOUND_DOMAIN}`, name: `${from.name || from.email} via CRM` },
     to: rep.email,
     replyTo: from.name ? { email: from.email, name: from.name } : from.email,
@@ -338,7 +339,14 @@ function flatten(list: Address[] | undefined): EmailAddress[] {
   return out;
 }
 
-const ADDR = /([^<>,;"]*?)\s*<([^<>\s@]+@[^<>\s@]+)>|([^\s<>,;:"]+@[^\s<>,;:"]+\.[a-z]{2,})/gi;
+/**
+ * "Name <addr>" or a bare address. Written so no part can match the same characters two ways
+ * (no lazy name followed by optional spaces, no "@" or "." on both sides of a repeat), which keeps
+ * matching linear: the earlier pattern took seconds on a few kilobytes of crafted header.
+ */
+const ADDR = /([^<>,;]*)<([^<>\s@]+@[^<>\s@]+)>|([^\s<>,;:"@]+@(?:[a-z0-9-]+\.)+[a-z]{2,})/gi;
+/** Header lines longer than this aren't real headers; only their start is read. */
+const MAX_HEADER_LINE = 1000;
 
 /**
  * Recover participants from a forwarded message's quoted header block
@@ -349,7 +357,7 @@ export function parseForwardedParticipants(text: string): EmailAddress[] {
   const out: EmailAddress[] = [];
   const lines = text.split(/\r?\n/).slice(0, 400);
   for (const line of lines) {
-    const m = /^\s*[>*]*\s*(from|to|cc)\s*:\s*\**\s*(.+)$/i.exec(line);
+    const m = /^\s*[>*]*\s*(from|to|cc)\s*:\s*\**\s*(.+)$/i.exec(line.slice(0, MAX_HEADER_LINE));
     if (!m) continue;
     for (const a of m[2].matchAll(ADDR)) {
       const email = (a[2] ?? a[3] ?? "").toLowerCase().replace(/[.>]+$/, "");

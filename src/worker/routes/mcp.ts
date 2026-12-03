@@ -399,7 +399,8 @@ async function handle(c: Ctx, r: RpcRequest) {
       });
     case "tools/call": {
       const name = String(r.params?.name ?? "");
-      const tool = TOOLS[name];
+      // Own properties only: "constructor" or "__proto__" are not tools.
+      const tool = Object.hasOwn(TOOLS, name) ? TOOLS[name] : undefined;
       if (!tool || (tool.write && !canWrite)) return isNotification ? null : rpcError(r.id, -32602, `Unknown tool: ${name}`);
       const parsed = tool.input.safeParse(r.params?.arguments ?? {});
       if (!parsed.success) return isNotification ? null : rpcResult(r.id, toolError(parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")));

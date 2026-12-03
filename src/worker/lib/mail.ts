@@ -1,6 +1,35 @@
 import { AppError } from "./errors";
 import { escapeHtml } from "./util";
 
+type Message = Parameters<SendEmail["send"]>[0];
+
+/** One line of header text: no line breaks or control characters (they could add headers), and a sane length. */
+export function oneLine(value: string, max = 200): string {
+  return value.replace(/[\u0000-\u001f\u007f\u0085\u2028\u2029]+/g, " ").replace(/\s{2,}/g, " ").trim().slice(0, max);
+}
+
+function cleanAddress<T>(a: T): T {
+  const named = a as unknown as { name?: unknown } | null;
+  if (!named || typeof named !== "object" || typeof named.name !== "string") return a;
+  return { ...named, name: oneLine(named.name, 100) } as unknown as T;
+}
+
+/**
+ * Every email goes out through here. Subjects and display names often contain text someone else
+ * typed (a record's name, a guest's name, an incoming subject), so they're flattened to one line.
+ */
+export function sendMail(env: Env, message: Message): Promise<EmailSendResult> {
+  const m = message as Message & { subject?: string; from?: unknown; replyTo?: unknown; to?: unknown };
+  const clean = {
+    ...m,
+    ...(typeof m.subject === "string" ? { subject: oneLine(m.subject, 250) } : {}),
+    ...(m.from !== undefined ? { from: cleanAddress(m.from) } : {}),
+    ...(m.replyTo !== undefined ? { replyTo: cleanAddress(m.replyTo) } : {}),
+    ...(m.to !== undefined ? { to: Array.isArray(m.to) ? m.to.map(cleanAddress) : cleanAddress(m.to) } : {}),
+  } as Message;
+  return env.EMAIL.send(clean);
+}
+
 /** Send a simple transactional email with a call-to-action link and optional one-time code. */
 export async function sendActionEmail(
   env: Env,
@@ -27,7 +56,7 @@ export async function sendActionEmail(
 <p style="color:#555;font-size:13px;margin-top:20px">${escapeHtml(outro)}</p>
 </body></html>`;
   const text = `${opts.intro}\n\n${opts.cta}: ${opts.url}${codeText}\n\n${outro}`;
-  await env.EMAIL.send({ from: { email: env.MAIL_FROM, name: "Clearline" }, to: opts.to, subject: opts.subject, html, text });
+  await sendMail(env, { from: { email: env.MAIL_FROM, name: "Clearline" }, to: opts.to, subject: opts.subject, html, text });
 }
 
 /**
@@ -77,9 +106,9 @@ export class RecipientBlocked extends AppError {
  * and a RecipientBlocked error explains why instead of a generic failure. Callers must not
  * retry a RecipientBlocked send.
  */
-export async function sendToContact(env: Env, workspaceId: string, message: Parameters<SendEmail["send"]>[0]): Promise<EmailSendResult> {
+export async function sendToContact(env: Env, workspaceId: string, message: Message): Promise<EmailSendResult> {
   try {
-    return await env.EMAIL.send(message);
+    return await sendMail(env, message);
   } catch (err) {
     if ((err as { code?: string } | null)?.code === "E_RECIPIENT_SUPPRESSED") {
       const to = typeof message.to === "string" ? message.to : Array.isArray(message.to) ? String(message.to[0]) : String((message.to as { email?: string })?.email ?? "");

@@ -133,8 +133,14 @@ export const publicQuoteDecisionInput = z
         ctx.addIssue({ code: "custom", path: ["signature_data"], message: "Invalid drawn signature image" });
       }
     }
-    if (val.signature_type === "typed" && val.signature_data && val.signature_data.length > 200) {
-      ctx.addIssue({ code: "custom", path: ["signature_data"], message: "Typed signature is too long" });
+    if (val.signature_data && !val.signature_type) {
+      ctx.addIssue({ code: "custom", path: ["signature_type"], message: "Say whether the signature is typed or drawn" });
+    }
+    if (val.signature_type === "typed" && val.signature_data !== undefined) {
+      const typed = val.signature_data.trim();
+      if (!typed) ctx.addIssue({ code: "custom", path: ["signature_data"], message: "Type your name to sign" });
+      else if (typed.length > 200) ctx.addIssue({ code: "custom", path: ["signature_data"], message: "Typed signature is too long" });
+      else if (/[\u0000-\u001f\u007f<>]/.test(typed)) ctx.addIssue({ code: "custom", path: ["signature_data"], message: "Typed signature can only contain your name" });
     }
   });
 

@@ -1,6 +1,7 @@
 import { zonedParts } from "../../shared/booking";
 import type { ReportSpec } from "../../shared/report-core";
 import { workspaceStub } from "./context";
+import { sendMail } from "./mail";
 
 export interface ReportScheduleRow {
   id: string;
@@ -110,7 +111,7 @@ export async function deliverReportSchedule(
   let sent = 0;
   for (const to of schedule.recipients.filter((r) => members.has(r.trim().toLowerCase()))) {
     if (!(await stub.reserveDaily("email", undefined, now))) break;
-    await env.EMAIL.send({
+    await sendMail(env, {
       from: { email: env.MAIL_FROM, name: `${wsName} via Clearline` },
       to,
       subject,

@@ -6,6 +6,7 @@ import { relative } from "../lib/format";
 import { invalidateRecords, useFeatures } from "../lib/hooks";
 import { useWorkspace } from "./Shell";
 import { Badge, Button, Card, Input, Skeleton, useToast } from "./ui";
+import { httpsOnly } from "../../shared/links";
 
 type RecordType = "people" | "companies" | "deals";
 
@@ -188,7 +189,6 @@ interface Enrichment {
 const LINK_LABEL: Record<string, string> = {
   linkedin: "LinkedIn", twitter: "X / Twitter", facebook: "Facebook", instagram: "Instagram", youtube: "YouTube", github: "GitHub", crunchbase: "Crunchbase",
 };
-const httpsOnly = (u: string | undefined | null) => (u && /^https:\/\/[^\s"'<>]+$/i.test(u) ? u : null);
 
 /** What the company's own website says: looked up automatically when a domain is added, or on demand. */
 export function CompanyWebsite({ company }: { company: Rec }) {

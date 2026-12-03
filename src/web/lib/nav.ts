@@ -1,11 +1,8 @@
-/**
- * Post-login destinations come from the URL (?next=) and sessionStorage, so they're
- * untrusted. Only same-origin absolute paths are accepted: one leading slash, not
- * followed by another slash or a backslash (both mean "another host" to browsers),
- * and no backslash anywhere. The server enforces the same rule.
- */
+import { sameSitePath } from "../../shared/links";
+
+/** Post-login destinations come from the URL (?next=) and sessionStorage, so they're untrusted. */
 export function safeNext(value: unknown): string | undefined {
-  return typeof value === "string" && /^\/(?!\/|\\)/.test(value) && !value.includes("\\") ? value : undefined;
+  return sameSitePath(value, location.origin) ?? undefined;
 }
 
 const AFTER_LOGIN = "after-login";

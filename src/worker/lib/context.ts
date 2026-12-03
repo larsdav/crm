@@ -41,42 +41,43 @@ export function parse<S extends z.ZodType>(schema: S, data: unknown): z.output<S
   return r.data;
 }
 
-export async function jsonBody(c: Ctx, maxBytes = 1_000_000): Promise<unknown> {
+/**
+ * Read the request body, at most `maxBytes`. Counts the bytes as they arrive, so a body sent
+ * without a length (chunked) can't get past the limit either.
+ */
+export async function limitedBody(c: Ctx, maxBytes: number, message = "Request body too large"): Promise<Uint8Array> {
   const len = Number(c.req.header("content-length") ?? "0");
-  if (Number.isFinite(len) && len > maxBytes) throw new AppError("bad_request", "Request body too large");
-  let text: string;
+  if (Number.isFinite(len) && len > maxBytes) throw new AppError("bad_request", message);
   const stream = c.req.raw.body;
-  if (stream) {
-    const reader = stream.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        total += value.byteLength;
-        if (total > maxBytes) {
-          await reader.cancel().catch(() => {});
-          throw new AppError("bad_request", "Request body too large");
-        }
-        chunks.push(value);
+  if (!stream) return new Uint8Array(0);
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new AppError("bad_request", message);
       }
-    } finally {
-      reader.releaseLock();
+      chunks.push(value);
     }
-    const all = new Uint8Array(total);
-    let offset = 0;
-    for (const chunk of chunks) {
-      all.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    text = new TextDecoder().decode(all);
-  } else {
-    text = await c.req.text();
-    if (text.length > maxBytes || new TextEncoder().encode(text).byteLength > maxBytes) {
-      throw new AppError("bad_request", "Request body too large");
-    }
+  } finally {
+    reader.releaseLock();
   }
+  const all = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    all.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return all;
+}
+
+export async function jsonBody(c: Ctx, maxBytes = 1_000_000): Promise<unknown> {
+  const text = new TextDecoder().decode(await limitedBody(c, maxBytes));
   if (!text) return {};
   try {
     return JSON.parse(text);

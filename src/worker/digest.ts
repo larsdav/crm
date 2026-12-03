@@ -8,6 +8,7 @@
  * unsubscribe link (RFC 8058).
  */
 import { escapeHtml, randomToken } from "./lib/util";
+import { sendMail } from "./lib/mail";
 
 export const DIGEST_HOUR = 7;
 /** Must match the hourly entry in wrangler.jsonc "triggers.crons". */
@@ -158,11 +159,11 @@ export async function sendDigest(env: Env, userId: string, date: string, now = D
   if (!mail) return "empty";
   const message = { from: { email: env.MAIL_FROM, name: "CRM" }, to: claim.email, subject: mail.subject, text: mail.text, html: mail.html };
   try {
-    await env.EMAIL.send({ ...message, headers: { "List-Unsubscribe": `<${unsubscribeUrl}>`, "List-Unsubscribe-Post": "List-Unsubscribe=One-Click" } });
+    await sendMail(env, { ...message, headers: { "List-Unsubscribe": `<${unsubscribeUrl}>`, "List-Unsubscribe-Post": "List-Unsubscribe=One-Click" } });
   } catch (err) {
     // If custom headers are refused, still send: the body carries the unsubscribe link.
     if (!/header/i.test(String(err))) throw err;
-    await env.EMAIL.send(message);
+    await sendMail(env, message);
   }
   return "sent";
 }

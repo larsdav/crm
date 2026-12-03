@@ -16,6 +16,13 @@ export interface ChatAlertPayload {
  */
 const slackEscape = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
+/**
+ * Teams cards render Markdown and some HTML, so a lead named "[Pay here](https://evil)" would be a
+ * link. Everything but our own *bold* is escaped.
+ */
+const teamsEscape = (s: string) =>
+  s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/([\\`_[\]()#!|~])/g, "\\$1");
+
 export function buildChatAlertBody(provider: "slack" | "teams", payload: ChatAlertPayload): Record<string, unknown> {
   if (provider === "slack") {
     payload = { ...payload, summary: slackEscape(payload.summary), fields: payload.fields?.map((f) => ({ label: slackEscape(f.label), value: slackEscape(f.value) })) };
@@ -50,10 +57,17 @@ export function buildChatAlertBody(provider: "slack" | "teams", payload: ChatAle
         ],
       });
     }
-    return { text: `${payload.title} — ${payload.summary}`, blocks };
+    // The fallback text (notifications, previews) is mrkdwn too: escape the title there.
+    return { text: `${slackEscape(payload.title)} — ${payload.summary}`, blocks };
   }
 
   // Microsoft Teams incoming webhook (MessageCard)
+  payload = {
+    ...payload,
+    title: teamsEscape(payload.title),
+    summary: teamsEscape(payload.summary),
+    fields: payload.fields?.map((f) => ({ label: teamsEscape(f.label), value: teamsEscape(f.value) })),
+  };
   return {
     "@type": "MessageCard",
     "@context": "https://schema.org/extensions",

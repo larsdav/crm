@@ -7,6 +7,7 @@ import { AppError } from "../lib/errors";
 import { ensureQuotePdf, PdfUnavailable, quoteFilename, quoteHtml, renderQuotePdfBytes, storeQuotePdf } from "../quote-pdf";
 import { replyAddress, sendToContact } from "../lib/mail";
 import { takeUserDaily } from "../lib/usage";
+import { contentDisposition } from "../lib/net";
 
 /** Price book and quotes, mounted at /api/w/:wid. */
 export const quotes = new Hono<AppEnv>();
@@ -125,7 +126,7 @@ quotes.get("/quotes/:id/pdf", async (c) => {
   return new Response(obj.body, {
     headers: {
       "content-type": "application/pdf",
-      "content-disposition": `${c.req.query("inline") === "1" ? "inline" : "attachment"}; filename="${pdf.filename.replace(/"/g, "")}"`,
+      "content-disposition": contentDisposition(c.req.query("inline") === "1" ? "inline" : "attachment", pdf.filename),
       "cache-control": "private, no-store",
     },
   });

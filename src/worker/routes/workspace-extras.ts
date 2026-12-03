@@ -32,7 +32,7 @@ import {
 import { listQuery, type ObjectType } from "../../shared/schema";
 import { aiEnabled, draftFollowUp } from "../ai";
 import { postChatAlert } from "../lib/chat-alerts";
-import { type AppEnv, type Ctx, hasRole, jsonBody, parse, requireRole, workspaceStub, viewerOf, requirePermission } from "../lib/context";
+import { type AppEnv, type Ctx, hasRole, jsonBody, limitedBody, parse, requireRole, workspaceStub, viewerOf, requirePermission } from "../lib/context";
 import { prepareTrackedEmail } from "../lib/email-tracking";
 import { ownsKey } from "../queue";
 import { AppError } from "../lib/errors";
@@ -41,6 +41,7 @@ import { requireAiBudget, requireEmailBudget } from "../lib/usage";
 import { isSafeOutboundUrl } from "../lib/net";
 import { deliverReportSchedule, memberEmails, type ReportScheduleRow } from "../lib/report-scheduler";
 import { ulid } from "../lib/util";
+import { contentDisposition } from "../lib/net";
 
 /**
  * Workspace-scoped productivity & power-user endpoints, mounted at /api/w/:wid
@@ -180,17 +181,15 @@ workspaceExtras.get("/:type{people|companies|deals|records}/:id/attachments", as
 
 workspaceExtras.post("/:type{people|companies|deals|records}/:id/attachments", async (c) => {
   requireRole(c, "member");
-  const len = Number(c.req.header("content-length") ?? "0");
-  if (Number.isFinite(len) && len > MAX_ATTACHMENT_BYTES + 64_000) {
-    throw new AppError("bad_request", "File too large (10 MB maximum)");
-  }
   const type = c.req.param("type") as "people" | "companies" | "deals" | "records";
   const recordId = idParam(c);
   // Check record visibility before accepting/storing bytes in R2.
   await stub(c).get(type, recordId, viewer(c));
+  // Counted as it arrives, so an upload without a declared length can't run past the limit.
+  const raw = await limitedBody(c, MAX_ATTACHMENT_BYTES + 64_000, "File too large (10 MB maximum)");
   let form: FormData;
   try {
-    form = await c.req.formData();
+    form = await new Response(raw, { headers: { "content-type": c.req.header("content-type") ?? "" } }).formData();
   } catch {
     throw new AppError("bad_request", "Upload must be multipart/form-data");
   }
@@ -224,11 +223,10 @@ workspaceExtras.get("/attachments/:aid", async (c) => {
   if (!att || !ownsKey(c.get("membership").workspace_id, att.r2_key)) throw new AppError("not_found", "Attachment not found");
   const obj = await c.env.FILES.get(att.r2_key);
   if (!obj) throw new AppError("not_found", "File not found");
-  const safeName = att.filename.replace(/["\\\r\n]/g, "_");
   return new Response(obj.body, {
     headers: {
       "content-type": att.content_type || "application/octet-stream",
-      "content-disposition": `attachment; filename="${safeName}"`,
+      "content-disposition": contentDisposition("attachment", att.filename),
       "x-content-type-options": "nosniff",
       "cache-control": "private, no-store",
     },

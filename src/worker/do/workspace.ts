@@ -90,6 +90,7 @@ import {
   type TrashItem,
   type TrashPurgeResult,
 } from "./trash";
+import { sendMail } from "../lib/mail";
 
 export { ftsQuery, type ViewerScope };
 
@@ -2024,7 +2025,7 @@ export class WorkspaceDO extends DurableObject<Env> {
             continue;
           }
           if (!(await this.reserveDaily("email"))) throw new AppError("rate_limited", "Daily workspace email limit reached");
-          await this.env.EMAIL.send({
+          await sendMail(this.env, {
             from: { email: this.env.MAIL_FROM, name: "CRM automations" },
             to: owner.email,
             subject: fill(action.subject, title),

@@ -8,7 +8,7 @@ import { type AppEnv, type Ctx, clientIp, jsonBody, parse, workspaceStub } from 
 import { TRANSPARENT_GIF_BYTES } from "../lib/email-tracking";
 import { AppError } from "../lib/errors";
 import { buildIcsFeed, type CalendarEvent } from "../lib/ics";
-import { sendActionEmail } from "../lib/mail";
+import { sendActionEmail, sendMail } from "../lib/mail";
 import { isSafeOutboundUrl } from "../lib/net";
 import { sha256, escapeHtml } from "../lib/util";
 import { verifyTurnstile } from "./auth";
@@ -304,7 +304,7 @@ publicRoutes.post("/book/:wid/:token/submit", async (c) => {
   c.executionCtx.waitUntil(
     Promise.allSettled([
       confirmGuest
-        ? c.env.EMAIL.send({
+        ? sendMail(c.env, {
             from: { email: c.env.MAIL_FROM, name: host?.name ?? ws.name },
             to: res.booking.guest_email,
             subject: `Confirmed: ${res.link.title} with ${host?.name ?? ws.name}`,

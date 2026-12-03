@@ -7,6 +7,7 @@ import { useWorkspace } from "../components/Shell";
 import { Badge, Button, cx, EmptyState, Input, openRowLink, QueryError, ROW_LINK, Select, Skeleton, useToast } from "../components/ui";
 import { api } from "../lib/api";
 import { useDebouncedState } from "./ListPage";
+import { externalLink } from "../../shared/links";
 
 interface Facets {
   state: string;
@@ -241,8 +242,8 @@ export function FindCompaniesPage() {
                   </td>
                   <td className="hidden whitespace-nowrap px-2 py-2 sm:table-cell">{x.phone ? <a className="hover:underline" href={`tel:${x.phone}`}>{formatPhone(x.phone)}</a> : <span className="text-muted">—</span>}</td>
                   <td className="hidden px-2 py-2 lg:table-cell">
-                    {x.website && /^https?:\/\//i.test(x.website) ? (
-                      <a className="text-accent hover:underline" href={x.website} target="_blank" rel="noopener noreferrer nofollow">
+                    {externalLink(x.website, { allowHttp: true }) ? (
+                      <a className="text-accent hover:underline" href={externalLink(x.website, { allowHttp: true })!} target="_blank" rel="noopener noreferrer nofollow">
                         {x.domain} ↗
                       </a>
                     ) : (

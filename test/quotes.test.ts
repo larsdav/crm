@@ -141,7 +141,7 @@ describe("price book and settings", () => {
     const dl = await fetchRaw(w(`/quotes/${quote.id}/pdf`), viewer);
     expect(dl.status).toBe(200);
     expect(dl.headers.get("content-type")).toBe("application/pdf");
-    expect(dl.headers.get("content-disposition")).toBe('attachment; filename="Q-1001 TPS rollout.pdf"');
+    expect(dl.headers.get("content-disposition")).toBe(`attachment; filename="Q-1001 TPS rollout.pdf"; filename*=UTF-8''Q-1001%20TPS%20rollout.pdf`);
     expect(await dl.text()).toBe("%PDF-fake");
     // A new version renders again and the old file is removed.
     await api(w(`/quotes/${quote.id}`), { method: "PATCH", body: { notes: "Updated" }, session: owner });
