@@ -29,15 +29,34 @@ function fakeDns(txt: string[]) {
   });
 }
 
-/** Start sign-in like the login page does; returns the AuthnRequest id the response must answer. */
-async function startSso(email: string, next = "/"): Promise<string> {
-  const res = await exports.default.fetch(`${ORIGIN}/api/auth/sso/start?email=${encodeURIComponent(email)}&next=${encodeURIComponent(next)}`, { redirect: "manual" });
+let ipCounter = 0;
+/** Each simulated browser has its own IP, so the per-IP sign-in limit doesn't interfere. */
+const nextIp = () => `198.18.${Math.floor(++ipCounter / 250)}.${ipCounter % 250}`;
+
+/** A browser that has started SSO: the request id the response must answer, and its nonce cookie. */
+interface Started {
+  id: string;
+  cookie: string;
+}
+
+const rawStart = (email: string, next = "/", ip = nextIp()) =>
+  exports.default.fetch(`${ORIGIN}/api/auth/sso/start?email=${encodeURIComponent(email)}&next=${encodeURIComponent(next)}`, {
+    redirect: "manual",
+    headers: { "cf-connecting-ip": ip },
+  });
+
+/** Start sign-in like the login page does. */
+async function startSso(email: string, next = "/"): Promise<Started> {
+  const res = await rawStart(email, next);
   expect(res.status).toBe(302);
   const location = new URL(res.headers.get("location")!);
   expect(location.origin + location.pathname).toBe("https://idp.acme-sso.example/sso");
   const deflated = Uint8Array.from(atob(location.searchParams.get("SAMLRequest")!), (ch) => ch.charCodeAt(0));
   const xml = await new Response(new Blob([deflated]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).text();
-  return /ID="([^"]+)"/.exec(xml)![1];
+  const nonce = res.headers.getSetCookie().find((c) => c.startsWith("__Host-sso="));
+  expect(nonce).toMatch(/SameSite=None/i);
+  expect(nonce).toMatch(/HttpOnly/i);
+  return { id: /ID="([^"]+)"/.exec(xml)![1], cookie: nonce!.split(";")[0] };
 }
 
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -77,13 +96,22 @@ function samlResponse(opts: { inResponseTo: string; email: string; key?: string;
   return btoa(xml);
 }
 
-/** The IdP's form post to the ACS URL (cross-site: the IdP's origin, not ours). */
-async function postAcs(samlResponseB64: string, relay = "") {
+/**
+ * The IdP's form post to the ACS URL (cross-site: the IdP's origin, not ours), from the browser
+ * holding `browserCookie` (the nonce cookie set by /start), or from one without it.
+ */
+async function postAcs(samlResponseB64: string, browserCookie: string | null, relay = "") {
+  const body = new URLSearchParams({ SAMLResponse: samlResponseB64, RelayState: relay }).toString();
   const res = await exports.default.fetch(`${ORIGIN}/api/auth/sso/${connId}/acs`, {
     method: "POST",
     redirect: "manual",
-    headers: { "content-type": "application/x-www-form-urlencoded", origin: "https://idp.acme-sso.example" },
-    body: new URLSearchParams({ SAMLResponse: samlResponseB64, RelayState: relay }),
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      "content-length": String(body.length),
+      origin: "https://idp.acme-sso.example",
+      ...(browserCookie ? { cookie: browserCookie } : {}),
+    },
+    body,
   });
   // Only the session cookie counts (the D1 bookmark cookie is set on every response).
   const session = res.headers.getSetCookie().find((c) => c.startsWith(`${SESSION_COOKIE}=`));
@@ -91,8 +119,8 @@ async function postAcs(samlResponseB64: string, relay = "") {
 }
 
 async function signInWithSso(email: string, next = "/") {
-  const id = await startSso(email, next);
-  return postAcs(samlResponse({ inResponseTo: id, email }), next);
+  const started = await startSso(email, next);
+  return postAcs(samlResponse({ inResponseTo: started.id, email }), started.cookie, next);
 }
 
 beforeAll(async () => {
@@ -101,8 +129,11 @@ beforeAll(async () => {
 });
 
 describe("SAML single sign-on", () => {
-  it("only admins set it up; free mail and bad certificates are refused", async () => {
-    const base = { domain: DOMAIN, idp_entity_id: IDP, idp_sso_url: "https://idp.acme-sso.example/sso", idp_cert: IDP_CERT, auto_join_role: "member" };
+  let adminUser: Session;
+  const base = { domain: DOMAIN, idp_entity_id: IDP, idp_sso_url: "https://idp.acme-sso.example/sso", idp_cert: IDP_CERT, auto_join_role: "member" };
+
+  it("only the owner sets it up; free mail and bad certificates are refused", async () => {
+    const send = vi.spyOn(env.EMAIL, "send");
     expect((await api(w("/sso"), { method: "PUT", body: { ...base, domain: "gmail.com" }, session: admin })).status).toBe(422);
     expect((await api(w("/sso"), { method: "PUT", body: { ...base, idp_cert: "x".repeat(150) }, session: admin })).status).toBe(422);
     expect((await api(w("/sso"), { method: "PUT", body: { ...base, idp_sso_url: "http://idp.acme-sso.example/sso" }, session: admin })).status).toBe(422);
@@ -115,12 +146,23 @@ describe("SAML single sign-on", () => {
     expect(conn.dns.name).toBe(`_clearline-sso.${DOMAIN}`);
     connId = conn.id;
     verifyValue = conn.dns.value;
+    // The owner is told about every change (in case it wasn't them).
+    await vi.waitFor(() => expect(send.mock.calls.some(([m]) => String((m as { subject: string }).subject).includes("Single sign-on settings changed"))).toBe(true));
 
     // A member can't see or change it.
     const member = await signIn(uniqueEmail("sso-member"));
     await joinAs(member, "member");
     expect((await api(w("/sso"), { session: member })).status).toBe(403);
     expect((await api(w("/sso"), { method: "PUT", body: base, session: member })).status).toBe(403);
+
+    // An admin can see it, but can't change, verify, require or remove it.
+    adminUser = await signIn(uniqueEmail("sso-second-admin"));
+    await joinAs(adminUser, "admin");
+    expect((await api(w("/sso"), { session: adminUser })).status).toBe(200);
+    expect((await api(w("/sso"), { method: "PUT", body: { ...base, idp_sso_url: "https://evil.example/sso" }, session: adminUser })).status).toBe(403);
+    expect((await api(w("/sso/verify"), { method: "POST", session: adminUser })).status).toBe(403);
+    expect((await api(w("/sso"), { method: "PATCH", body: { enforce: false }, session: adminUser })).status).toBe(403);
+    expect((await api(w("/sso"), { method: "DELETE", session: adminUser })).status).toBe(403);
 
     // The metadata the IdP admin imports names our entity id and ACS URL.
     const meta = await exports.default.fetch(`${ORIGIN}/api/auth/sso/${connId}/metadata`);
@@ -131,9 +173,9 @@ describe("SAML single sign-on", () => {
 
   it("does nothing until the domain is proven with a DNS record", async () => {
     // Unverified: the login page's SSO button says it isn't set up, and the ACS refuses.
-    const start = await exports.default.fetch(`${ORIGIN}/api/auth/sso/start?email=amy@${DOMAIN}`, { redirect: "manual" });
+    const start = await rawStart(`amy@${DOMAIN}`);
     expect(start.headers.get("location")).toBe("/login?error=sso_not_set_up");
-    expect((await postAcs(btoa("<x/>"))).location).toBe("/login?error=sso_not_set_up");
+    expect((await postAcs(btoa("<x/>"), null)).location).toBe("/login?error=sso_not_set_up");
 
     fakeDns(["v=spf1 -all"]);
     expect((await api(w("/sso/verify"), { method: "POST", session: admin })).status).toBe(422);
@@ -170,38 +212,65 @@ describe("SAML single sign-on", () => {
     expect(ws.json.role).toBe("member");
   });
 
-  it("refuses a replayed response", async () => {
-    const id = await startSso(`replay@${DOMAIN}`);
-    const response = samlResponse({ inResponseTo: id, email: `replay@${DOMAIN}` });
-    expect((await postAcs(response)).cookie).toBeTruthy();
-    const again = await postAcs(response);
+  it("refuses a response posted from a browser that didn't start sign-in (login CSRF)", async () => {
+    // The attacker starts SSO for their own account and gets a valid response for it...
+    const attacker = await startSso(`mallory@${DOMAIN}`);
+    const response = samlResponse({ inResponseTo: attacker.id, email: `mallory@${DOMAIN}` });
+    // ...then makes the victim's browser post it: no nonce cookie, or the victim's own one.
+    expect((await postAcs(response, null)).location).toBe("/login?error=sso_failed");
+    const victim = await startSso(`victim@${DOMAIN}`);
+    const crossed = await postAcs(response, victim.cookie);
+    expect(crossed.location).toBe("/login?error=sso_failed");
+    expect(crossed.cookie).toBeNull();
+    // Any failed attempt retires the request (fail closed): the response is now useless everywhere.
+    expect((await postAcs(response, attacker.cookie)).cookie).toBeNull();
+  });
+
+  it("refuses a replayed response, even two copies at the same moment", async () => {
+    const started = await startSso(`replay@${DOMAIN}`);
+    const response = samlResponse({ inResponseTo: started.id, email: `replay@${DOMAIN}` });
+    const both = await Promise.all([postAcs(response, started.cookie), postAcs(response, started.cookie), postAcs(response, started.cookie)]);
+    expect(both.filter((r) => r.cookie)).toHaveLength(1);
+    const again = await postAcs(response, started.cookie);
     expect(again.location).toBe("/login?error=sso_failed");
     expect(again.cookie).toBeNull();
   });
 
   it("refuses a response it never asked for (IdP-initiated or forged request id)", async () => {
-    const res = await postAcs(samlResponse({ inResponseTo: "_never-requested", email: `amy@${DOMAIN}` }));
+    const started = await startSso(`amy@${DOMAIN}`);
+    const res = await postAcs(samlResponse({ inResponseTo: "_never-requested", email: `amy@${DOMAIN}` }), started.cookie);
     expect(res.location).toBe("/login?error=sso_failed");
   });
 
   it("refuses a response signed by any other key", async () => {
-    const id = await startSso(`amy@${DOMAIN}`);
-    const res = await postAcs(samlResponse({ inResponseTo: id, email: `amy@${DOMAIN}`, key: EVIL_KEY }));
+    const started = await startSso(`amy@${DOMAIN}`);
+    const res = await postAcs(samlResponse({ inResponseTo: started.id, email: `amy@${DOMAIN}`, key: EVIL_KEY }), started.cookie);
     expect(res.location).toBe("/login?error=sso_failed");
     expect(res.cookie).toBeNull();
   });
 
   it("refuses a response meant for another service (wrong audience)", async () => {
-    const id = await startSso(`amy@${DOMAIN}`);
-    const res = await postAcs(samlResponse({ inResponseTo: id, email: `amy@${DOMAIN}`, audience: "https://other-app.example" }));
+    const started = await startSso(`amy@${DOMAIN}`);
+    const res = await postAcs(samlResponse({ inResponseTo: started.id, email: `amy@${DOMAIN}`, audience: "https://other-app.example" }), started.cookie);
     expect(res.location).toBe("/login?error=sso_failed");
   });
 
   it("refuses a person outside the verified domain, even with a valid signature", async () => {
-    const id = await startSso(`amy@${DOMAIN}`);
-    const res = await postAcs(samlResponse({ inResponseTo: id, email: "ceo@victim.example" }));
+    const started = await startSso(`amy@${DOMAIN}`);
+    const res = await postAcs(samlResponse({ inResponseTo: started.id, email: "ceo@victim.example" }), started.cookie);
     expect(res.location).toBe("/login?error=sso_wrong_domain");
     expect(res.cookie).toBeNull();
+  });
+
+  it("refuses an oversized or unsized response body before reading it", async () => {
+    const started = await startSso(`amy@${DOMAIN}`);
+    const big = await exports.default.fetch(`${ORIGIN}/api/auth/sso/${connId}/acs`, {
+      method: "POST",
+      redirect: "manual",
+      headers: { "content-type": "application/x-www-form-urlencoded", "content-length": "5000000", cookie: started.cookie },
+      body: "SAMLResponse=x",
+    });
+    expect(big.headers.get("location")).toBe("/login?error=sso_failed");
   });
 
   it("never redirects off-site after sign-in", async () => {
@@ -209,10 +278,29 @@ describe("SAML single sign-on", () => {
     expect(res.location).toBe("/");
   });
 
-  it("once required, other sign-in methods are refused for that domain only", async () => {
+  it("limits how often one IP can start sign-in (each start writes a row)", async () => {
+    const ip = "198.19.0.1";
+    const codes: string[] = [];
+    for (let i = 0; i < 12; i++) codes.push((await rawStart(`amy@${DOMAIN}`, "/", ip)).headers.get("location") ?? "");
+    expect(codes.filter((l) => l === "/login?error=rate_limited").length).toBeGreaterThan(0);
+    expect(codes[0]).toMatch(/^https:\/\/idp\./);
+  });
+
+  it("once required, other sign-in methods are refused and their sessions end, for that domain only", async () => {
+    // Before enforcement, someone at the domain signs in with an email link; an SSO user too.
+    const carol = await signIn(`carol@${DOMAIN}`);
+    const viaSso = await signInWithSso(`dave@${DOMAIN}`);
+    const outsider = await signIn(uniqueEmail("outsider"));
+
     const on = await api(w("/sso"), { method: "PATCH", body: { enforce: true }, session: admin });
     expect(on.status).toBe(200);
     expect(on.json.connection.enforce).toBe(true);
+    expect(on.json.signed_out).toBeGreaterThanOrEqual(1);
+
+    expect((await api("/me", { session: carol })).status).toBe(401);
+    expect((await api("/me", { session: { cookie: viaSso.cookie!, email: `dave@${DOMAIN}` } })).status).toBe(200);
+    expect((await api("/me", { session: outsider })).status).toBe(200);
+    expect((await api("/me", { session: admin })).status).toBe(200);
 
     const link = await api("/auth/magic-link", { body: { email: `bob@${DOMAIN}` }, headers: { "cf-connecting-ip": "198.51.100.77" } });
     expect(link.status).toBe(403);
@@ -220,14 +308,22 @@ describe("SAML single sign-on", () => {
     // Other domains are unaffected, and SSO itself still works.
     await signIn(uniqueEmail("unaffected"));
     expect((await signInWithSso(`bob@${DOMAIN}`)).cookie).toBeTruthy();
+  });
 
-    // Changing the IdP turns enforcement off until it has worked again.
-    const changed = await api(w("/sso"), {
-      method: "PUT",
-      body: { domain: DOMAIN, idp_entity_id: `${IDP}/v2`, idp_sso_url: "https://idp.acme-sso.example/sso", idp_cert: IDP_CERT, auto_join_role: "member" },
-      session: admin,
-    });
-    expect(changed.json.connection).toMatchObject({ verified: true, enforce: false, last_success_at: null });
+  it("any change to the IdP needs a fresh DNS proof and turns enforcement off", async () => {
+    const before = (await api(w("/sso"), { session: admin })).json.connection;
+    const changed = await api(w("/sso"), { method: "PUT", body: { ...base, idp_entity_id: `${IDP}/v2` }, session: admin });
+    expect(changed.json.connection).toMatchObject({ verified: false, enforce: false, last_success_at: null });
+    expect(changed.json.connection.dns.value).not.toBe(before.dns.value);
+    // Until it's proven again, nobody signs in through the new IdP.
+    expect((await rawStart(`amy@${DOMAIN}`)).headers.get("location")).toBe("/login?error=sso_not_set_up");
+    fakeDns([before.dns.value]);
+    expect((await api(w("/sso/verify"), { method: "POST", session: admin })).status).toBe(422);
+    fakeDns([changed.json.connection.dns.value]);
+    expect((await api(w("/sso/verify"), { method: "POST", session: admin })).json.connection.verified).toBe(true);
+    // Only the auto-join setting changed: no new proof needed.
+    const roleOnly = await api(w("/sso"), { method: "PUT", body: { ...base, idp_entity_id: `${IDP}/v2`, auto_join_role: "viewer" }, session: admin });
+    expect(roleOnly.json.connection.verified).toBe(true);
   });
 
   it("is logged in the audit trail and can be removed", async () => {
@@ -235,13 +331,29 @@ describe("SAML single sign-on", () => {
     expect(audit.json.items.map((e: { type: string }) => e.type)).toContain("sso_configured");
     expect((await api(w("/sso"), { method: "DELETE", session: admin })).status).toBe(204);
     expect((await api(w("/sso"), { session: admin })).json.connection).toBeNull();
-    const start = await exports.default.fetch(`${ORIGIN}/api/auth/sso/start?email=amy@${DOMAIN}`, { redirect: "manual" });
-    expect(start.headers.get("location")).toBe("/login?error=sso_not_set_up");
+    expect((await rawStart(`amy@${DOMAIN}`)).headers.get("location")).toBe("/login?error=sso_not_set_up");
+  });
+});
+
+describe("sessions", () => {
+  it("record how they were signed in, and signing in again from the same browser replaces the old one", async () => {
+    const s = await signIn(uniqueEmail("resign"));
+    const row = await env.DB.prepare(`SELECT method FROM sessions s JOIN users u ON u.id = s.user_id WHERE u.email = ?`).bind(s.email).first<{ method: string }>();
+    expect(row?.method).toBe("email");
+    const before = await env.DB.prepare(`SELECT count(*) AS n FROM sessions s JOIN users u ON u.id = s.user_id WHERE u.email = ?`).bind(s.email).first<number>("n");
+    // Sign in again from the browser that still holds the first cookie.
+    const link = await api("/auth/magic-link", { body: { email: s.email }, headers: { "cf-connecting-ip": "203.0.113.250" } });
+    const token = new URL(link.json.dev_link).hash.replace("#token=", "");
+    const res = await api("/auth/verify", { body: { token }, session: s, headers: { "cf-connecting-ip": "203.0.113.250" } });
+    expect(res.status).toBe(200);
+    const after = await env.DB.prepare(`SELECT count(*) AS n FROM sessions s JOIN users u ON u.id = s.user_id WHERE u.email = ?`).bind(s.email).first<number>("n");
+    expect(after).toBe(before);
+    expect((await api("/me", { session: s })).status).toBe(401);
   });
 });
 
 /** Invite someone into the test workspace and accept as them. */
-async function joinAs(s: Session, role: "member" | "viewer") {
+async function joinAs(s: Session, role: "admin" | "member" | "viewer") {
   const inv = await api(w("/invites"), { body: { email: s.email, role }, session: admin });
   const token = new URL(inv.json.dev_link).hash.replace("#token=", "");
   const res = await api("/invites/accept", { body: { token }, session: s });

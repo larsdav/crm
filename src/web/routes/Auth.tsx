@@ -20,6 +20,7 @@ const SSO_ERRORS: Record<string, string> = {
   not_enabled: "That sign-in method isn't enabled here.",
   sso_required: "Your organization requires single sign-on. Enter your work email and choose \"Sign in with SSO\".",
   sso_not_set_up: "Single sign-on isn't set up for that email's company. Use an email link instead.",
+  rate_limited: "Too many sign-in attempts. Wait a minute and try again.",
   sso_failed: "Your company's sign-in service didn't confirm who you are. Try again, or ask your IT admin.",
   sso_wrong_domain: "Your company's sign-in service sent an email address from a different domain. Ask your IT admin to check the setup.",
 };

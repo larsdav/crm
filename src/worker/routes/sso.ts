@@ -14,18 +14,24 @@
  */
 import { type CacheItem, type CacheProvider, SAML, ValidateInResponseTo } from "@node-saml/node-saml";
 import { Hono } from "hono";
+import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { z } from "zod";
-import { type AppEnv, type Ctx, jsonBody, parse, requireRole, workspaceStub } from "../lib/context";
+import { type AppEnv, clientIp, type Ctx, jsonBody, parse, requireRole, workspaceStub } from "../lib/context";
 import { AppError } from "../lib/errors";
+import { sendActionEmail } from "../lib/mail";
 import { safeNextPath } from "../lib/net";
 import { createSession } from "../lib/session";
-import { randomToken, ulid } from "../lib/util";
+import { randomToken, sha256, ulid } from "../lib/util";
 
 const FREEMAIL = new Set([
   "gmail.com", "googlemail.com", "yahoo.com", "outlook.com", "hotmail.com", "live.com", "msn.com", "icloud.com", "me.com",
   "aol.com", "proton.me", "protonmail.com", "pm.me", "gmx.com", "yandex.com", "mail.com", "fastmail.com", "hey.com", "zoho.com",
 ]);
 const REQUEST_TTL = 10 * 60 * 1000;
+/** Ties a SAML response to the browser that started sign-in (no login CSRF). */
+const NONCE_COOKIE = "__Host-sso";
+/** Largest SAML response accepted; real ones are a few kilobytes. */
+const MAX_ACS_BYTES = 300_000;
 
 interface Connection {
   id: string;
@@ -47,13 +53,28 @@ export const acsUrl = (env: Env, id: string) => `${env.APP_URL}/api/auth/sso/${i
 const txtName = (domain: string) => `_clearline-sso.${domain}`;
 const txtValue = (token: string) => `clearline-sso=${token}`;
 
-/** Outstanding requests live in D1 so the response can land on any Worker instance. */
-function requestCache(db: D1Database): CacheProvider {
+/**
+ * Outstanding requests live in D1 so the response can land on any Worker instance. Each is
+ * bound to the hash of the starting browser's nonce cookie, and is consumed in one statement
+ * (no window where two copies of a response both pass).
+ */
+function requestCache(db: D1Database, nonceHash: string | null): CacheProvider & { consumeAsync(key: string): Promise<string | null> } {
   return {
     async saveAsync(key: string, value: string): Promise<CacheItem | null> {
       const createdAt = Date.now();
-      await db.prepare(`INSERT OR REPLACE INTO saml_requests (id, value, expires_at) VALUES (?, ?, ?)`).bind(key, value, createdAt + REQUEST_TTL).run();
+      await db
+        .prepare(`INSERT OR REPLACE INTO saml_requests (id, value, expires_at, nonce_hash) VALUES (?, ?, ?, ?)`)
+        .bind(key, value, createdAt + REQUEST_TTL, nonceHash)
+        .run();
       return { value, createdAt };
+    },
+    async consumeAsync(key: string): Promise<string | null> {
+      if (!nonceHash) return null;
+      const row = await db
+        .prepare(`DELETE FROM saml_requests WHERE id = ? AND nonce_hash = ? AND expires_at > ? RETURNING value`)
+        .bind(key, nonceHash, Date.now())
+        .first<{ value: string }>();
+      return row?.value ?? null;
     },
     async getAsync(key: string): Promise<string | null> {
       const row = await db.prepare(`SELECT value FROM saml_requests WHERE id = ? AND expires_at > ?`).bind(key, Date.now()).first<{ value: string }>();
@@ -67,7 +88,7 @@ function requestCache(db: D1Database): CacheProvider {
   };
 }
 
-function samlFor(env: Env, conn: Connection): SAML {
+function samlFor(env: Env, conn: Connection, nonceHash: string | null = null): SAML {
   return new SAML({
     callbackUrl: acsUrl(env, conn.id),
     entryPoint: conn.idp_sso_url,
@@ -79,7 +100,7 @@ function samlFor(env: Env, conn: Connection): SAML {
     wantAuthnResponseSigned: false,
     validateInResponseTo: ValidateInResponseTo.always,
     requestIdExpirationPeriodMs: REQUEST_TTL,
-    cacheProvider: requestCache(env.DB),
+    cacheProvider: requestCache(env.DB, nonceHash),
     acceptedClockSkewMs: 120_000,
     identifierFormat: "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress",
     disableRequestedAuthnContext: true,
@@ -152,8 +173,12 @@ ssoAdmin.get("/sso", async (c) => {
   return c.json({ connection: present(c.env, await own(c)) });
 });
 
+/**
+ * Changing who can sign people in is the owner's call: an admin who could repoint the IdP could
+ * sign in as anyone at the domain, the owner included.
+ */
 ssoAdmin.put("/sso", async (c) => {
-  requireRole(c, "admin");
+  requireRole(c, "owner");
   if (c.get("apiKey")) throw new AppError("forbidden", "Single sign-on is set up from the app");
   const input = parse(configInput, await jsonBody(c, 20_000));
   if (FREEMAIL.has(input.domain)) throw new AppError("validation", "Use your company's own email domain, not a free mail provider");
@@ -162,9 +187,10 @@ ssoAdmin.put("/sso", async (c) => {
   const now = Date.now();
   const current = await own(c);
   if (current) {
-    // A new domain must be proven again; a new certificate or URL turns enforcement off until it works.
-    const domainChanged = current.domain !== input.domain;
-    const idpChanged = domainChanged || current.idp_cert !== cert || current.idp_sso_url !== input.idp_sso_url || current.idp_entity_id !== input.idp_entity_id;
+    // Any change to the domain or the IdP must be proven again with a new DNS record, and turns
+    // enforcement off until a sign-in works: whoever controls the IdP can sign in as anyone.
+    const idpChanged =
+      current.domain !== input.domain || current.idp_cert !== cert || current.idp_sso_url !== input.idp_sso_url || current.idp_entity_id !== input.idp_entity_id;
     await c.env.DB.prepare(
       `UPDATE sso_connections SET domain = ?, idp_entity_id = ?, idp_sso_url = ?, idp_cert = ?, auto_join_role = ?, updated_at = ?,
          verify_token = CASE WHEN ? THEN ? ELSE verify_token END,
@@ -173,7 +199,7 @@ ssoAdmin.put("/sso", async (c) => {
          last_success_at = CASE WHEN ? THEN NULL ELSE last_success_at END
        WHERE id = ?`,
     )
-      .bind(input.domain, input.idp_entity_id, input.idp_sso_url, cert, input.auto_join_role, now, domainChanged ? 1 : 0, randomToken(16), domainChanged ? 1 : 0, idpChanged ? 1 : 0, idpChanged ? 1 : 0, current.id)
+      .bind(input.domain, input.idp_entity_id, input.idp_sso_url, cert, input.auto_join_role, now, idpChanged ? 1 : 0, randomToken(16), idpChanged ? 1 : 0, idpChanged ? 1 : 0, idpChanged ? 1 : 0, current.id)
       .run();
   } else {
     await c.env.DB.prepare(
@@ -184,12 +210,33 @@ ssoAdmin.put("/sso", async (c) => {
       .run();
   }
   await workspaceStub(c.env, wid).logSecurityEvent("sso_configured", "workspace", null, c.get("user").id, { domain: input.domain, idp: input.idp_entity_id });
+  c.executionCtx.waitUntil(notifyOwners(c, `Single sign-on settings changed for ${input.domain}`));
   return c.json({ connection: present(c.env, await own(c)) });
 });
 
+/** Tell the workspace owners about an SSO change, in case it wasn't them (a stolen session). */
+async function notifyOwners(c: Ctx, what: string): Promise<void> {
+  const wid = c.get("membership").workspace_id;
+  const { results } = await c.env.DB.prepare(
+    `SELECT u.email FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.workspace_id = ? AND m.role = 'owner'`,
+  )
+    .bind(wid)
+    .all<{ email: string }>();
+  const who = c.get("user").email;
+  for (const r of results) {
+    await sendActionEmail(c.env, {
+      to: r.email,
+      subject: what,
+      intro: `${what} in ${c.get("membership").workspace_name}, by ${who}. If this wasn't expected, review Settings → People → Single sign-on now.`,
+      cta: "Review single sign-on",
+      url: `${c.env.APP_URL}/w/${wid}/settings?section=people`,
+    }).catch((err) => console.warn(JSON.stringify({ level: "warn", where: "sso-notify", error: String(err).slice(0, 200) })));
+  }
+}
+
 /** Look the TXT record up (DNS over HTTPS) and mark the domain proven. */
 ssoAdmin.post("/sso/verify", async (c) => {
-  requireRole(c, "admin");
+  requireRole(c, "owner");
   const conn = await own(c);
   if (!conn) throw new AppError("not_found", "Set up single sign-on first");
   const found = await lookupTxt(txtName(conn.domain));
@@ -203,7 +250,7 @@ ssoAdmin.post("/sso/verify", async (c) => {
 });
 
 ssoAdmin.patch("/sso", async (c) => {
-  requireRole(c, "admin");
+  requireRole(c, "owner");
   const { enforce } = parse(z.object({ enforce: z.boolean() }), await jsonBody(c, 1_000));
   const conn = await own(c);
   if (!conn) throw new AppError("not_found", "Set up single sign-on first");
@@ -211,16 +258,30 @@ ssoAdmin.patch("/sso", async (c) => {
     throw new AppError("validation", "Verify the domain and sign in once with SSO before requiring it, so nobody gets locked out");
   }
   await c.env.DB.prepare(`UPDATE sso_connections SET enforce = ?, updated_at = ? WHERE id = ?`).bind(enforce ? 1 : 0, Date.now(), conn.id).run();
-  await workspaceStub(c.env, conn.workspace_id).logSecurityEvent("sso_configured", "workspace", null, c.get("user").id, { enforce });
-  return c.json({ connection: present(c.env, await own(c)) });
+  // Requiring SSO also ends sessions at the domain that were signed in some other way (except the
+  // one making the change, so they aren't thrown out mid-click).
+  let signedOut = 0;
+  if (enforce) {
+    const res = await c.env.DB.prepare(
+      `DELETE FROM sessions WHERE coalesce(method, '') <> 'sso' AND id_hash <> ?
+         AND user_id IN (SELECT id FROM users WHERE substr(email, -length(?) - 1) = '@' || ?)`,
+    )
+      .bind(c.get("sessionHash") ?? "", conn.domain, conn.domain)
+      .run();
+    signedOut = res.meta.changes ?? 0;
+  }
+  await workspaceStub(c.env, conn.workspace_id).logSecurityEvent("sso_configured", "workspace", null, c.get("user").id, { enforce, signed_out: signedOut });
+  c.executionCtx.waitUntil(notifyOwners(c, enforce ? `Single sign-on is now required for ${conn.domain}` : `Single sign-on is no longer required for ${conn.domain}`));
+  return c.json({ connection: present(c.env, await own(c)), signed_out: signedOut });
 });
 
 ssoAdmin.delete("/sso", async (c) => {
-  requireRole(c, "admin");
+  requireRole(c, "owner");
   const conn = await own(c);
   if (!conn) return c.body(null, 204);
   await c.env.DB.prepare(`DELETE FROM sso_connections WHERE id = ?`).bind(conn.id).run();
   await workspaceStub(c.env, conn.workspace_id).logSecurityEvent("sso_removed", "workspace", null, c.get("user").id, { domain: conn.domain });
+  c.executionCtx.waitUntil(notifyOwners(c, `Single sign-on was turned off for ${conn.domain}`));
   return c.body(null, 204);
 });
 
@@ -243,11 +304,18 @@ const fail = (c: Ctx, code: string) => c.redirect(`/login?error=${code}`, 302);
 
 /** Start: the login page sends the email; we send the browser to that domain's IdP. */
 ssoAuth.get("/auth/sso/start", async (c) => {
+  // Each start writes a row, so it's throttled like the other sign-in endpoints: per IP, and per
+  // connection (generous, so a whole company can sign in at 9am).
+  if (!(await c.env.RL_AUTH.limit({ key: `sso:${clientIp(c)}` })).success) return fail(c, "rate_limited");
   const email = (c.req.query("email") ?? "").trim().toLowerCase();
   const conn = email.includes("@") ? await connectionForEmail(c.env, email) : null;
   if (!conn) return fail(c, "sso_not_set_up");
+  if (!(await c.env.RL_API.limit({ key: `sso-conn:${conn.id}` })).success) return fail(c, "rate_limited");
   const next = safeNextPath(c.req.query("next"), c.env.APP_URL) ?? "";
-  const url = await samlFor(c.env, conn).getAuthorizeUrlAsync(next, new URL(c.env.APP_URL).host, {});
+  const nonce = randomToken(24);
+  const url = await samlFor(c.env, conn, await sha256(nonce)).getAuthorizeUrlAsync(next, new URL(c.env.APP_URL).host, {});
+  // SameSite=None: the IdP posts the response back cross-site, and this cookie must come with it.
+  setCookie(c, NONCE_COOKIE, nonce, { path: "/", secure: true, httpOnly: true, sameSite: "None", maxAge: REQUEST_TTL / 1000 });
   return c.redirect(url, 302);
 });
 
@@ -263,12 +331,19 @@ ssoAuth.get("/auth/sso/:id/metadata", async (c) => {
 ssoAuth.post("/auth/sso/:id/acs", async (c) => {
   const conn = await c.env.DB.prepare(`SELECT * FROM sso_connections WHERE id = ?`).bind(c.req.param("id")).first<Connection>();
   if (!conn?.verified_at) return fail(c, "sso_not_set_up");
+  // Refuse oversized bodies before reading them.
+  const length = Number(c.req.header("content-length") ?? NaN);
+  if (!Number.isFinite(length) || length > MAX_ACS_BYTES) return fail(c, "sso_failed");
+  const nonce = getCookie(c, NONCE_COOKIE);
+  deleteCookie(c, NONCE_COOKIE, { path: "/", secure: true });
   const form = await c.req.parseBody();
   const samlResponse = typeof form.SAMLResponse === "string" ? form.SAMLResponse : "";
   if (!samlResponse || samlResponse.length > 200_000) return fail(c, "sso_failed");
   let profile: Record<string, unknown> | null;
   try {
-    ({ profile } = (await samlFor(c.env, conn).validatePostResponseAsync({ SAMLResponse: samlResponse })) as { profile: Record<string, unknown> | null });
+    // Without the cookie from /start (another browser, or a forged cross-site post) no request matches.
+    const nonceHash = nonce && nonce.length <= 64 ? await sha256(nonce) : null;
+    ({ profile } = (await samlFor(c.env, conn, nonceHash).validatePostResponseAsync({ SAMLResponse: samlResponse })) as { profile: Record<string, unknown> | null });
   } catch (err) {
     console.warn(JSON.stringify({ level: "warn", where: "sso-acs", connection: conn.id, error: String(err).slice(0, 300) }));
     return fail(c, "sso_failed");
@@ -292,7 +367,7 @@ ssoAuth.post("/auth/sso/:id/acs", async (c) => {
       ? [c.env.DB.prepare(`INSERT OR IGNORE INTO memberships (workspace_id, user_id, role, created_at) VALUES (?, ?, ?, ?)`).bind(conn.workspace_id, user.id, conn.auto_join_role, now)]
       : []),
   ]);
-  await createSession(c, user.id);
+  await createSession(c, user.id, "sso");
   const relay = typeof form.RelayState === "string" ? form.RelayState : "";
   return c.redirect(safeNextPath(relay, c.env.APP_URL) ?? "/", 302);
 });

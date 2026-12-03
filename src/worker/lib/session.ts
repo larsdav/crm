@@ -8,14 +8,20 @@ const ABSOLUTE_TTL = 30 * DAY;
 const IDLE_TTL = 7 * DAY;
 const TOUCH_EVERY = 60 * 60 * 1000;
 
-export async function createSession(c: Ctx, userId: string): Promise<void> {
+/** How a session was signed in to. "Require SSO" signs out every session that isn't "sso". */
+export type SignInMethod = "email" | "passkey" | "google" | "microsoft" | "sso";
+
+export async function createSession(c: Ctx, userId: string, method: SignInMethod): Promise<void> {
   const token = randomToken();
   const now = Date.now();
-  await c.env.DB.prepare(
-    `INSERT INTO sessions (id_hash, user_id, created_at, expires_at, last_seen_at, user_agent) VALUES (?, ?, ?, ?, ?, ?)`,
-  )
-    .bind(await sha256(token), userId, now, now + ABSOLUTE_TTL, now, (c.req.header("user-agent") ?? "").slice(0, 300))
-    .run();
+  // Signing in again from this browser replaces its previous session instead of leaving it behind.
+  const previous = getCookie(c, SESSION_COOKIE);
+  await c.env.DB.batch([
+    ...(previous && previous.length <= 100 ? [c.env.DB.prepare(`DELETE FROM sessions WHERE id_hash = ?`).bind(await sha256(previous))] : []),
+    c.env.DB.prepare(
+      `INSERT INTO sessions (id_hash, user_id, created_at, expires_at, last_seen_at, user_agent, method) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(await sha256(token), userId, now, now + ABSOLUTE_TTL, now, (c.req.header("user-agent") ?? "").slice(0, 300), method),
+  ]);
   setCookie(c, SESSION_COOKIE, token, {
     path: "/",
     secure: true,

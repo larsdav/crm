@@ -23,7 +23,7 @@ async function signInEmail(c: Ctx, email: string, now: number): Promise<void> {
   const user = await c.env.DB.prepare(`SELECT id FROM users WHERE email = ?`).bind(email).first<{ id: string }>();
   if (!user) throw new AppError("unavailable", "Could not sign in. Please try again.");
   await c.env.DB.prepare(`UPDATE users SET last_login_at = ? WHERE id = ?`).bind(now, user.id).run();
-  await createSession(c, user.id);
+  await createSession(c, user.id, "email");
 }
 
 export const auth = new Hono<AppEnv>();

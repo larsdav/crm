@@ -147,7 +147,7 @@ authMethods.post("/auth/passkeys/login/verify", async (c) => {
   ]);
   const owner = await c.env.DB.prepare(`SELECT email FROM users WHERE id = ?`).bind(pk.user_id).first<{ email: string }>();
   if (owner) await assertSsoNotRequired(c.env, owner.email);
-  await createSession(c, pk.user_id);
+  await createSession(c, pk.user_id, "passkey");
   return c.json({ ok: true });
 });
 
@@ -282,7 +282,7 @@ authMethods.get("/auth/oauth/:provider/callback", async (c) => {
 
     if ((await connectionForEmail(c.env, email))?.enforce) return fail("sso_required");
     const userId = await findOrCreateUser(c.env, provider, String(claims.sub), email, typeof claims.name === "string" ? claims.name : null);
-    await createSession(c, userId);
+    await createSession(c, userId, provider === "microsoft" ? "microsoft" : "google");
     // Re-check on the way out too: rows written before this check existed are not trusted.
     return c.redirect(safeNextPath(row.next, c.env.APP_URL) ?? "/", 302);
   } catch (err) {

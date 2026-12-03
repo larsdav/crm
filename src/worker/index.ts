@@ -29,6 +29,8 @@ export default {
       // One message per workspace: each gets its own invocation and retries, so the hourly work
       // keeps up as customers are added instead of timing out partway through the list.
       await enqueueHourly(env, now);
+      // Every start of an SSO sign-in leaves a row; don't let a day's worth pile up.
+      ctx.waitUntil(env.DB.prepare(`DELETE FROM saml_requests WHERE expires_at < ?`).bind(now).run());
       return;
     }
     ctx.waitUntil(purgeExpired(env, now));

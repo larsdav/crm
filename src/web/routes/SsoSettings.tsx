@@ -25,7 +25,9 @@ interface SsoConnection {
  * (3) prove the domain with a TXT record, (4) sign in once with SSO, (5) optionally require it.
  */
 export function SsoCard() {
-  const { wid } = useWorkspace();
+  const { wid, role } = useWorkspace();
+  // Only the owner changes SSO (whoever controls the IdP can sign in as anyone at the domain).
+  const isOwner = role === "owner";
   const qc = useQueryClient();
   const toast = useToast();
   const confirm = useConfirm();
@@ -62,8 +64,11 @@ export function SsoCard() {
     onError,
   });
   const enforce = useMutation({
-    mutationFn: (on: boolean) => api<{ connection: SsoConnection }>(`/w/${wid}/sso`, { method: "PATCH", body: { enforce: on } }),
-    onSuccess: done,
+    mutationFn: (on: boolean) => api<{ connection: SsoConnection; signed_out: number }>(`/w/${wid}/sso`, { method: "PATCH", body: { enforce: on } }),
+    onSuccess: (d) => {
+      done(d);
+      if (d.signed_out) toast({ message: `${d.signed_out} session${d.signed_out === 1 ? "" : "s"} not signed in with SSO ${d.signed_out === 1 ? "was" : "were"} signed out`, tone: "info" });
+    },
     onError,
   });
   const remove = useMutation({
@@ -96,7 +101,9 @@ export function SsoCard() {
       </p>
       {q.error ? (
         <QueryError error={q.error} retry={() => q.refetch()} title="Couldn't load single sign-on" />
-      ) : q.isLoading ? null : !conn || editing ? (
+      ) : q.isLoading ? null : !isOwner && !conn ? (
+        <p className="text-sm text-muted">Not set up. Only the workspace owner can set up single sign-on.</p>
+      ) : !conn || editing ? (
         <form onSubmit={submit} className="space-y-3">
           <Field label="Email domain" hint="People with addresses at this domain sign in with SSO">
             {(p) => <Input {...p} required placeholder="acme.com" value={form.domain} onChange={set("domain")} />}
@@ -138,6 +145,7 @@ export function SsoCard() {
             {copyRow("ACS URL", conn.acs_url)}
             {copyRow("Metadata", conn.metadata_url)}
             <p className="text-xs text-muted">Name ID format: email address. Assign the people who should have access.</p>
+            {isOwner && <p className="text-xs text-muted">Changing the domain or IdP details later needs a new DNS record, so nobody can quietly repoint sign-in.</p>}
           </section>
           <section className="space-y-1.5">
             <h3 className="font-medium">2. Prove you own {conn.domain}: add this DNS record</h3>
@@ -145,10 +153,12 @@ export function SsoCard() {
             {copyRow("TXT value", conn.dns.value)}
             {conn.verified ? (
               <p className="text-success">✓ Verified</p>
-            ) : (
+            ) : isOwner ? (
               <Button size="sm" loading={verify.isPending} onClick={() => verify.mutate()}>
                 Check DNS record
               </Button>
+            ) : (
+              <p className="text-muted">Not verified yet.</p>
             )}
           </section>
           <section className="space-y-1.5">
@@ -161,12 +171,16 @@ export function SsoCard() {
                 type="checkbox"
                 className="size-4 accent-[var(--color-accent)]"
                 checked={conn.enforce}
-                disabled={enforce.isPending || (!conn.enforce && (!conn.verified || !conn.last_success_at))}
+                disabled={!isOwner || enforce.isPending || (!conn.enforce && (!conn.verified || !conn.last_success_at))}
                 onChange={(e) => enforce.mutate(e.target.checked)}
               />
-              Require SSO for everyone at {conn.domain} (email links, passkeys and Google/Microsoft sign-in stop working for them)
+              Require SSO for everyone at {conn.domain} (email links, passkeys and Google/Microsoft sign-in stop working for them, and
+              their other sessions are signed out)
             </label>
           </section>
+          {!isOwner ? (
+            <p className="text-xs text-muted">Only the workspace owner can change single sign-on.</p>
+          ) : (
           <div className="flex gap-2">
             <Button size="sm" onClick={() => setEditing(true)}>
               Edit settings
@@ -182,6 +196,7 @@ export function SsoCard() {
               Turn off SSO
             </Button>
           </div>
+          )}
         </div>
       )}
     </Card>
