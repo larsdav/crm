@@ -9,7 +9,11 @@ import { router } from "./router";
 import { registerOfflineMutations } from "./lib/offlineMutations";
 import { applyTheme } from "./lib/theme";
 import { clearOfflineData, PERSIST_MAX_AGE, persister, registerServiceWorker, shouldPersist } from "./lib/offline";
+import { AppErrorBoundary } from "./components/AppErrorBoundary";
+import { installErrorReporting } from "./lib/errorReporting";
 import "./styles.css";
+
+installErrorReporting();
 
 const isPublicPath = (p: string) =>
   p === "/" ||
@@ -53,6 +57,7 @@ applyTheme();
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
+    <AppErrorBoundary>
     <PersistQueryClientProvider
       client={queryClient}
       persistOptions={{ persister, maxAge: PERSIST_MAX_AGE, buster: __BUILD_ID__, dehydrateOptions: { shouldDehydrateQuery: shouldPersist } }}
@@ -69,6 +74,7 @@ createRoot(document.getElementById("root")!).render(
         </ConfirmProvider>
       </ToastProvider>
     </PersistQueryClientProvider>
+    </AppErrorBoundary>
   </StrictMode>,
 );
 

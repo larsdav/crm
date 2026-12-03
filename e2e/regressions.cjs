@@ -1556,6 +1556,125 @@ function assert(cond, message) {
     assert((await value.inputValue()) === "10,000.00", `filter shows ${await value.inputValue()}`);
   });
 
+  // ---- 11. Pre-launch audit, batch E: page states, 404, titles, error reports
+  await check("404: an unknown address shows a real not-found page and names the tab", async () => {
+    await page.goto(`${BASE}/no-such-page-${Date.now()}`);
+    await page.getByRole("heading", { name: "We couldn't find that page" }).waitFor();
+    assert((await page.title()) === "Page not found · Clearline", `title is "${await page.title()}"`);
+    await page.getByRole("link", { name: "Go to Clearline" }).waitFor();
+  });
+
+  await check("no access: a workspace you're not in explains itself and links to yours", async () => {
+    await page.goto(`${BASE}/w/01J00000000000000000000SG1/people`);
+    const panel = page.getByTestId("no-access");
+    await panel.waitFor();
+    assert(/don't have access/.test(await panel.innerText()), "no explanation");
+    await panel.getByRole("link", { name: /^Open / }).first().click();
+    await page.waitForURL(new RegExp(`/w/${wid}`));
+  });
+
+  await check("titles: each page names the browser tab, records by their name", async () => {
+    for (const [path, title] of [["/people", "People"], ["/deals", "Deals"], ["/tasks", "Tasks"], ["/settings?section=account", "Settings"]]) {
+      await go(path);
+      await page.waitForFunction((t) => document.title === t, `${title} · Clearline`, { timeout: 5000 }).catch(() => {});
+      assert((await page.title()) === `${title} · Clearline`, `${path}: title is "${await page.title()}"`);
+    }
+    const person = await apiCall("POST", "/people", { first_name: "Tabby", last_name: "Titled" });
+    await go(`/people/${person.id}`);
+    await page.waitForFunction(() => document.title.startsWith("Tabby Titled"), null, { timeout: 5000 });
+    // Leaving the record puts the list's title back.
+    await go("/people");
+    await page.waitForFunction(() => document.title === "People · Clearline", null, { timeout: 5000 });
+  });
+
+  await check("public links: a failed load offers a retry; only a dead link says unavailable", async () => {
+    await page.route("**/api/public/quotes/**", (r) => r.fulfill({ status: 503, contentType: "application/json", body: '{"detail":"Down"}' }));
+    await page.goto(`${BASE}/q/${wid}/not-a-real-token-1234567890`);
+    const alert = page.locator('[data-reason="offline"]');
+    await alert.waitFor({ timeout: 15000 });
+    assert(!/unavailable/i.test(await alert.innerText()), "an outage is shown as a dead link");
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await alert.getByRole("button", { name: "Try again" }).click();
+    await page.locator('[data-reason="gone"]').waitFor({ timeout: 10000 });
+    await page.getByRole("heading", { name: "Quote unavailable" }).waitFor();
+  });
+
+  await check("errors: an uncaught error in the browser is reported to the server", async () => {
+    await go("/");
+    const sent = page.waitForRequest((r) => r.url().endsWith("/api/client-errors") && r.method() === "POST", { timeout: 5000 });
+    await page.evaluate(() => setTimeout(() => { throw new Error("e2e-probe uncaught"); }, 0));
+    const req = await sent;
+    const body = JSON.parse(req.postData());
+    assert(body.kind === "error" && /e2e-probe/.test(body.message) && body.url.startsWith(`/w/${wid}`), `report was ${req.postData()}`);
+    const res = await req.response();
+    assert(res && res.status() === 204, `server answered ${res && res.status()}`);
+    // This check threw on purpose: don't count it as the page's own error.
+    pageErrors.splice(pageErrors.findIndex((m) => /e2e-probe/.test(m)), 1);
+  });
+
+  await check("bell: a failed notifications load says so and can retry", async () => {
+    await fail("**/api/w/*/notifications");
+    await go("/");
+    await page.getByRole("button", { name: /^Notifications/ }).first().click();
+    const panel = page.getByRole("alert").filter({ hasText: /Couldn.t load notifications/ }).first();
+    await panel.waitFor({ timeout: 15000 });
+    assert(!/all caught up/.test(await page.locator("body").innerText()), "a failed load says 'all caught up'");
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await panel.getByRole("button", { name: "Try again" }).click();
+    await page.getByText(/all caught up|Mark all read/).first().waitFor();
+    await page.keyboard.press("Escape");
+  });
+
+  await check("settings: booking links show a loading state, not 'No booking links yet'", async () => {
+    await delayApi(2500, "**/api/w/*/booking-links");
+    await page.goto(W("/settings?section=account"));
+    const c = card("Meeting booking links");
+    await c.waitFor();
+    assert(!/No booking links yet/.test(await c.innerText()), "says there are none while loading");
+  });
+
+  await check("forms: a rejected booking link shows the problem under the field", async () => {
+    await page.route("**/api/w/*/booking-links", (r) =>
+      r.request().method() === "POST"
+        ? r.fulfill({ status: 422, contentType: "application/json", body: JSON.stringify({ detail: "Invalid", errors: [{ path: "title", message: "Title is too long" }, { path: "timezone", message: "Unknown time zone" }] }) })
+        : r.continue(),
+    );
+    await settings("account");
+    await card("Meeting booking links").getByRole("button", { name: "New booking link" }).click();
+    const dialog = page.getByRole("dialog");
+    const title = dialog.getByLabel("Meeting title");
+    await title.fill("Intro call");
+    await dialog.getByRole("button", { name: "Create link" }).click();
+    await dialog.getByText("Title is too long").waitFor();
+    assert(/Title is too long/.test(await describedText(title)), "the error isn't tied to the field");
+    await dialog.getByRole("alert").filter({ hasText: "Unknown time zone" }).waitFor();
+    await page.keyboard.press("Escape");
+  });
+
+  await check("playbooks: a failed load shows an error and no Save (that would wipe them)", async () => {
+    await fail("**/api/w/*/stage-playbooks");
+    await page.goto(W("/settings?section=customise"));
+    await errorPanel("Couldn't load stage playbooks").first().waitFor({ timeout: 15000 });
+    assert((await page.getByRole("button", { name: "Save playbook" }).count()) === 0, "Save is offered without the saved playbooks");
+  });
+
+  await check("reports: a failed run offers Try again", async () => {
+    await fail("**/api/w/*/reports/run");
+    await page.goto(W("/reports"));
+    const panel = errorPanel("Couldn't run this report").first();
+    await panel.waitFor({ timeout: 15000 });
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await panel.getByRole("button", { name: "Try again" }).click();
+    await panel.waitFor({ state: "detached" });
+  });
+
+  await check("deals: a board with nothing to show says why", async () => {
+    await go("/deals?view=board&q=zzz-nothing-matches-this");
+    const empty = page.getByTestId("board-empty");
+    await empty.waitFor({ timeout: 10000 });
+    assert(/No deals match/.test(await empty.innerText()), `says "${await empty.innerText()}"`);
+  });
+
   // ---------------------------------------------------------------- summary
   const failed = results.filter((r) => !r.ok);
   console.log(`\n${results.length - failed.length}/${results.length} regression checks passed`);

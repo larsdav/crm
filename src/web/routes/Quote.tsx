@@ -1,4 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { errorText } from "../lib/formErrors";
+import { useDocumentTitle } from "../lib/title";
 import { invalidateRecords, useCan } from "../lib/hooks";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { type FormEvent, useEffect, useMemo, useState } from "react";
@@ -20,6 +22,18 @@ export interface Product {
   currency: string;
   active: number;
 }
+/** Names for the server's error paths, so a failed save says which part of the quote is wrong. */
+const QUOTE_LABELS: Record<string, string> = {
+  title: "Title",
+  valid_until: "Valid until",
+  discount_bp: "Discount",
+  tax_bp: "Tax",
+  tax_label: "Tax label",
+  notes: "Notes",
+  terms: "Terms",
+  lines: "Line items",
+};
+
 interface Line {
   product_id: string | null;
   name: string;
@@ -124,6 +138,7 @@ export function QuotePage() {
   const navigate = useNavigate();
   const key = ["w", wid, "quote", qid];
   const q = useQuery({ queryKey: key, queryFn: () => api<QuoteFull>(`/w/${wid}/quotes/${qid}`) });
+  useDocumentTitle(q.data ? `Q-${q.data.number}` : null);
   const revisions = useQuery({
     queryKey: ["w", wid, "quote-revisions", qid],
     queryFn: () =>
@@ -181,7 +196,7 @@ export function QuotePage() {
     },
     onError: (e) => {
       if (e instanceof ApiError && e.status === 409) qc.invalidateQueries({ queryKey: key });
-      toast({ message: e instanceof ApiError && e.errors?.length ? e.errors[0].message : e.message, tone: "error" });
+      toast({ message: errorText(e, QUOTE_LABELS), tone: "error" });
     },
   });
   const status = useMutation({
@@ -464,6 +479,9 @@ export function QuotePage() {
               </div>
             )}
           </Card>
+          {revisions.error && !revisions.data && (
+            <QueryError error={revisions.error} retry={() => revisions.refetch()} title="Couldn't load revisions" />
+          )}
           {(revisions.data?.length ?? 0) > 1 && (
             <Card title="Revisions">
               <ul className="divide-y divide-border text-xs">

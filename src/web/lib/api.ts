@@ -1,13 +1,7 @@
 /** Thin fetch wrapper: JSON in/out, problem+json errors as ApiError. */
-export class ApiError extends Error {
-  constructor(
-    public status: number,
-    message: string,
-    public errors?: { path: string; message: string }[],
-  ) {
-    super(message);
-  }
-}
+import { ApiError } from "../../shared/apiError";
+
+export { ApiError };
 
 /** The server wants a fresh sign-in before this change (adding a passkey, deleting the account). */
 export function needsReauth(e: unknown): boolean {

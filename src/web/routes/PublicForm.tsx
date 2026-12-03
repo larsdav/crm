@@ -1,4 +1,5 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
+import { PublicUnavailable, publicRetry } from "../components/PublicUnavailable";
 import { useParams } from "@tanstack/react-router";
 import { type FormEvent, useEffect, useRef, useState } from "react";
 import type { LeadFormField } from "../../shared/extras";
@@ -70,7 +71,7 @@ export function PublicFormPage() {
   const q = useQuery({
     queryKey: ["public-form", wid, token],
     queryFn: () => api<PublicFormData>(`/public/forms/${wid}/${token}`),
-    retry: false,
+    retry: publicRetry,
   });
 
   const submit = useMutation({
@@ -92,16 +93,7 @@ export function PublicFormPage() {
   }
 
   if (q.error || !q.data) {
-    return (
-      <main className="flex min-h-full items-center justify-center bg-surface p-6">
-        <div className="max-w-md rounded-xl border border-border bg-bg p-6 text-center shadow-sm">
-          <h1 className="text-lg font-semibold">Form unavailable</h1>
-          <p className="mt-2 text-sm text-muted">
-            {q.error instanceof ApiError ? q.error.message : "This form is no longer accepting responses."}
-          </p>
-        </div>
-      </main>
-    );
+    return <PublicUnavailable error={q.error} what="Form" goneText="This form is no longer accepting responses." onRetry={() => q.refetch()} />;
   }
 
   const { workspace_name, form, turnstile_site_key } = q.data;

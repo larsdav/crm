@@ -20,6 +20,8 @@ import {
 import { RouteError } from "./components/RouteError";
 import { validateListSearch } from "./lib/listState";
 import { AppLauncher, Home } from "./routes/Home";
+import { NotFound } from "./components/NotFound";
+import { setRouteTitle } from "./lib/title";
 
 const root = createRootRouteWithContext<{ queryClient: QueryClient }>()({ component: Outlet });
 
@@ -39,31 +41,37 @@ const home = createRoute({
 });
 const appLauncher = createRoute({ getParentRoute: () => root, path: "/app", component: AppLauncher });
 const publicQuote = createRoute({
+  staticData: { title: "Quote" },
   getParentRoute: () => root,
   path: "/q/$wid/$token",
   component: lazyRouteComponent(() => import("./routes/PublicQuote"), "PublicQuotePage"),
 });
 const publicForm = createRoute({
+  staticData: { title: "Form" },
   getParentRoute: () => root,
   path: "/f/$wid/$token",
   component: lazyRouteComponent(() => import("./routes/PublicForm"), "PublicFormPage"),
 });
 const publicBooking = createRoute({
+  staticData: { title: "Book a time" },
   getParentRoute: () => root,
   path: "/book/$wid/$token",
   component: lazyRouteComponent(() => import("./routes/PublicBooking"), "PublicBookingPage"),
 });
 const legalDoc = createRoute({
+  staticData: { title: "Legal" },
   getParentRoute: () => root,
   path: "/legal/$doc",
   component: lazyRouteComponent(() => import("./routes/Legal"), "LegalPage"),
 });
 const privacyAlias = createRoute({
+  staticData: { title: "Privacy policy" },
   getParentRoute: () => root,
   path: "/privacy",
   component: () => <PrivacyAlias />,
 });
 const termsAlias = createRoute({
+  staticData: { title: "Terms of service" },
   getParentRoute: () => root,
   path: "/terms",
   component: () => <TermsAlias />,
@@ -77,6 +85,7 @@ function TermsAlias() {
 }
 // Sign-in pages (and the passkey library they use) load on demand: signed-in users never need them.
 const login = createRoute({
+  staticData: { title: "Sign in" },
   getParentRoute: () => root,
   path: "/login",
   validateSearch: (s: Record<string, unknown>): { next?: string; error?: string } => ({
@@ -86,19 +95,21 @@ const login = createRoute({
   }),
   component: lazyRouteComponent(() => import("./routes/Auth"), "LoginPage"),
 });
-const verify = createRoute({ getParentRoute: () => root, path: "/auth/verify", component: lazyRouteComponent(() => import("./routes/Auth"), "VerifyPage") });
-const invite = createRoute({ getParentRoute: () => root, path: "/invite", component: lazyRouteComponent(() => import("./routes/Auth"), "InvitePage") });
-const onboarding = createRoute({ getParentRoute: () => root, path: "/onboarding", component: lazyRouteComponent(() => import("./routes/Auth"), "OnboardingPage") });
+const verify = createRoute({ staticData: { title: "Signing in" }, getParentRoute: () => root, path: "/auth/verify", component: lazyRouteComponent(() => import("./routes/Auth"), "VerifyPage") });
+const invite = createRoute({ staticData: { title: "Join workspace" }, getParentRoute: () => root, path: "/invite", component: lazyRouteComponent(() => import("./routes/Auth"), "InvitePage") });
+const onboarding = createRoute({ staticData: { title: "Create a workspace" }, getParentRoute: () => root, path: "/onboarding", component: lazyRouteComponent(() => import("./routes/Auth"), "OnboardingPage") });
 
 export const wsRoute = createRoute({ getParentRoute: () => root, path: "/w/$wid", component: Shell });
 
 // Route-level code splitting keeps the initial bundle small.
 const today = createRoute({
+  staticData: { title: "Today" },
   getParentRoute: () => wsRoute,
   path: "/",
   loader: ({ context: { queryClient }, params: { wid } }) => warm(() => queryClient.ensureQueryData(todayQuery(wid))),
   component: lazyRouteComponent(() => import("./routes/Today"), "Today") });
 const people = createRoute({
+  staticData: { title: "People" },
   getParentRoute: () => wsRoute,
   path: "/people",
   validateSearch: validateListSearch,
@@ -110,6 +121,7 @@ const people = createRoute({
   component: lazyRouteComponent(() => import("./routes/ListPage"), "PeoplePage"),
 });
 const companies = createRoute({
+  staticData: { title: "Companies" },
   getParentRoute: () => wsRoute,
   path: "/companies",
   validateSearch: validateListSearch,
@@ -120,6 +132,7 @@ const companies = createRoute({
   component: lazyRouteComponent(() => import("./routes/ListPage"), "CompaniesPage"),
 });
 const deals = createRoute({
+  staticData: { title: "Deals" },
   getParentRoute: () => wsRoute,
   path: "/deals",
   validateSearch: (s: Record<string, unknown>) => ({
@@ -140,6 +153,7 @@ const deals = createRoute({
   component: lazyRouteComponent(() => import("./routes/Deals"), "DealsPage"),
 });
 const tasks = createRoute({
+  staticData: { title: "Tasks" },
   getParentRoute: () => wsRoute,
   path: "/tasks",
   validateSearch: (s: Record<string, unknown>): { status?: "open" | "done"; owner?: string; task?: string } => ({
@@ -156,11 +170,13 @@ const tasks = createRoute({
   component: lazyRouteComponent(() => import("./routes/Tasks"), "TasksPage"),
 });
 const dashboard = createRoute({
+  staticData: { title: "Dashboard" },
   getParentRoute: () => wsRoute,
   path: "/dashboard",
   component: lazyRouteComponent(() => import("./routes/Dashboard"), "DashboardPage"),
 });
 const reports = createRoute({
+  staticData: { title: "Reports" },
   getParentRoute: () => wsRoute,
   path: "/reports",
   validateSearch: (s: Record<string, unknown>): { report?: string } => ({
@@ -169,6 +185,7 @@ const reports = createRoute({
   component: lazyRouteComponent(() => import("./routes/Reports"), "ReportsPage"),
 });
 const settings = createRoute({
+  staticData: { title: "Settings" },
   getParentRoute: () => wsRoute,
   path: "/settings",
   // Which section is open; the page falls back to the first one the user can see.
@@ -178,6 +195,7 @@ const settings = createRoute({
   component: lazyRouteComponent(() => import("./routes/Settings"), "SettingsPage"),
 });
 const objectList = createRoute({
+  staticData: { title: "Records" },
   getParentRoute: () => wsRoute,
   path: "/o/$oid",
   loader: ({ context: { queryClient }, params: { wid, oid } }) => {
@@ -188,16 +206,19 @@ const objectList = createRoute({
   component: lazyRouteComponent(() => import("./routes/ObjectPage"), "ObjectListPage"),
 });
 const findCompanies = createRoute({
+  staticData: { title: "Find companies" },
   getParentRoute: () => wsRoute,
   path: "/find",
   component: lazyRouteComponent(() => import("./routes/FindCompanies"), "FindCompaniesPage"),
 });
 const quote = createRoute({
+  staticData: { title: "Quote" },
   getParentRoute: () => wsRoute,
   path: "/quotes/$qid",
   component: lazyRouteComponent(() => import("./routes/Quote"), "QuotePage"),
 });
 const record = createRoute({
+  staticData: { title: "Record" },
   getParentRoute: () => wsRoute,
   path: "/$type/$id",
   loader: ({ context: { queryClient }, params: { wid, type, id } }) => {
@@ -232,13 +253,24 @@ export const router = createRouter({
   context: { queryClient: undefined! },
   defaultPreload: "intent",
   defaultErrorComponent: RouteError,
+  defaultNotFoundComponent: NotFound,
   defaultPendingComponent: FullPageSpinner,
   defaultPendingMs: 250,
   defaultPendingMinMs: 300,
 });
 
+// Each page names the tab after itself; pages with a record (a person, a quote) refine it once loaded.
+router.subscribe("onResolved", () => {
+  const matches = router.state.matches;
+  setRouteTitle([...matches].reverse().find((m) => m.staticData?.title)?.staticData.title);
+});
+
 declare module "@tanstack/react-router" {
   interface Register {
     router: typeof router;
+  }
+  interface StaticDataRouteOption {
+    /** The browser tab's title on this page (before " · Clearline"). */
+    title?: string;
   }
 }

@@ -1,10 +1,11 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
+import { PublicUnavailable, publicRetry } from "../components/PublicUnavailable";
 import { useParams } from "@tanstack/react-router";
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { PoweredByLegalFooter } from "../components/LegalFooter";
 import { Button, Card, cx, Field, Input, Spinner, Textarea } from "../components/ui";
 import { slotStarts } from "../../shared/booking";
-import { api } from "../lib/api";
+import { api, ApiError } from "../lib/api";
 
 const TURNSTILE_SRC = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
 
@@ -92,7 +93,7 @@ export function PublicBookingPage() {
   const q = useQuery({
     queryKey: ["public-book", wid, token],
     queryFn: () => api<PublicBookingData>(`/public/book/${wid}/${token}`),
-    retry: false,
+    retry: publicRetry,
   });
 
   const days = useMemo(() => (q.data ? buildAvailableDays(q.data.link, q.data.busy) : []), [q.data]);
@@ -148,14 +149,7 @@ export function PublicBookingPage() {
   }
 
   if (q.error || !q.data) {
-    return (
-      <div className="flex min-h-screen items-center justify-center bg-surface p-6">
-        <Card className="w-full max-w-md text-center">
-          <h1 className="text-lg font-semibold">Booking link unavailable</h1>
-          <p className="mt-2 text-sm text-muted">This scheduling link may have been disabled or removed.</p>
-        </Card>
-      </div>
-    );
+    return <PublicUnavailable error={q.error} what="Booking link" goneText="This scheduling link may have been disabled or removed." onRetry={() => q.refetch()} />;
   }
 
   const { workspace_name, host_name, link, turnstile_site_key } = q.data;
@@ -287,7 +281,7 @@ export function PublicBookingPage() {
                   {(p) => <Textarea {...p} rows={3} maxLength={1000} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Topics, goals, or questions…" />}
                 </Field>
                 {turnstile_site_key && <TurnstileBox siteKey={turnstile_site_key} onToken={handleTurnstile} />}
-                {submit.error && <p className="text-xs text-danger">{submit.error.message}</p>}
+                {submit.error && <p className="text-xs text-danger">{submit.error instanceof ApiError ? submit.error.message : "Couldn't reach the server. Check your connection and try again."}</p>}
                 <Button
                   type="submit"
                   variant="primary"

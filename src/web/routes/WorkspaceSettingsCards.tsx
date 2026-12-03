@@ -1,9 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { type FieldErrors, fieldErrors } from "../lib/formErrors";
 import { type FormEvent, useEffect, useState } from "react";
 import { CHAT_ALERT_EVENTS, type ChatAlertEvent, TAG_COLORS, type TagColor } from "../../shared/extras";
 import { useWorkspace } from "../components/Shell";
 import { TagBadge, tagDotClass, useTags } from "../components/TagBadge";
-import { Badge, Button, Card, cx, Dialog, Field, Input, QueryError, Select, useConfirm, useCopy, useToast } from "../components/ui";
+import { Badge, Button, Card, cx, Dialog, Field, Input, QueryError, Select, SkeletonList, useConfirm, useCopy, useToast } from "../components/ui";
 import { api, type Pipeline } from "../lib/api";
 import { invalidateConfig, usePipelines } from "../lib/hooks";
 
@@ -347,7 +348,11 @@ export function TagsManagerCard() {
           Add tag
         </Button>
       </form>
-      {!tags.data?.length ? (
+      {tags.isPending ? (
+        <SkeletonList rows={1} />
+      ) : tags.error && !tags.data ? (
+        <QueryError error={tags.error} retry={() => tags.refetch()} title="Couldn't load tags" />
+      ) : !tags.data?.length ? (
         <p className="text-sm text-muted">No tags yet.</p>
       ) : (
         <div className="flex flex-wrap gap-2">
@@ -381,6 +386,7 @@ interface BookingLink {
 }
 
 const DAY_LABELS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const BOOKING_FIELDS = ["title", "description", "duration_min", "location", "start_hour", "end_hour"] as const;
 
 export function BookingLinksCard() {
   const { wid, canEdit } = useWorkspace();
@@ -401,6 +407,7 @@ export function BookingLinksCard() {
   const [location, setLocation] = useState("Video call");
   const [createDeal, setCreateDeal] = useState(false);
   const [createdUrl, setCreatedUrl] = useState<string | null>(null);
+  const [errs, setErrs] = useState<FieldErrors>({});
 
   const create = useMutation({
     mutationFn: () =>
@@ -422,9 +429,10 @@ export function BookingLinksCard() {
       qc.invalidateQueries({ queryKey: key });
       setCreatedUrl(r.url);
       setOpen(false);
+      setErrs({});
       toast({ message: "Booking link created", tone: "info" });
     },
-    onError: (e) => toast({ message: e.message, tone: "error" }),
+    onError: (e) => setErrs(fieldErrors(e, BOOKING_FIELDS, { days_of_week: "Available days", timezone: "Time zone", create_deal: "Create deal" })),
   });
 
   const toggle = useMutation({
@@ -462,8 +470,10 @@ export function BookingLinksCard() {
           </div>
         </div>
       )}
-      {q.error ? (
-        <QueryError error={q.error} retry={() => q.refetch()} />
+      {q.isPending ? (
+        <SkeletonList rows={2} />
+      ) : q.error && !q.data ? (
+        <QueryError error={q.error} retry={() => q.refetch()} title="Couldn't load booking links" />
       ) : !q.data?.length ? (
         <p className="text-sm text-muted">No booking links yet.</p>
       ) : (
@@ -510,14 +520,14 @@ export function BookingLinksCard() {
             if (title.trim() && endHour > startHour && !create.isPending) create.mutate();
           }}
         >
-          <Field label="Meeting title">
+          <Field label="Meeting title" error={errs.title}>
             {(p) => <Input {...p} required maxLength={100} value={title} onChange={(e) => setTitle(e.target.value)} />}
           </Field>
-          <Field label="Description (optional)">
+          <Field label="Description (optional)" error={errs.description}>
             {(p) => <Input {...p} maxLength={400} value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Quick walkthrough of your workflow" />}
           </Field>
           <div className="grid grid-cols-2 gap-3">
-            <Field label="Duration (minutes)">
+            <Field label="Duration (minutes)" error={errs.duration_min}>
               {(p) => (
                 <Select {...p} value={String(duration)} onChange={(e) => setDuration(Number(e.target.value))}>
                   <option value="15">15 min</option>
@@ -527,7 +537,7 @@ export function BookingLinksCard() {
                 </Select>
               )}
             </Field>
-            <Field label="Location or call link">
+            <Field label="Location or call link" error={errs.location}>
               {(p) => <Input {...p} maxLength={160} value={location} onChange={(e) => setLocation(e.target.value)} placeholder="Zoom / Google Meet / Phone" />}
             </Field>
           </div>
@@ -550,10 +560,10 @@ export function BookingLinksCard() {
             </div>
           </div>
           <div className="grid grid-cols-2 gap-3">
-            <Field label="Start hour (UTC, 0–23)">
+            <Field label="Start hour (UTC, 0–23)" error={errs.start_hour}>
               {(p) => <Input {...p} type="number" min={0} max={22} value={startHour} onChange={(e) => setStartHour(Number(e.target.value) || 0)} />}
             </Field>
-            <Field label="End hour (UTC, 1–24)">
+            <Field label="End hour (UTC, 1–24)" error={errs.end_hour}>
               {(p) => <Input {...p} type="number" min={1} max={24} value={endHour} onChange={(e) => setEndHour(Number(e.target.value) || 17)} />}
             </Field>
           </div>
@@ -561,6 +571,11 @@ export function BookingLinksCard() {
             <input type="checkbox" checked={createDeal} onChange={(e) => setCreateDeal(e.target.checked)} />
             Also create a new deal automatically when booked
           </label>
+          {errs._ && (
+            <p role="alert" className="text-sm text-danger">
+              {errs._}
+            </p>
+          )}
           <div className="flex justify-end gap-2 pt-2">
             <Button type="button" onClick={() => setOpen(false)}>
               Cancel
@@ -608,18 +623,20 @@ export function ChatAlertsCard() {
   const [url, setUrl] = useState("");
   const [events, setEvents] = useState<ChatAlertEvent[]>(["deal_won", "quote_accepted"]);
 
+  const [alertErrs, setAlertErrs] = useState<FieldErrors>({});
   const create = useMutation({
     mutationFn: () =>
       api(`/w/${wid}/chat-alerts`, {
         body: { name: name.trim(), provider, url: url.trim(), events, enabled: true },
       }),
     onSuccess: () => {
+      setAlertErrs({});
       qc.invalidateQueries({ queryKey: key });
       setUrl("");
       setOpen(false);
       toast({ message: "Alert channel added", tone: "info" });
     },
-    onError: (e) => toast({ message: e.message, tone: "error" }),
+    onError: (e) => setAlertErrs(fieldErrors(e, ["name", "provider", "url"], { events: "Notify on" })),
   });
 
   const testSend = useMutation({
@@ -648,8 +665,10 @@ export function ChatAlertsCard() {
       <p className="mb-3 text-sm text-muted">
         Post instant formatted notifications into Slack or Microsoft Teams when deals close, quotes are accepted, leads submit forms, or meetings are booked.
       </p>
-      {q.error ? (
-        <QueryError error={q.error} retry={() => q.refetch()} />
+      {q.isPending ? (
+        <SkeletonList rows={2} />
+      ) : q.error && !q.data ? (
+        <QueryError error={q.error} retry={() => q.refetch()} title="Couldn't load chat alerts" />
       ) : !q.data?.length ? (
         <p className="text-sm text-muted">No chat alert channels connected yet.</p>
       ) : (
@@ -698,10 +717,10 @@ export function ChatAlertsCard() {
           }}
         >
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <Field label="Channel label">
+            <Field label="Channel label" error={alertErrs.name}>
               {(p) => <Input {...p} required maxLength={80} value={name} onChange={(e) => setName(e.target.value)} placeholder="#sales-wins" />}
             </Field>
-            <Field label="Provider">
+            <Field label="Provider" error={alertErrs.provider}>
               {(p) => (
                 <Select {...p} value={provider} onChange={(e) => setProvider(e.target.value as "slack" | "teams")}>
                   <option value="slack">Slack Incoming Webhook</option>
@@ -710,7 +729,7 @@ export function ChatAlertsCard() {
               )}
             </Field>
           </div>
-          <Field label="Incoming webhook URL (HTTPS)">
+          <Field label="Incoming webhook URL (HTTPS)" error={alertErrs.url}>
             {(p) => <Input {...p} type="url" required value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://hooks.slack.com/services/..." />}
           </Field>
           <div>
@@ -724,6 +743,11 @@ export function ChatAlertsCard() {
               ))}
             </div>
           </div>
+          {alertErrs._ && (
+            <p role="alert" className="text-sm text-danger">
+              {alertErrs._}
+            </p>
+          )}
           <div className="flex justify-end gap-2 pt-2">
             <Button type="button" onClick={() => setOpen(false)}>
               Cancel

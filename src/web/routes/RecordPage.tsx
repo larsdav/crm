@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useDocumentTitle } from "../lib/title";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { useState } from "react";
 import { formatPhone } from "../../shared/directory";
@@ -52,6 +53,7 @@ function RecordPageBody() {
   const recQuery = recordQuery(wid, String(type), id);
   const key = recQuery.queryKey;
   const rec = useQuery({ ...recQuery, enabled: !!type });
+  useDocumentTitle(type && rec.data ? recordTitle(type, rec.data) : null);
   const fields = useFields(wid);
   const members = useMembers(wid);
   const objects = useObjects(wid);

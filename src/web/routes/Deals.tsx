@@ -150,6 +150,19 @@ export function DealsPage() {
       <div className="min-h-0 flex-1">
         {pipelines.error ? (
           <QueryError className="m-4" error={pipelines.error} retry={() => pipelines.refetch()} title="Couldn't load your pipelines" />
+        ) : !pipeline && pipelines.data ? (
+          <div className="p-4">
+            <EmptyState
+              title="No pipeline yet"
+              action={
+                <Link to="/w/$wid/settings" params={{ wid }} search={{ section: "customise" }} className="text-sm font-medium text-accent hover:underline">
+                  Set up a pipeline in Settings →
+                </Link>
+              }
+            >
+              Deals move through the stages of a pipeline. An admin can add one in Settings.
+            </EmptyState>
+          </div>
         ) : !pipeline ? (
           search.view === "board" ? <BoardSkeleton /> : <Skeleton className="m-4 h-64" />
         ) : search.view === "board" ? (
@@ -456,6 +469,15 @@ function Board({
           <p role="status" className="border-b border-border bg-surface px-4 py-2 text-xs text-muted">
             Showing the {BOARD_LIMIT} most recently updated deals; this pipeline has more ({BOARD_LIMIT}+). Counts and totals below cover only the deals
             shown. Filter, or use the Table view to see every deal.
+          </p>
+        )}
+        {deals.data && deals.data.items.length === 0 && (
+          <p role="status" data-testid="board-empty" className="border-b border-border bg-surface px-4 py-2 text-sm text-muted">
+            {q || ownerId || tagId || staleOnly
+              ? "No deals match these filters."
+              : canEdit
+                ? "No deals in this pipeline yet. Use New deal to add your first one, then drag it between stages as it progresses."
+                : "No deals in this pipeline yet."}
           </p>
         )}
         {deals.error && (

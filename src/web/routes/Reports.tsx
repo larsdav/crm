@@ -235,9 +235,11 @@ export function ReportsPage() {
           {catalogQ.error ? (
             <p className="text-sm text-muted">Report settings didn't load, so there's nothing to run yet.</p>
           ) : result.error ? (
-            <p role="alert" className="text-sm text-danger">
-              {result.error instanceof ApiError ? result.error.message : "Couldn't run this report"}
-            </p>
+            <QueryError
+              error={result.error instanceof ApiError ? result.error : new Error("Check your connection and try again.")}
+              retry={() => result.refetch()}
+              title="Couldn't run this report"
+            />
           ) : !result.data || waitingForSaved ? (
             // Headline number, then bars: the shape of a result.
             <div aria-hidden data-skeleton className="space-y-4">

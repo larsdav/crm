@@ -1,7 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { type FieldErrors, fieldErrors } from "../../lib/formErrors";
 import { useEffect, useState } from "react";
 import type { ReportSpec } from "../../../shared/report-core";
-import { Badge, Button, Card, Field, Input, QueryError, Select, useConfirm, useToast } from "../ui";
+import { Badge, Button, Card, Field, Input, QueryError, Select, SkeletonList, useConfirm, useToast } from "../ui";
 import { api } from "../../lib/api";
 
 export interface SavedReportSummary {
@@ -63,6 +64,7 @@ export function ScheduledReportsCard({
 
   const refresh = () => qc.invalidateQueries({ queryKey: ["w", wid, "report-schedules"] });
 
+  const [errs, setErrs] = useState<FieldErrors>({});
   const create = useMutation({
     mutationFn: () => {
       const recipients = recipientsRaw
@@ -87,9 +89,10 @@ export function ScheduledReportsCard({
       setAdding(false);
       setSchedName("");
       setRecipientsRaw("");
+      setErrs({});
       toast({ message: "Report schedule created", tone: "info" });
     },
-    onError: (e) => toast({ message: e.message, tone: "error" }),
+    onError: (e) => setErrs(fieldErrors(e, ["report_id", "name", "recipients", "cadence", "day_of_week", "hour_utc"], { timezone: "Time zone" })),
   });
 
   const toggle = useMutation({
@@ -139,7 +142,7 @@ export function ScheduledReportsCard({
           }}
         >
           <div className="grid gap-3 sm:grid-cols-2">
-            <Field label="Saved report">
+            <Field label="Saved report" error={errs.report_id}>
               {(p) => (
                 <Select {...p} value={reportId} onChange={(e) => setReportId(e.target.value)}>
                   {savedReports.map((r) => (
@@ -150,15 +153,15 @@ export function ScheduledReportsCard({
                 </Select>
               )}
             </Field>
-            <Field label="Digest title">
+            <Field label="Digest title" error={errs.name}>
               {(p) => <Input {...p} required value={schedName} onChange={(e) => setSchedName(e.target.value)} placeholder="e.g. Monday Pipeline Brief" />}
             </Field>
           </div>
-          <Field label="Recipients" hint="Comma-separated emails of people in this workspace">
+          <Field label="Recipients" hint="Comma-separated emails of people in this workspace" error={errs.recipients}>
             {(p) => <Input {...p} required value={recipientsRaw} onChange={(e) => setRecipientsRaw(e.target.value)} placeholder="you@company.com, manager@company.com" />}
           </Field>
           <div className="grid gap-3 sm:grid-cols-3">
-            <Field label="Cadence">
+            <Field label="Cadence" error={errs.cadence}>
               {(p) => (
                 <Select {...p} value={cadence} onChange={(e) => setCadence(e.target.value as "daily" | "weekly" | "monthly")}>
                   <option value="daily">Daily</option>
@@ -168,7 +171,7 @@ export function ScheduledReportsCard({
               )}
             </Field>
             {cadence === "weekly" && (
-              <Field label="Day of week">
+              <Field label="Day of week" error={errs.day_of_week}>
                 {(p) => (
                   <Select {...p} value={String(dayOfWeek)} onChange={(e) => setDayOfWeek(Number(e.target.value))}>
                     {WEEKDAYS.map((w, i) => (
@@ -180,7 +183,7 @@ export function ScheduledReportsCard({
                 )}
               </Field>
             )}
-            <Field label="Send at" hint={`Your time zone (${timezone.replace(/_/g, " ")})`}>
+            <Field label="Send at" hint={`Your time zone (${timezone.replace(/_/g, " ")})`} error={errs.hour_utc}>
               {(p) => (
                 <Select {...p} value={String(hourUtc)} onChange={(e) => setHourUtc(Number(e.target.value))}>
                   {Array.from({ length: 24 }, (_, h) => (
@@ -192,6 +195,11 @@ export function ScheduledReportsCard({
               )}
             </Field>
           </div>
+          {errs._ && (
+            <p role="alert" className="text-sm text-danger">
+              {errs._}
+            </p>
+          )}
           <div className="flex justify-end gap-2">
             <Button type="button" size="sm" onClick={() => setAdding(false)}>
               Cancel
@@ -202,7 +210,9 @@ export function ScheduledReportsCard({
           </div>
         </form>
       )}
-      {q.error ? (
+      {q.isPending ? (
+        <SkeletonList rows={2} />
+      ) : q.error && !q.data ? (
         <QueryError error={q.error} retry={() => q.refetch()} title="Couldn't load report schedules" />
       ) : !(q.data?.length ?? 0) ? (
         <p className="text-xs text-muted">

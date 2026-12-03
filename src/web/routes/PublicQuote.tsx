@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { PublicUnavailable, publicRetry } from "../components/PublicUnavailable";
 import { useParams } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
 import { PoweredByLegalFooter } from "../components/LegalFooter";
@@ -64,7 +65,7 @@ export function PublicQuotePage() {
   const q = useQuery({
     queryKey: ["public-quote", wid, token],
     queryFn: () => api<PublicQuoteData>(`/public/quotes/${wid}/${token}`),
-    retry: false,
+    retry: publicRetry,
   });
 
   const decide = useMutation({
@@ -104,16 +105,7 @@ export function PublicQuotePage() {
   }
 
   if (q.error || !q.data) {
-    return (
-      <main className="flex min-h-full items-center justify-center bg-surface p-6">
-        <div className="max-w-md rounded-xl border border-border bg-bg p-6 text-center shadow-sm">
-          <h1 className="text-lg font-semibold">Quote unavailable</h1>
-          <p className="mt-2 text-sm text-muted">
-            {q.error instanceof ApiError ? q.error.message : "This quote link may have expired or been disabled."}
-          </p>
-        </div>
-      </main>
-    );
+    return <PublicUnavailable error={q.error} what="Quote" goneText="This quote link may have expired or been disabled. Ask the sender for a new one." onRetry={() => q.refetch()} />;
   }
 
   const { workspace_name, quote } = q.data;

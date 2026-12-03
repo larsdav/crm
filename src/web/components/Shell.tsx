@@ -10,6 +10,7 @@ import { LegalLinks } from "./LegalFooter";
 import { NotificationsBell } from "./NotificationsBell";
 import type { CreateType } from "./RecordForms";
 import { WorkspaceShortcuts } from "./Shortcuts";
+import { NoWorkspaceAccess } from "./NotFound";
 import { Button, cx, FullPageSpinner, QueryError, useToast } from "./ui";
 
 const DESKTOP = "(min-width: 768px)";
@@ -171,7 +172,7 @@ export function Shell() {
   }
   // The workspace may be missing only from an out-of-date saved copy: wait for the fresh list.
   if ((!ctx || !ws) && me.isFetching) return <FullPageSpinner />;
-  if (!ctx || !ws) return <Navigate to="/" />;
+  if (!ctx || !ws) return <NoWorkspaceAccess workspaces={me.data?.workspaces ?? []} />;
 
   const logout = async () => {
     try {

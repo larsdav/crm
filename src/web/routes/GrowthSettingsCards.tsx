@@ -306,6 +306,16 @@ export function StagePlaybooksCard() {
       </p>
       {pipes.isLoading || playbooks.isLoading ? (
         <SkeletonList rows={2} />
+      ) : (pipes.error && !pipes.data) || (playbooks.error && !playbooks.data) ? (
+        // Without the saved playbooks the editor would start empty, and saving would wipe them.
+        <QueryError
+          error={pipes.error ?? playbooks.error}
+          retry={() => {
+            void pipes.refetch();
+            void playbooks.refetch();
+          }}
+          title="Couldn't load stage playbooks"
+        />
       ) : allStages.length === 0 ? (
         <EmptyState title="No pipeline stages found" />
       ) : (
@@ -379,7 +389,7 @@ export function StagePlaybooksCard() {
           </div>
 
           <div className="flex justify-end">
-            <Button variant="primary" loading={save.isPending} disabled={!stageId} onClick={() => save.mutate()}>
+            <Button variant="primary" loading={save.isPending} disabled={!stageId || !playbooks.data} onClick={() => save.mutate()}>
               Save playbook
             </Button>
           </div>

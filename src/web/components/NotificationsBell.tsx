@@ -3,7 +3,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
 import { api } from "../lib/api";
 import { relative } from "../lib/format";
-import { cx } from "./ui";
+import { cx, useToast } from "./ui";
 
 interface NotificationItem {
   id: string;
@@ -18,6 +18,7 @@ interface NotificationItem {
 export function NotificationsBell({ wid, align = "left" }: { wid: string; align?: "left" | "right" }) {
   const qc = useQueryClient();
   const navigate = useNavigate();
+  const toast = useToast();
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
 
@@ -32,6 +33,7 @@ export function NotificationsBell({ wid, align = "left" }: { wid: string; align?
     mutationFn: (id?: string) =>
       api(id ? `/w/${wid}/notifications/${id}/read` : `/w/${wid}/notifications/read`, { method: "POST" }),
     onSuccess: () => qc.invalidateQueries({ queryKey: key }),
+    onError: (e) => toast({ message: `Couldn't mark as read: ${e.message}`, tone: "error" }),
   });
 
   useEffect(() => {
@@ -102,7 +104,16 @@ export function NotificationsBell({ wid, align = "left" }: { wid: string; align?
             )}
           </div>
           <div className="max-h-96 overflow-y-auto">
-            {!items.length ? (
+            {q.isPending ? (
+              <p className="px-4 py-8 text-center text-xs text-muted">Loading…</p>
+            ) : q.error && !q.data ? (
+              <div role="alert" className="px-4 py-6 text-center text-xs">
+                <p className="text-danger">Couldn&rsquo;t load notifications.</p>
+                <button type="button" className="mt-2 font-medium text-accent hover:underline" onClick={() => q.refetch()}>
+                  Try again
+                </button>
+              </div>
+            ) : !items.length ? (
               <p className="px-4 py-8 text-center text-xs text-muted">You&rsquo;re all caught up.</p>
             ) : (
               <ul className="divide-y divide-border">

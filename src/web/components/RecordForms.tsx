@@ -1,7 +1,8 @@
 import { MoneyInput } from "./MoneyInput";
+import { fieldErrors } from "../lib/formErrors";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type FormEvent, useEffect, useState } from "react";
-import { api, ApiError, type Page, type Rec } from "../lib/api";
+import { api, type Page, type Rec } from "../lib/api";
 import { fromDateInput, personName, TYPE_LABEL } from "../lib/format";
 import { invalidateConfig, invalidateRecords, useDebounced, useMembers, useObjects, usePipelines } from "../lib/hooks";
 import { Button, cx, Dialog, Field, Input, Select, Textarea, useToast } from "./ui";
@@ -94,12 +95,6 @@ const SHOWN: Record<CreateType, string[]> = {
 };
 
 /** Server validation messages are written for API clients; say the same thing in form language. */
-function friendly(message: string): string {
-  if (/received undefined|received null|required/i.test(message)) return "This field is required.";
-  if (/too small.*>=? ?1 char|at least 1 char/i.test(message)) return "This field is required.";
-  if (/^invalid input/i.test(message)) return "That value isn't valid.";
-  return message;
-}
 
 /** Checks done in the browser before anything is sent. Keys match the server's error paths. */
 function validate(type: CreateType, v: Record<string, unknown>): Record<string, string> {
@@ -187,12 +182,8 @@ export function CreateDialog({
       onCreated(type, r.id);
     },
     onError: (err) => {
-      if (err instanceof ApiError && err.errors?.length) {
-        const byPath = Object.fromEntries(err.errors.map((e) => [e.path, friendly(e.message)]));
-        // Errors for something this form doesn't show a field for still have to be visible.
-        const rest = err.errors.filter((e) => !SHOWN[type].includes(e.path)).map((e) => `${FIELD_LABELS[e.path] ?? e.path}: ${friendly(e.message)}`);
-        setErrors(rest.length ? { ...byPath, _: rest.join(" ") } : byPath);
-      } else setErrors({ _: err instanceof ApiError ? err.message : "Couldn't save. Check your connection and try again." });
+      // Errors for something this form doesn't show a field for still have to be visible.
+      setErrors(fieldErrors(err, SHOWN[type], FIELD_LABELS));
     },
   });
 

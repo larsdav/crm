@@ -1,4 +1,6 @@
 import type { ErrorComponentProps } from "@tanstack/react-router";
+import { useEffect } from "react";
+import { reportClientError } from "../lib/errorReporting";
 import { Button } from "./ui";
 
 /** A chunk that no longer exists (an older build's file after a deploy) or couldn't download offline. */
@@ -12,6 +14,10 @@ const isChunkError = (e: unknown) =>
 export function RouteError({ error, reset }: ErrorComponentProps) {
   const chunk = isChunkError(error);
   const offline = typeof navigator !== "undefined" && !navigator.onLine;
+  // A missing chunk after a deploy is expected and fixed by reloading; anything else is a bug.
+  useEffect(() => {
+    if (!chunk) reportClientError(error, "route");
+  }, [error, chunk]);
   return (
     <div role="alert" className="mx-auto max-w-md p-8 text-center">
       <h1 className="text-lg font-semibold">{chunk ? (offline ? "This page isn't saved on this device" : "A new version is available") : "Something went wrong on this page"}</h1>

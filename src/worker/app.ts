@@ -22,12 +22,13 @@ import { workspaceAdmin, workspaces } from "./routes/workspaces";
 import { publicRoutes } from "./routes/public";
 import { ssoAdmin, ssoAuth } from "./routes/sso";
 import { workspaceExtras } from "./routes/workspace-extras";
+import { clientErrors } from "./routes/client-errors";
 
 export const app = new Hono<AppEnv>().basePath("/api");
 
 const PUBLIC = new Set([
   "/api/config", "/api/auth/session", "/api/auth/magic-link", "/api/auth/verify", "/api/auth/verify-code", "/api/health", "/api/openapi.json",
-  "/api/auth/passkeys/login/options", "/api/auth/passkeys/login/verify", "/api/digest/unsubscribe",
+  "/api/auth/passkeys/login/options", "/api/auth/passkeys/login/verify", "/api/digest/unsubscribe", "/api/client-errors",
 ]);
 /** Token-authenticated endpoints that mail providers or embedded web forms POST to: no cookies involved, so no CSRF risk. */
 const CSRF_EXEMPT = new Set(["/api/digest/unsubscribe"]);
@@ -130,6 +131,7 @@ app.use("*", async (c, next) => {
 });
 
 app.route("/public", publicRoutes);
+app.route("/", clientErrors);
 app.route("/", auth);
 app.route("/", authMethods);
 app.route("/", ssoAuth);

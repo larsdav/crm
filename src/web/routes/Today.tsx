@@ -196,6 +196,7 @@ function OnboardingChecklist({
   openCreate: (type: "people" | "companies" | "deals" | "tasks") => void;
 }) {
   const qc = useQueryClient();
+  const toast = useToast();
   const key = ["w", wid, "onboarding-status"];
   const q = useQuery({
     queryKey: key,
@@ -204,6 +205,7 @@ function OnboardingChecklist({
   const dismiss = useMutation({
     mutationFn: () => api(`/w/${wid}/onboarding-status/dismiss`, { method: "POST" }),
     onSuccess: () => qc.invalidateQueries({ queryKey: key }),
+    onError: (e) => toast({ message: `Couldn't hide the checklist: ${e.message}`, tone: "error" }),
   });
 
   const s = q.data;
