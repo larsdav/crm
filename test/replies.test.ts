@@ -111,7 +111,7 @@ describe("reply capture", () => {
     const relay = box.sent[0];
     expect(relay.to).toBe(member.email);
     expect(relay.replyTo).toEqual({ email: CUSTOMER, name: "Pat Customer" });
-    expect(relay.from.name).toBe("Pat Customer via CRM");
+    expect(relay.from.name).toBe("Pat Customer via Clearline");
     expect(relay.text).toContain("Logged to their timeline");
     expect(relay.attachments).toHaveLength(1);
     expect(relay.attachments[0]).toMatchObject({ filename: "signed.pdf", type: "application/pdf" });

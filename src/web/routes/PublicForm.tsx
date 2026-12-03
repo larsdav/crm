@@ -1,11 +1,14 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { PublicUnavailable, publicRetry } from "../components/PublicUnavailable";
 import { useParams } from "@tanstack/react-router";
-import { type FormEvent, useEffect, useRef, useState } from "react";
+import { type FormEvent, useState } from "react";
 import type { LeadFormField } from "../../shared/extras";
 import { PoweredByLegalFooter } from "../components/LegalFooter";
+import { Turnstile } from "../components/Turnstile";
 import { Button, Field, Input, Select, Spinner, Textarea } from "../components/ui";
-import { api, ApiError } from "../lib/api";
+import { api } from "../lib/api";
+import { errorText } from "../lib/formErrors";
+import { useDocumentTitle } from "../lib/title";
 
 interface PublicFormData {
   workspace_name: string;
@@ -21,46 +24,6 @@ interface PublicFormData {
   };
 }
 
-const TURNSTILE_SRC = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
-
-function TurnstileBox({ siteKey, onToken, resetKey }: { siteKey: string; onToken: (t: string | null) => void; resetKey: number }) {
-  const ref = useRef<HTMLDivElement>(null);
-  const widget = useRef<string | null>(null);
-  useEffect(() => {
-    let cancelled = false;
-    const render = () => {
-      if (cancelled || !ref.current || !window.turnstile) return;
-      ref.current.replaceChildren();
-      widget.current = window.turnstile.render(ref.current, { sitekey: siteKey, callback: onToken, "expired-callback": () => onToken(null) });
-    };
-    if (window.turnstile) {
-      render();
-      return () => {
-        cancelled = true;
-      };
-    }
-    let script = document.querySelector<HTMLScriptElement>(`script[src="${TURNSTILE_SRC}"]`);
-    if (!script) {
-      script = document.createElement("script");
-      script.src = TURNSTILE_SRC;
-      script.async = true;
-      document.head.appendChild(script);
-    }
-    script.addEventListener("load", render);
-    return () => {
-      cancelled = true;
-      script?.removeEventListener("load", render);
-    };
-  }, [siteKey, onToken]);
-  useEffect(() => {
-    if (resetKey > 0 && widget.current && window.turnstile) {
-      onToken(null);
-      window.turnstile.reset(widget.current);
-    }
-  }, [resetKey, onToken]);
-  return <div ref={ref} className="min-h-[65px]" />;
-}
-
 export function PublicFormPage() {
   const { wid, token } = useParams({ from: "/f/$wid/$token" });
   const [values, setValues] = useState<Record<string, string>>({});
@@ -73,13 +36,17 @@ export function PublicFormPage() {
     queryFn: () => api<PublicFormData>(`/public/forms/${wid}/${token}`),
     retry: publicRetry,
   });
+  useDocumentTitle(q.data?.form.heading);
 
   const submit = useMutation({
     mutationFn: () =>
       api<{ ok: boolean; message: string }>(`/public/forms/${wid}/${token}/submit`, {
         body: { values, _hp: hp || undefined, turnstile_token: turnstileToken ?? undefined },
       }),
-    onError: () => setAttempt((n) => n + 1),
+    onError: () => {
+      setTurnstileToken(null);
+      setAttempt((n) => n + 1);
+    },
   });
 
   if (q.isPending) {
@@ -155,11 +122,14 @@ export function PublicFormPage() {
               );
             })}
 
-            {turnstile_site_key && <TurnstileBox siteKey={turnstile_site_key} onToken={setTurnstileToken} resetKey={attempt} />}
+            {turnstile_site_key && <Turnstile siteKey={turnstile_site_key} onToken={setTurnstileToken} resetKey={attempt} />}
 
             {submit.error && (
               <p role="alert" className="text-sm text-danger">
-                {submit.error instanceof ApiError ? submit.error.message : "Could not submit form. Please try again."}
+                {errorText(
+                  submit.error,
+                  Object.fromEntries(form.fields.flatMap((f) => [[f.key, f.label], [`values.${f.key}`, f.label]])),
+                )}
               </p>
             )}
 

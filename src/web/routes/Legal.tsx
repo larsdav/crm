@@ -2,6 +2,7 @@ import { Link, useParams } from "@tanstack/react-router";
 import { CONTACT } from "../../shared/contact";
 import { LegalLinks } from "../components/LegalFooter";
 import { cx } from "../components/ui";
+import { useDocumentTitle } from "../lib/title";
 
 export type LegalSlug = "privacy" | "terms" | "security" | "cookies" | "dpa" | "subprocessors";
 
@@ -45,6 +46,7 @@ export const LEGAL_DOCS: Record<LegalSlug, LegalDoc> = {
           "Account & authentication data: Email address, display name, workspace memberships, timezone and digest preferences, passkey public keys, and optional SSO identifiers.",
           "Workspace CRM data: Contacts, companies, deals, tasks, notes, captured or sent emails, quotes, line items, web-to-lead submissions, custom fields, and file attachments uploaded by workspace members.",
           "Security & operational telemetry: Request IDs, IP addresses for rate limiting and abuse prevention, login timestamps, quote acceptance records (name, email, note, timestamp, IP), and workspace security audit logs.",
+          "Optional email engagement events (workspace-controlled): When a workspace admin enables open or click tracking for outbound CRM emails and sequences, Clearline embeds a 1×1 transparent pixel or tracked redirect link to record open/click counts and timestamps on that workspace's timeline. No third-party ad network receives these events.",
           "No third-party ad tracking: Clearline does not sell personal data, does not run third-party advertising pixels, and does not share workspace CRM data with data brokers.",
         ],
       },
@@ -55,7 +57,7 @@ export const LEGAL_DOCS: Record<LegalSlug, LegalDoc> = {
         bullets: [
           "Authenticate users securely via magic links, passkeys (WebAuthn), or configured OAuth/SSO providers.",
           "Store, index, search, back up, and sync your workspace data across your authorized team members.",
-          "Send transactional emails you initiate (sign-in links, workspace invites, daily digests, outbound CRM emails, sequence steps, quote notifications, and @mention alerts).",
+          "Send transactional emails you initiate (sign-in links, workspace invites, daily digests, outbound CRM emails, sequence steps, quote notifications, and @mention alerts) and, when enabled by a workspace admin, record open and link-click counts on those outbound emails.",
           "Provide optional AI-assisted summaries and follow-up drafts strictly when triggered by a user action; we do not use your private workspace data to train public foundation models.",
           "Prevent spam, fraud, brute-force attacks, and service abuse.",
         ],
@@ -241,6 +243,7 @@ export const LEGAL_DOCS: Record<LegalSlug, LegalDoc> = {
         paragraphs: [
           "Clearline does not load Google Analytics, Meta Pixel, LinkedIn Insight Tag, or any third-party advertising or cross-site tracking scripts. Because we only use strictly necessary storage, there is no tracking profile to opt out of.",
           "To know which pages are used and how fast they load, we use Cloudflare Web Analytics. It sets no cookies, stores nothing on your device, doesn't fingerprint your browser, and doesn't follow you across sites; it counts page views and load times in aggregate.",
+          "Separately, workspace admins may optionally enable open-tracking pixels and click-redirect links on outbound CRM emails sent from their workspace. Those signals set no browser cookies, stay strictly inside the sender's workspace timeline, and are controlled by the sending organization.",
         ],
       },
     ],
@@ -335,6 +338,7 @@ export function LegalPage({ forcedSlug }: { forcedSlug?: LegalSlug }) {
   const params = useParams({ strict: false }) as { doc?: string };
   const raw = (forcedSlug ?? params.doc ?? "privacy").toLowerCase() as LegalSlug;
   const doc = LEGAL_DOCS[raw] ?? LEGAL_DOCS.privacy;
+  useDocumentTitle(doc.title);
 
   return (
     <div className="min-h-full overflow-x-clip bg-bg text-fg">

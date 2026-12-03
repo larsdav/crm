@@ -36,6 +36,10 @@ WHERE blob1 = 'signup' AND timestamp > NOW() - INTERVAL '7' DAY
 GROUP BY method
 ```
 
+- For page-view analytics without cookies, enable **Cloudflare Web Analytics** on the `predigg.com`
+  zone (Cloudflare dashboard → Web Analytics → enable automatic script injection for
+  `crm.predigg.com`). No third-party script or cookie banner is needed.
+
 ## Backups and the restore drill
 
 - Nightly per-workspace backups are stored under `backups/<workspace>/<date>/` in R2 `crm-files`.
@@ -81,6 +85,10 @@ These are set on the Worker. Never commit them.
 - `TURNSTILE_SECRET`: bot checks on sign-in and on the public forms.
 - `AUTH_PEPPER`: the HMAC key for sign-in codes. Rotating it invalidates codes that are in flight
   (10-minute lifetime) and nothing else.
+- `OPS_ALERT_EMAIL`: address that receives `opsAlert` emails when nightly backups stall or erasure
+  clean-up exhausts retries (set in Cloudflare Workers Variables/Secrets before launch).
+- `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `MICROSOFT_CLIENT_ID`, `MICROSOFT_CLIENT_SECRET`:
+  optional OAuth credentials to enable "Sign in with Google" / "Sign in with Microsoft".
 
 ## Contacts
 

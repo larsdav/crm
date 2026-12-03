@@ -59,7 +59,7 @@ authMethods.post("/auth/passkeys/register/options", async (c) => {
   const { results: existing } = await c.env.DB.prepare(`SELECT id, transports FROM passkeys WHERE user_id = ?`).bind(user.id).all<{ id: string; transports: string }>();
   if (existing.length >= 10) throw new AppError("forbidden", "You can register up to 10 passkeys");
   const options = await generateRegistrationOptions({
-    rpName: "CRM",
+    rpName: "Clearline",
     rpID: rp(c.env).id,
     userName: user.email,
     userDisplayName: user.name ?? user.email,
@@ -155,13 +155,13 @@ authMethods.post("/auth/passkeys/login/verify", async (c) => {
     throw new AppError("unauthorized", "Passkey sign-in failed");
   }
   if (!verified.verified) throw new AppError("unauthorized", "Passkey sign-in failed");
+  const owner = await c.env.DB.prepare(`SELECT email FROM users WHERE id = ?`).bind(pk.user_id).first<{ email: string }>();
+  if (owner) await assertSsoNotRequired(c.env, owner.email);
   const now = Date.now();
   await c.env.DB.batch([
     c.env.DB.prepare(`UPDATE passkeys SET counter = ?, last_used_at = ? WHERE id = ?`).bind(verified.authenticationInfo.newCounter, now, pk.id),
     c.env.DB.prepare(`UPDATE users SET last_login_at = ? WHERE id = ?`).bind(now, pk.user_id),
   ]);
-  const owner = await c.env.DB.prepare(`SELECT email FROM users WHERE id = ?`).bind(pk.user_id).first<{ email: string }>();
-  if (owner) await assertSsoNotRequired(c.env, owner.email);
   await createSession(c, pk.user_id, "passkey");
   return c.json({ ok: true });
 });
@@ -169,7 +169,7 @@ authMethods.post("/auth/passkeys/login/verify", async (c) => {
 // ------------------------------------------------------------------ Google / Microsoft (OIDC)
 
 /** Fixed error codes sent to /login?error=…; the web app maps them to text (never free text in the URL). */
-export type OAuthError = "cancelled" | "expired" | "failed" | "unverified" | "email_unverified" | "no_email" | "not_enabled" | "sso_required";
+export type OAuthError = "cancelled" | "expired" | "failed" | "unverified" | "email_unverified" | "no_email" | "not_enabled" | "sso_required" | "rate_limited";
 
 interface Provider {
   name: string;
@@ -260,6 +260,7 @@ authMethods.get("/auth/oauth/:provider/start", async (c) => {
 authMethods.get("/auth/oauth/:provider/callback", async (c) => {
   const provider = c.req.param("provider")!;
   const fail = (code: OAuthError) => c.redirect(`/login?error=${code}`, 302);
+  if (!(await c.env.RL_AUTH.limit({ key: `oauth-cb:${clientIp(c)}` })).success) return fail("rate_limited");
   try {
     const p = getProvider(c);
     const state = c.req.query("state") ?? "";

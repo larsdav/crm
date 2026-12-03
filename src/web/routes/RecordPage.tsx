@@ -308,7 +308,7 @@ function RecordPageBody() {
         {type === "deals" && <DealPlaybookCard wid={wid} dealId={id} stageId={String(r.stage_id ?? "")} canEdit={canEdit} />}
         {type === "deals" && <DealContactsCard wid={wid} dealId={id} items={r.related.contacts ?? []} canEdit={canEdit} />}
         {type === "deals" && <DealQuotes wid={wid} deal={r} items={r.related.quotes ?? []} />}
-        <AttachmentsCard wid={wid} type={type} id={id} items={r.related.attachments ?? []} canEdit={canEdit} />
+        <AttachmentsCard wid={wid} type={type} id={id} items={r.related.attachments ?? []} canEdit={canEdit} canDelete={canDelete} />
 
         {r.related.people && (
           <RelatedList title="People" wid={wid} type="people" items={r.related.people} label={(p) => personName(p)} sub={(p) => (p.title as string) ?? ""}

@@ -17,11 +17,11 @@ import { type CacheItem, type CacheProvider, SAML, ValidateInResponseTo } from "
 import { Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { z } from "zod";
-import { type AppEnv, clientIp, type Ctx, jsonBody, parse, requireRole, workspaceStub } from "../lib/context";
+import { type AppEnv, clientIp, type Ctx, jsonBody, limitedBody, parse, requireRole, workspaceStub } from "../lib/context";
 import { AppError } from "../lib/errors";
 import { sendActionEmail } from "../lib/mail";
 import { safeNextPath } from "../lib/net";
-import { createSession } from "../lib/session";
+import { createSession, requireRecentSignIn } from "../lib/session";
 import { randomToken, sha256, ulid } from "../lib/util";
 
 const FREEMAIL = new Set([
@@ -181,6 +181,7 @@ ssoAdmin.get("/sso", async (c) => {
 ssoAdmin.put("/sso", async (c) => {
   requireRole(c, "owner");
   if (c.get("apiKey")) throw new AppError("forbidden", "Single sign-on is set up from the app");
+  await requireRecentSignIn(c);
   const input = parse(configInput, await jsonBody(c, 20_000));
   if (FREEMAIL.has(input.domain)) throw new AppError("validation", "Use your company's own email domain, not a free mail provider");
   const cert = normaliseCert(input.idp_cert);
@@ -252,6 +253,7 @@ ssoAdmin.post("/sso/verify", async (c) => {
 
 ssoAdmin.patch("/sso", async (c) => {
   requireRole(c, "owner");
+  await requireRecentSignIn(c);
   const { enforce } = parse(z.object({ enforce: z.boolean() }), await jsonBody(c, 1_000));
   const conn = await own(c);
   if (!conn) throw new AppError("not_found", "Set up single sign-on first");
@@ -278,6 +280,7 @@ ssoAdmin.patch("/sso", async (c) => {
 
 ssoAdmin.delete("/sso", async (c) => {
   requireRole(c, "owner");
+  await requireRecentSignIn(c);
   const conn = await own(c);
   if (!conn) return c.body(null, 204);
   await c.env.DB.prepare(`DELETE FROM sso_connections WHERE id = ?`).bind(conn.id).run();
@@ -330,15 +333,20 @@ ssoAuth.get("/auth/sso/:id/metadata", async (c) => {
 
 /** The IdP posts the signed response here. */
 ssoAuth.post("/auth/sso/:id/acs", async (c) => {
+  if (!(await c.env.RL_AUTH.limit({ key: `sso-acs:${clientIp(c)}` })).success) return fail(c, "rate_limited");
   const conn = await c.env.DB.prepare(`SELECT * FROM sso_connections WHERE id = ?`).bind(c.req.param("id")).first<Connection>();
   if (!conn?.verified_at) return fail(c, "sso_not_set_up");
-  // Refuse oversized bodies before reading them.
-  const length = Number(c.req.header("content-length") ?? NaN);
-  if (!Number.isFinite(length) || length > MAX_ACS_BYTES) return fail(c, "sso_failed");
+  // Stream with a hard byte cap so chunked IdP posts work while oversized bodies are rejected.
+  let rawBody: Uint8Array;
+  try {
+    rawBody = await limitedBody(c, MAX_ACS_BYTES);
+  } catch {
+    return fail(c, "sso_failed");
+  }
   const nonce = getCookie(c, NONCE_COOKIE);
   deleteCookie(c, NONCE_COOKIE, { path: "/", secure: true });
-  const form = await c.req.parseBody();
-  const samlResponse = typeof form.SAMLResponse === "string" ? form.SAMLResponse : "";
+  const form = new URLSearchParams(new TextDecoder().decode(rawBody));
+  const samlResponse = form.get("SAMLResponse") ?? "";
   if (!samlResponse || samlResponse.length > 200_000) return fail(c, "sso_failed");
   let profile: Record<string, unknown> | null;
   try {
@@ -369,6 +377,6 @@ ssoAuth.post("/auth/sso/:id/acs", async (c) => {
       : []),
   ]);
   await createSession(c, user.id, "sso");
-  const relay = typeof form.RelayState === "string" ? form.RelayState : "";
+  const relay = form.get("RelayState") ?? "";
   return c.redirect(safeNextPath(relay, c.env.APP_URL) ?? "/", 302);
 });

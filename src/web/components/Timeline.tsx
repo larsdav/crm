@@ -2,7 +2,7 @@ import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-q
 import { useEffect, useMemo, useRef, useState } from "react";
 import { type Activity, api, type Member, type TimelinePage } from "../lib/api";
 import { dateTime, initials, relative } from "../lib/format";
-import { invalidateRecords, useMembers } from "../lib/hooks";
+import { invalidateRecords, useCan, useMembers } from "../lib/hooks";
 import { useWorkspace } from "./Shell";
 import { type AddNoteVars, OFFLINE_MUTATIONS } from "../lib/offlineMutations";
 import { Badge, Button, cx, Input, QueryError, Skeleton, Textarea, useConfirm, useToast } from "./ui";
@@ -24,7 +24,8 @@ function toLocalDateTimeInput(ms: number): string {
 }
 
 export function Timeline({ type, id }: { type: "people" | "companies" | "deals" | "records"; id: string }) {
-  const { wid, canEdit, userId } = useWorkspace();
+  const { wid, canEdit, role, userId } = useWorkspace();
+  const canDelete = useCan(wid, role, "delete") && canEdit;
   const members = useMembers(wid);
   const [filter, setFilter] = useState<TimelineFilter>("");
   const [searchText, setSearchText] = useState("");
@@ -113,7 +114,7 @@ export function Timeline({ type, id }: { type: "people" | "companies" | "deals" 
           <ul className="space-y-2">
             {pinnedItems.map((a) => (
               <li key={a.id}>
-                <ActivityItem wid={wid} a={a} who={memberName(a.actor_id)} canEdit={canEdit} teammates={allTeammates} membersLoading={members.isLoading} pinnedSection />
+                <ActivityItem wid={wid} a={a} who={memberName(a.actor_id)} canEdit={canEdit} canDelete={canDelete} teammates={allTeammates} membersLoading={members.isLoading} pinnedSection />
               </li>
             ))}
           </ul>
@@ -138,7 +139,7 @@ export function Timeline({ type, id }: { type: "people" | "companies" | "deals" 
                   {a.subject} · {memberName(a.actor_id)} · <time dateTime={new Date(a.occurred_at).toISOString()}>{relative(a.occurred_at)}</time>
                 </p>
               ) : (
-                <ActivityItem wid={wid} a={a} who={memberName(a.actor_id)} canEdit={canEdit} teammates={allTeammates} membersLoading={members.isLoading} />
+                <ActivityItem wid={wid} a={a} who={memberName(a.actor_id)} canEdit={canEdit} canDelete={canDelete} teammates={allTeammates} membersLoading={members.isLoading} />
               )}
             </li>
           ))}
@@ -362,6 +363,7 @@ function ActivityItem({
   a,
   who,
   canEdit,
+  canDelete,
   teammates,
   membersLoading,
   pinnedSection,
@@ -370,6 +372,7 @@ function ActivityItem({
   a: Activity;
   who: string;
   canEdit: boolean;
+  canDelete: boolean;
   teammates: Member[];
   membersLoading: boolean;
   pinnedSection?: boolean;
@@ -479,18 +482,20 @@ function ActivityItem({
                   Edit
                 </button>
               )}
-              <button
-                type="button"
-                className="text-xs text-muted hover:text-danger -my-1 min-h-6 rounded px-1 hover:bg-surface-2"
-                disabled={remove.isPending}
-                onClick={async () => {
-                  if (await confirm({ title: `Delete this ${a.type}?`, body: "This removes it from the timeline.", action: "Delete", danger: true })) {
-                    remove.mutate();
-                  }
-                }}
-              >
-                Delete
-              </button>
+              {canDelete && (
+                <button
+                  type="button"
+                  className="text-xs text-muted hover:text-danger -my-1 min-h-6 rounded px-1 hover:bg-surface-2"
+                  disabled={remove.isPending}
+                  onClick={async () => {
+                    if (await confirm({ title: `Delete this ${a.type}?`, body: "This removes it from the timeline.", action: "Delete", danger: true })) {
+                      remove.mutate();
+                    }
+                  }}
+                >
+                  Delete
+                </button>
+              )}
             </>
           )}
           <time dateTime={new Date(a.occurred_at).toISOString()} title={dateTime(a.occurred_at)}>

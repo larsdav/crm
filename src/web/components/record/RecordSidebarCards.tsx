@@ -299,7 +299,21 @@ export function PersonSequencesCard({ wid, personId, hasEmail, canEdit }: { wid:
   );
 }
 
-export function AttachmentsCard({ wid, type, id, items, canEdit }: { wid: string; type: RecordType; id: string; items: Rec[]; canEdit: boolean }) {
+export function AttachmentsCard({
+  wid,
+  type,
+  id,
+  items,
+  canEdit,
+  canDelete = canEdit,
+}: {
+  wid: string;
+  type: RecordType;
+  id: string;
+  items: Rec[];
+  canEdit: boolean;
+  canDelete?: boolean;
+}) {
   const qc = useQueryClient();
   const toast = useToast();
   const inputRef = useRef<HTMLInputElement>(null);
@@ -374,7 +388,7 @@ export function AttachmentsCard({ wid, type, id, items, canEdit }: { wid: string
                 </a>
                 <p className="text-xs text-muted">{formatBytes(Number(a.size_bytes ?? 0))}</p>
               </div>
-              {canEdit && (
+              {canDelete && (
                 <button
                   type="button"
                   aria-label={`Delete ${a.filename}`}

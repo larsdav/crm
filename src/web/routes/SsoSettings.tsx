@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type FormEvent, useEffect, useState } from "react";
 import { useWorkspace } from "../components/Shell";
 import { Badge, Button, Card, Field, Input, QueryError, Select, Textarea, useConfirm, useCopy, useToast } from "../components/ui";
-import { api } from "../lib/api";
+import { api, needsReauth, reauthenticate } from "../lib/api";
 import { relative } from "../lib/format";
 
 interface SsoConnection {
@@ -44,7 +44,10 @@ export function SsoCard() {
     qc.setQueryData(key, data.connection);
     void qc.invalidateQueries({ queryKey: ["w", wid, "audit"] });
   };
-  const onError = (e: Error) => toast({ message: e.message, tone: "error" });
+  const onError = (e: Error) => {
+    toast({ message: e.message, tone: "error" });
+    if (needsReauth(e)) reauthenticate(window.location.pathname + window.location.search);
+  };
 
   const save = useMutation({
     mutationFn: () => api<{ connection: SsoConnection }>(`/w/${wid}/sso`, { method: "PUT", body: { ...form, auto_join_role: form.auto_join_role || null } }),

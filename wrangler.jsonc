@@ -111,6 +111,8 @@
   "env": {
     "production": {
       "name": "crm",
+      "workers_dev": false,
+      "preview_urls": false,
       "vars": {
         "ENVIRONMENT": "production",
         "APP_URL": "https://crm.predigg.com",

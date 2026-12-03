@@ -1,8 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, Navigate, useNavigate, useSearch } from "@tanstack/react-router";
-import { type FormEvent, useEffect, useRef, useState } from "react";
+import { type FormEvent, useEffect, useState } from "react";
 import { LegalLinks } from "../components/LegalFooter";
-import { Button, Field, Input } from "../components/ui";
+import { Turnstile } from "../components/Turnstile";
+import { Button, Field, Input, QueryError } from "../components/ui";
 import { api, ApiError } from "../lib/api";
 import { useMe } from "../lib/hooks";
 import { rememberNext, takeNext } from "../lib/nav";
@@ -45,58 +46,6 @@ function AuthLayout({ title, children }: { title: string; children: React.ReactN
       </footer>
     </main>
   );
-}
-
-declare global {
-  interface Window {
-    turnstile?: {
-      render: (el: HTMLElement, opts: { sitekey: string; callback: (t: string) => void; "expired-callback"?: () => void }) => string;
-      reset: (id?: string) => void;
-    };
-  }
-}
-
-const TURNSTILE_SRC = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
-
-/** `resetKey` changes after a failed submit: tokens are single-use, so the widget issues a fresh one. */
-function Turnstile({ siteKey, onToken, resetKey }: { siteKey: string; onToken: (t: string | null) => void; resetKey: number }) {
-  const ref = useRef<HTMLDivElement>(null);
-  const widget = useRef<string | null>(null);
-  useEffect(() => {
-    let cancelled = false;
-    const render = () => {
-      if (cancelled || !ref.current || !window.turnstile) return;
-      ref.current.replaceChildren();
-      widget.current = window.turnstile.render(ref.current, { sitekey: siteKey, callback: onToken, "expired-callback": () => onToken(null) });
-    };
-    if (window.turnstile) {
-      render();
-      return () => {
-        cancelled = true;
-      };
-    }
-    // Load the script once, however many times this effect runs.
-    let script = document.querySelector<HTMLScriptElement>(`script[src="${TURNSTILE_SRC}"]`);
-    if (!script) {
-      script = document.createElement("script");
-      script.src = TURNSTILE_SRC;
-      script.async = true;
-      document.head.appendChild(script);
-    }
-    const el = script;
-    el.addEventListener("load", render);
-    return () => {
-      cancelled = true;
-      el.removeEventListener("load", render);
-    };
-  }, [siteKey, onToken]);
-  useEffect(() => {
-    if (resetKey > 0 && widget.current && window.turnstile) {
-      onToken(null);
-      window.turnstile.reset(widget.current);
-    }
-  }, [resetKey, onToken]);
-  return <div ref={ref} className="min-h-[65px]" />;
 }
 
 export function LoginPage() {
@@ -475,19 +424,26 @@ export function InvitePage() {
       navigate({ to: "/w/$wid", params: { wid: r.workspace_id } });
     },
   });
-  const signedOut = !!me.error;
+  const signedOut = me.error instanceof ApiError && me.error.status === 401;
   // Keep the invite across the sign-in round trip (an effect, not a write during render).
   useEffect(() => {
     if (signedOut && token) sessionStorage.setItem(INVITE_KEY, token);
   }, [signedOut, token]);
   if (me.isPending) return <LoadingOrOffline />;
-  if (me.error) {
+  if (signedOut) {
     return (
       <AuthLayout title="You've been invited">
         <p className="mb-4 text-sm text-muted">Sign in with the email address the invite was sent to.</p>
         <Button variant="primary" className="w-full" onClick={() => navigate({ to: "/login", search: { next: "/invite", error: undefined } })}>
           Sign in to accept
         </Button>
+      </AuthLayout>
+    );
+  }
+  if (me.error && !me.data) {
+    return (
+      <AuthLayout title="You've been invited">
+        <QueryError error={me.error} retry={() => me.refetch()} title="Couldn't check your session" />
       </AuthLayout>
     );
   }
@@ -530,7 +486,15 @@ export function OnboardingPage() {
       navigate({ to: "/w/$wid", params: { wid: r.id } });
     },
   });
-  if (me.error) return <Navigate to="/login" search={{ next: undefined, error: undefined }} />;
+  if (me.isPending) return <LoadingOrOffline />;
+  if (me.error instanceof ApiError && me.error.status === 401) return <Navigate to="/login" search={{ next: undefined, error: undefined }} />;
+  if (me.error && !me.data) {
+    return (
+      <AuthLayout title="Create your workspace">
+        <QueryError error={me.error} retry={() => me.refetch()} title="Couldn't load your session" />
+      </AuthLayout>
+    );
+  }
   return (
     <AuthLayout title="Create your workspace">
       <form

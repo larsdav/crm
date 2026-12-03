@@ -131,6 +131,7 @@ export function QuotePage() {
   const { wid, qid } = useParams({ from: "/w/$wid/quotes/$qid" });
   const { canEdit, role } = useWorkspace();
   const canSend = useCan(wid, role, "send_email") && canEdit;
+  const canDelete = useCan(wid, role, "delete") && canEdit;
   const qc = useQueryClient();
   const toast = useToast();
   const copy = useCopy();
@@ -564,7 +565,7 @@ export function QuotePage() {
             <Button variant="ghost" onClick={() => duplicate.mutate()} loading={duplicate.isPending} disabled={dirty}>
               Duplicate
             </Button>
-            {quote.status === "draft" && (
+            {canDelete && quote.status === "draft" && (
               <Button
                 variant="ghost"
                 className="text-danger"

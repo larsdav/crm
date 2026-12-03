@@ -400,9 +400,12 @@ publicRoutes.get("/t/o/:wid/:token", async (c) => {
   const wid = c.req.param("wid");
   const token = c.req.param("token");
   if (wid && ID.test(wid) && token && TOKEN.test(token)) {
-    const ws = await c.env.DB.prepare(`SELECT id FROM workspaces WHERE id = ?`).bind(wid).first<{ id: string }>();
-    if (ws) {
-      await workspaceStub(c.env, ws.id).recordEmailOpen(token).catch(() => {});
+    const rl = await c.env.RL_SEARCH.limit({ key: `px:${clientIp(c)}` });
+    if (rl.success) {
+      const ws = await c.env.DB.prepare(`SELECT id FROM workspaces WHERE id = ?`).bind(wid).first<{ id: string }>();
+      if (ws) {
+        await workspaceStub(c.env, ws.id).recordEmailOpen(token).catch(() => {});
+      }
     }
   }
   return new Response(TRANSPARENT_GIF_BYTES, {

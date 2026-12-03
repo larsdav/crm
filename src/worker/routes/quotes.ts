@@ -98,6 +98,7 @@ quotes.delete("/quotes/:id/share", async (c) => {
 });
 quotes.delete("/quotes/:id", async (c) => {
   requireRole(c, "member");
+  await requirePermission(c, "delete");
   const key = await stub(c).deleteQuote(idParam(c), actor(c));
   if (key && ownsKey(c.get("membership").workspace_id, key)) await c.env.FILES.delete(key);
   return c.body(null, 204);
@@ -165,12 +166,11 @@ quotes.post("/quotes/:id/send", async (c) => {
     throw new AppError("rate_limited", "This workspace has reached today's email limit. It resets at midnight UTC.");
   }
 
-  // Render the final (non-draft) PDF before locking the draft, so a PDF outage doesn't freeze an unsent draft.
+  // Render the final (non-draft) PDF and deliver the email before locking the draft, so a PDF outage
+  // or blocked/failed send never freezes an unsent draft.
   const finalPreview = q.status === "draft" ? { ...q, status: "sent", sent_at: Date.now() } : q;
   const pdfBytes = await renderOrExplain(() => renderQuotePdfBytes(c.env, finalPreview, settings, m.workspace_name));
-  const updated = q.status === "draft" ? ((await stub(c).setQuoteStatus(id, "sent", actor(c), person.email)) as Record<string, unknown>) : q;
-  const filename = quoteFilename(updated);
-  await storeQuotePdf(c.env, m.workspace_id, m.workspace_name, id, updated.version as number, settings, pdfBytes);
+  const filename = quoteFilename(finalPreview);
 
   const fromAddress = `${m.inbound_alias}@${c.env.INBOUND_DOMAIN}`;
   const fromName = user.name ?? user.email;
@@ -183,6 +183,8 @@ quotes.post("/quotes/:id/send", async (c) => {
     text: input.message,
     attachments: [{ disposition: "attachment", filename, type: "application/pdf", content: pdfBytes.slice().buffer }],
   });
+  const updated = q.status === "draft" ? ((await stub(c).setQuoteStatus(id, "sent", actor(c), person.email)) as Record<string, unknown>) : q;
+  await storeQuotePdf(c.env, m.workspace_id, m.workspace_name, id, updated.version as number, settings, pdfBytes);
   const messageId = (sent as { messageId?: string } | undefined)?.messageId?.replace(/^<|>$/g, "") ?? null;
   await stub(c).logOutboundEmail(
     { person_id: personId, subject: input.subject, body: `${input.message}\n\n[Attached: ${filename}]`, message_id: messageId, from: { email: fromAddress, name: fromName }, to: person.email, reply_to: typeof replyTo === "string" ? replyTo : replyTo.email },

@@ -242,6 +242,7 @@ crm.patch("/activities/:id", async (c) => {
 
 crm.delete("/activities/:id", async (c) => {
   requireRole(c, "member");
+  await requirePermission(c, "delete");
   await stub(c).deleteActivity(recordId(c), actor(c), viewer(c));
   return c.body(null, 204);
 });

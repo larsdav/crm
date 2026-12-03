@@ -1,9 +1,13 @@
-# Only the public marketing and legal pages are meant for search engines.
+# Only the public marketing and legal pages (and their assets) are meant for search engines.
 User-agent: *
 Allow: /$
 Allow: /legal/
 Allow: /privacy
 Allow: /terms
+Allow: /assets/
+Allow: /og-image.png
+Allow: /favicon.ico
+Allow: /favicon.svg
 Disallow: /
 
 Sitemap: https://crm.predigg.com/sitemap.xml

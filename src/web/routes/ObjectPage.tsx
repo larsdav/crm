@@ -6,6 +6,7 @@ import { Button, EmptyState, QueryError, Select, Skeleton } from "../components/
 import type { FieldDef, Rec } from "../lib/api";
 import { date, relative } from "../lib/format";
 import { useFields, useObjects } from "../lib/hooks";
+import { useDocumentTitle } from "../lib/title";
 import { ListHeader, useDebouncedState } from "./ListPage";
 
 export function customValue(f: FieldDef, v: unknown): string {
@@ -24,6 +25,7 @@ export function ObjectListPage() {
   const [q, dq, setQ] = useDebouncedState();
   const [sort, setSort] = useState("updated_desc");
   const def = objects.data?.find((o) => o.id === oid);
+  useDocumentTitle(def?.plural);
 
   if (objects.isLoading) {
     // The page's own header bar and table rows, so nothing jumps when the definition arrives.

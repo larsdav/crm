@@ -106,7 +106,7 @@ const TOOLS: Record<string, Tool> = {
     description: "Create a record of a custom object (get object ids from list_custom_objects). Optionally link a company, person or deal if the object allows it.",
     input: z.object({ object_id: id, name: z.string().min(1).max(200), company_id: id.optional(), person_id: id.optional(), deal_id: id.optional() }),
     write: true,
-    run: async (c, a) => slim(await stub(c).create("records", a, actor(c))),
+    run: async (c, a) => slim(await stub(c).create("records", a, actor(c), viewerOf(c))),
   },
   list_products: {
     description: "List the price book: products with unit prices (major currency units) for building quotes.",
@@ -200,7 +200,7 @@ const TOOLS: Record<string, Tool> = {
     input: z.object({ query: z.string().max(120).optional(), state: z.string().regex(/^[A-Z]{2}$/).default("MN"), category: z.string().max(60).optional(), city: z.string().max(80).optional(), page: z.number().int().min(0).max(40).default(0) }),
     run: async (c, a) => {
       const q = searchQuery.parse({ q: a.query, state: a.state, category: a.category, city: a.city?.toLowerCase(), page: a.page });
-      const r = await searchDirectory(c.env, c.get("membership").workspace_id, q);
+      const r = await searchDirectory(c.env, c.get("membership").workspace_id, q, viewerOf(c));
       return {
         items: r.items.map((x: any) => ({ id: x.id, name: x.name, category: x.category_label, city: x.city, phone: x.phone, website: x.domain, in_crm: x.company_id })),
         has_more: r.has_more,
@@ -211,7 +211,7 @@ const TOOLS: Record<string, Tool> = {
     description: "Add directory listings (ids from search_directory) to the CRM as companies. Deduplicates against existing companies.",
     input: addInput,
     write: true,
-    run: async (c, a) => addToCrm(c.env, c.get("membership").workspace_id, a.ids, c.get("user").id),
+    run: async (c, a) => addToCrm(c.env, c.get("membership").workspace_id, a.ids, c.get("user").id, viewerOf(c)),
   },
   search_public_records: {
     description:
@@ -219,7 +219,9 @@ const TOOLS: Record<string, Tool> = {
     input: z.object({ company_id: id, query: z.string().min(2).max(120).optional() }),
     write: true,
     run: async (c, a) => {
-      const co = await stub(c).companyIdentity(a.company_id);
+      const v = viewerOf(c);
+      await stub(c).assertVisible("companies", a.company_id, v);
+      const co = await stub(c).companyIdentity(a.company_id, v);
       if (!co) throw new AppError("not_found", "Company not found");
       if (!(await stub(c).reserveDaily("records"))) throw new AppError("rate_limited", "Today's limit for public-record lookups is reached");
       const name = a.query ?? co.name;
@@ -231,11 +233,13 @@ const TOOLS: Record<string, Tool> = {
     input: z.object({ company_id: id, source: z.enum(["sec", "nonprofit", "sam"]), id: z.string().max(20) }),
     write: true,
     run: async (c, a) => {
-      if (!(await stub(c).companyIdentity(a.company_id))) throw new AppError("not_found", "Company not found");
+      const v = viewerOf(c);
+      await stub(c).assertVisible("companies", a.company_id, v);
+      if (!(await stub(c).companyIdentity(a.company_id, v))) throw new AppError("not_found", "Company not found");
       if (!(await stub(c).reserveDaily("records"))) throw new AppError("rate_limited", "Today's limit for public-record lookups is reached");
       const record = await fetchPublicRecord(c.env, a.source, a.id);
       if (!record) throw new AppError("not_found", "That record wasn't found at the source");
-      const suggestions = await stub(c).setPublicRecord(a.company_id, a.source, record as never, actor(c));
+      const suggestions = await stub(c).setPublicRecord(a.company_id, a.source, record as never, actor(c), v);
       return { linked: { source: a.source, id: record.id, name: record.name, url: record.url }, facts: record.facts, suggestions };
     },
   },
@@ -282,6 +286,7 @@ const TOOLS: Record<string, Tool> = {
           "tasks",
           { title: a.title, due_at: a.due_date ? Date.parse(`${a.due_date}T17:00:00Z`) : null, related_type: a.related_type ?? null, related_id: a.related_id ?? null },
           actor(c),
+          viewerOf(c),
         ),
       ),
   },
@@ -289,13 +294,13 @@ const TOOLS: Record<string, Tool> = {
     description: "Create a person. Fails if someone with the same email already exists (search first).",
     input: personInput.pick({ first_name: true, last_name: true, email: true, title: true, phone: true, company_id: true }),
     write: true,
-    run: async (c, a) => slim(await stub(c).create("people", a, actor(c))),
+    run: async (c, a) => slim(await stub(c).create("people", a, actor(c), viewerOf(c))),
   },
   create_company: {
     description: "Create a company. Fails if one with the same domain already exists (search first).",
     input: companyInput.pick({ name: true, domain: true, industry: true }),
     write: true,
-    run: async (c, a) => slim(await stub(c).create("companies", a, actor(c))),
+    run: async (c, a) => slim(await stub(c).create("companies", a, actor(c), viewerOf(c))),
   },
   update_deal: {
     description: "Update a deal: move it to a stage by name (e.g. 'Proposal', 'Won'), or change amount (in major units, e.g. 12000.50), close date or name.",

@@ -235,6 +235,7 @@ workspaceExtras.get("/attachments/:aid", async (c) => {
 
 workspaceExtras.delete("/attachments/:aid", async (c) => {
   requireRole(c, "member");
+  await requirePermission(c, "delete");
   const key = await stub(c).deleteAttachment(idParam(c, "aid", "Attachment"), actor(c), viewer(c));
   if (key && ownsKey(c.get("membership").workspace_id, key)) await c.env.FILES.delete(key).catch(() => {});
   return c.body(null, 204);
@@ -521,7 +522,7 @@ workspaceExtras.post("/sequences/enrollments/:id/send-next", async (c) => {
   let messageId: string | null = null;
   try {
     const sent = await sendToContact(c.env, m.workspace_id, {
-      from: { email: c.env.MAIL_FROM, name: user.name ?? m.workspace_name },
+      from: { email: `${m.inbound_alias}@${c.env.INBOUND_DOMAIN}`, name: user.name ?? m.workspace_name },
       replyTo,
       to: prep.person.email,
       subject,
@@ -577,7 +578,7 @@ workspaceExtras.patch("/pipelines/:id", async (c) => {
 // ------------------------------------------------------------------ revenue goals
 
 workspaceExtras.get("/goals", async (c) => {
-  return c.json({ items: await stub(c).listGoals() });
+  return c.json({ items: await stub(c).listGoals(viewer(c)) });
 });
 
 workspaceExtras.post("/goals", async (c) => {
@@ -731,6 +732,7 @@ workspaceExtras.get("/onboarding-status", async (c) => {
 });
 
 workspaceExtras.post("/onboarding-status/dismiss", async (c) => {
+  requireRole(c, "member");
   return c.json(await stub(c).dismissOnboarding());
 });
 
@@ -840,7 +842,7 @@ workspaceExtras.get("/leaderboard", async (c) => {
 // ------------------------------------------------------------------ scheduled report emails
 
 workspaceExtras.get("/report-schedules", async (c) => {
-  return c.json({ items: await stub(c).listReportSchedules() });
+  return c.json({ items: await stub(c).listReportSchedules(viewer(c)) });
 });
 
 workspaceExtras.post("/report-schedules", async (c) => {

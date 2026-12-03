@@ -157,7 +157,7 @@ export async function sendDigest(env: Env, userId: string, date: string, now = D
   const unsubscribeUrl = `${env.APP_URL}/api/digest/unsubscribe?u=${encodeURIComponent(userId)}&t=${encodeURIComponent(claim.unsubscribe_token)}`;
   const mail = buildDigest(env.APP_URL, claim.name, sections, unsubscribeUrl);
   if (!mail) return "empty";
-  const message = { from: { email: env.MAIL_FROM, name: "CRM" }, to: claim.email, subject: mail.subject, text: mail.text, html: mail.html };
+  const message = { from: { email: env.MAIL_FROM, name: "Clearline" }, to: claim.email, subject: mail.subject, text: mail.text, html: mail.html };
   try {
     await sendMail(env, { ...message, headers: { "List-Unsubscribe": `<${unsubscribeUrl}>`, "List-Unsubscribe-Post": "List-Unsubscribe=One-Click" } });
   } catch (err) {

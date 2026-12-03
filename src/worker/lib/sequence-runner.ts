@@ -128,7 +128,7 @@ export async function runWorkspaceSequenceBatch(env: Env, wid: string, now = Dat
       try {
         replyTo = await replyAddress(env, ws.id, ws.inbound_alias, prep.person.id, sender);
         sent = await sendToContact(env, ws.id, {
-          from: { email: env.MAIL_FROM, name: sender.name ?? ws.name },
+          from: { email: `${ws.inbound_alias}@${env.INBOUND_DOMAIN}`, name: sender.name ?? ws.name },
           replyTo,
           to: prep.person.email,
           subject,

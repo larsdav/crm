@@ -1,44 +1,22 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { PublicUnavailable, publicRetry } from "../components/PublicUnavailable";
 import { useParams } from "@tanstack/react-router";
-import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type FormEvent, useCallback, useMemo, useState } from "react";
 import { PoweredByLegalFooter } from "../components/LegalFooter";
+import { Turnstile } from "../components/Turnstile";
 import { Button, Card, cx, Field, Input, Spinner, Textarea } from "../components/ui";
 import { slotStarts } from "../../shared/booking";
-import { api, ApiError } from "../lib/api";
+import { api } from "../lib/api";
+import { errorText } from "../lib/formErrors";
+import { useDocumentTitle } from "../lib/title";
 
-const TURNSTILE_SRC = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
-
-function TurnstileBox({ siteKey, onToken }: { siteKey: string; onToken: (t: string | undefined) => void }) {
-  const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    let cancelled = false;
-    const render = () => {
-      if (cancelled || !ref.current || !window.turnstile) return;
-      ref.current.replaceChildren();
-      window.turnstile.render(ref.current, { sitekey: siteKey, callback: (t: string) => onToken(t), "expired-callback": () => onToken(undefined) });
-    };
-    if (window.turnstile) {
-      render();
-      return () => {
-        cancelled = true;
-      };
-    }
-    let script = document.querySelector<HTMLScriptElement>(`script[src="${TURNSTILE_SRC}"]`);
-    if (!script) {
-      script = document.createElement("script");
-      script.src = TURNSTILE_SRC;
-      script.async = true;
-      document.head.appendChild(script);
-    }
-    script.addEventListener("load", render);
-    return () => {
-      cancelled = true;
-      script?.removeEventListener("load", render);
-    };
-  }, [siteKey, onToken]);
-  return <div ref={ref} className="min-h-[65px]" />;
-}
+const BOOKING_LABELS: Record<string, string> = {
+  name: "Name",
+  email: "Work email",
+  company: "Company",
+  notes: "Notes",
+  start_at: "Time slot",
+};
 
 interface PublicBookingData {
   workspace_name: string;
@@ -95,6 +73,7 @@ export function PublicBookingPage() {
     queryFn: () => api<PublicBookingData>(`/public/book/${wid}/${token}`),
     retry: publicRetry,
   });
+  useDocumentTitle(q.data?.link.title);
 
   const days = useMemo(() => (q.data ? buildAvailableDays(q.data.link, q.data.busy) : []), [q.data]);
   const [selectedDay, setSelectedDay] = useState<string>("");
@@ -104,12 +83,13 @@ export function PublicBookingPage() {
   const [company, setCompany] = useState("");
   const [notes, setNotes] = useState("");
   const [hp, setHp] = useState("");
-  const [turnstileToken, setTurnstileToken] = useState<string | undefined>(undefined);
+  const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
   const [confirmed, setConfirmed] = useState<BookingResult | null>(null);
 
   const activeDay = days.find((d) => d.dateKey === selectedDay) ?? days[0];
 
-  const handleTurnstile = useCallback((t: string | undefined) => setTurnstileToken(t), []);
+  const handleTurnstile = useCallback((t: string | null) => setTurnstileToken(t), []);
 
   const submit = useMutation({
     mutationFn: () =>
@@ -120,11 +100,15 @@ export function PublicBookingPage() {
           company: company.trim() || undefined,
           notes: notes.trim() || undefined,
           start_at: selectedSlot,
-          turnstile_token: turnstileToken,
+          turnstile_token: turnstileToken ?? undefined,
           _hp: hp,
         },
       }),
     onSuccess: (res) => setConfirmed(res),
+    onError: () => {
+      setTurnstileToken(null);
+      setAttempt((n) => n + 1);
+    },
   });
 
   const downloadIcs = () => {
@@ -280,8 +264,8 @@ export function PublicBookingPage() {
                 <Field label="Anything we should prepare? (optional)">
                   {(p) => <Textarea {...p} rows={3} maxLength={1000} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Topics, goals, or questions…" />}
                 </Field>
-                {turnstile_site_key && <TurnstileBox siteKey={turnstile_site_key} onToken={handleTurnstile} />}
-                {submit.error && <p className="text-xs text-danger">{submit.error instanceof ApiError ? submit.error.message : "Couldn't reach the server. Check your connection and try again."}</p>}
+                {turnstile_site_key && <Turnstile siteKey={turnstile_site_key} onToken={handleTurnstile} resetKey={attempt} />}
+                {submit.error && <p role="alert" className="text-xs text-danger">{errorText(submit.error, BOOKING_LABELS)}</p>}
                 <Button
                   type="submit"
                   variant="primary"

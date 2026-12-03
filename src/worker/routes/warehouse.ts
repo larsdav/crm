@@ -12,7 +12,8 @@
 import { Hono } from "hono";
 import { neutralizeFormula } from "../../shared/csv-safe";
 import { z } from "zod";
-import { type AppEnv, type Ctx, hasRole, parse, workspaceStub } from "../lib/context";
+import { type AppEnv, type Ctx, hasRole, parse, requirePermission, workspaceStub } from "../lib/context";
+import { SECURITY_EVENT_TYPES } from "../do/workspace";
 import { AppError } from "../lib/errors";
 
 export const warehouse = new Hono<AppEnv>();
@@ -22,11 +23,23 @@ export const WAREHOUSE_TABLES = [
   "field_defs", "object_defs", "records", "products", "quotes", "quote_lines", "events",
 ] as const;
 
+const SECURITY_EVENT_SET = new Set<string>(SECURITY_EVENT_TYPES);
 const stub = (c: Ctx) => workspaceStub(c.env, c.get("membership").workspace_id);
-/** API keys (any role) or admins: the same people who can already read everything or export it. */
-function requireWarehouseAccess(c: Ctx) {
-  if (c.get("apiKey")) return;
-  if (!hasRole(c.get("membership").role, "admin")) throw new AppError("forbidden", "Only admins (or API keys) can use the warehouse feed");
+/**
+ * Admins always have access. Non-admin API keys require the workspace's export permission and are
+ * blocked when owner-only visibility is enabled (warehouse tables are workspace-wide).
+ */
+async function requireWarehouseAccess(c: Ctx) {
+  if (hasRole(c.get("membership").role, "admin")) return;
+  if (c.get("apiKey")) {
+    await requirePermission(c, "export");
+    const { visibility_mode } = await stub(c).visibilityMode();
+    if (visibility_mode === "owner_only") {
+      throw new AppError("forbidden", "Warehouse feeds require admin access when owner-only visibility is enabled");
+    }
+    return;
+  }
+  throw new AppError("forbidden", "Only admins (or API keys) can use the warehouse feed");
 }
 
 /** RFC 4180 field: quote when needed; objects become JSON text. */
@@ -37,8 +50,8 @@ export function csvField(v: unknown): string {
   return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
-warehouse.get("/warehouse/tables", (c) => {
-  requireWarehouseAccess(c);
+warehouse.get("/warehouse/tables", async (c) => {
+  await requireWarehouseAccess(c);
   const base = new URL(c.req.url).origin;
   return c.json({
     tables: WAREHOUSE_TABLES.map((t) => ({ name: t, csv: `${base}/api/w/${c.get("membership").workspace_id}/warehouse/${t}.csv` })),
@@ -48,9 +61,10 @@ warehouse.get("/warehouse/tables", (c) => {
 });
 
 warehouse.get("/warehouse/:file{[a-z_]+\\.csv}", async (c) => {
-  requireWarehouseAccess(c);
+  await requireWarehouseAccess(c);
   const table = c.req.param("file").replace(/\.csv$/, "");
   if (!(WAREHOUSE_TABLES as readonly string[]).includes(table)) throw new AppError("not_found", "Unknown table");
+  const isAdmin = hasRole(c.get("membership").role, "admin");
   const s = stub(c);
   const enc = new TextEncoder();
   let after: unknown[] | null = null;
@@ -65,7 +79,16 @@ warehouse.get("/warehouse/:file{[a-z_]+\\.csv}", async (c) => {
         header = page.rows[0] ? Object.keys(page.rows[0]) : ((await s.tableColumns(table)) as string[]);
         out += `${header.map(csvField).join(",")}\r\n`;
       }
-      for (const r of page.rows) out += `${header.map((k) => csvField(r[k])).join(",")}\r\n`;
+      for (const r of page.rows) {
+        if (
+          table === "events" &&
+          !isAdmin &&
+          (SECURITY_EVENT_SET.has(String(r.type ?? "")) || r.object_type === "webhooks" || r.object_type === "automations")
+        ) {
+          continue;
+        }
+        out += `${header.map((k) => csvField(r[k])).join(",")}\r\n`;
+      }
       if (out) controller.enqueue(enc.encode(out));
       after = page.next;
       if (!after) done = true;
@@ -81,7 +104,8 @@ warehouse.get("/warehouse/:file{[a-z_]+\\.csv}", async (c) => {
 });
 
 warehouse.get("/changes", async (c) => {
-  requireWarehouseAccess(c);
+  await requireWarehouseAccess(c);
   const q = parse(z.object({ after: z.coerce.number().int().min(0).default(0), limit: z.coerce.number().int().min(1).max(5000).default(1000) }), c.req.query());
-  return c.json(await stub(c).changesSince(q.after, q.limit));
+  const includeSecurityEvents = hasRole(c.get("membership").role, "admin");
+  return c.json(await stub(c).changesSince(q.after, q.limit, includeSecurityEvents));
 });

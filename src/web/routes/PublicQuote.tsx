@@ -1,11 +1,16 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { PublicUnavailable, publicRetry } from "../components/PublicUnavailable";
 import { useParams } from "@tanstack/react-router";
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { PoweredByLegalFooter } from "../components/LegalFooter";
+import { Turnstile } from "../components/Turnstile";
 import { Button, Dialog, Field, Input, Spinner, Textarea } from "../components/ui";
-import { api, ApiError } from "../lib/api";
+import { api } from "../lib/api";
+import { errorText } from "../lib/formErrors";
 import { money } from "../lib/format";
+import { useDocumentTitle } from "../lib/title";
+
+const DECISION_LABELS: Record<string, string> = { name: "Your full name", email: "Email", note: "Note", signature_data: "Signature" };
 
 interface PublicQuoteData {
   workspace_name: string;
@@ -67,6 +72,7 @@ export function PublicQuotePage() {
     queryFn: () => api<PublicQuoteData>(`/public/quotes/${wid}/${token}`),
     retry: publicRetry,
   });
+  useDocumentTitle(q.data ? `Quote Q-${q.data.quote.number}` : null);
 
   const decide = useMutation({
     mutationFn: (action: "accept" | "decline") =>
@@ -330,11 +336,11 @@ export function PublicQuotePage() {
             </div>
           )}
           {q.data.turnstile_site_key && (
-            <QuoteTurnstile siteKey={q.data.turnstile_site_key} onToken={setTurnstileToken} resetKey={attempt} />
+            <Turnstile siteKey={q.data.turnstile_site_key} onToken={setTurnstileToken} resetKey={attempt} />
           )}
           {decide.error && (
             <p role="alert" className="text-sm text-danger">
-              {decide.error instanceof ApiError ? decide.error.message : "Could not record your response. Please try again."}
+              {errorText(decide.error, DECISION_LABELS)}
             </p>
           )}
           <div className="flex justify-end gap-2">
@@ -443,40 +449,4 @@ function SignaturePad({ onChange }: { onChange: (dataUrl: string | null) => void
       </div>
     </div>
   );
-}
-
-const TURNSTILE_SRC = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
-function QuoteTurnstile({ siteKey, onToken, resetKey }: { siteKey: string; onToken: (t: string | null) => void; resetKey: number }) {
-  const ref = useRef<HTMLDivElement>(null);
-  const widget = useRef<string | null>(null);
-  useEffect(() => {
-    let cancelled = false;
-    const render = () => {
-      if (cancelled || !ref.current || !window.turnstile) return;
-      ref.current.replaceChildren();
-      widget.current = window.turnstile.render(ref.current, {
-        sitekey: siteKey,
-        callback: (t) => onToken(t),
-        "expired-callback": () => onToken(null),
-      });
-    };
-    if (window.turnstile) render();
-    else {
-      let s = document.querySelector<HTMLScriptElement>(`script[src="${TURNSTILE_SRC}"]`);
-      if (!s) {
-        s = document.createElement("script");
-        s.src = TURNSTILE_SRC;
-        s.async = true;
-        document.head.appendChild(s);
-      }
-      s.addEventListener("load", render, { once: true });
-    }
-    return () => {
-      cancelled = true;
-    };
-  }, [siteKey, onToken]);
-  useEffect(() => {
-    if (resetKey > 0 && widget.current && window.turnstile) window.turnstile.reset(widget.current);
-  }, [resetKey]);
-  return <div ref={ref} className="min-h-[65px]" />;
 }

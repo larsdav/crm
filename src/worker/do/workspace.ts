@@ -1002,11 +1002,14 @@ export class WorkspaceDO extends DurableObject<Env> {
   }
 
   /** Change feed for warehouses: every event after a sequence number, oldest first. */
-  async changesSince(after: number, limit: number): Promise<{ items: Values[]; next_after: number; has_more: boolean }> {
+  async changesSince(after: number, limit: number, includeSecurityEvents = true): Promise<{ items: Values[]; next_after: number; has_more: boolean }> {
+    const securityFilter = includeSecurityEvents
+      ? ""
+      : ` AND type NOT IN (${SECURITY_EVENT_TYPES.map(() => "?").join(",")}) AND object_type NOT IN ('webhooks', 'automations')`;
+    const args: SqlStorageValue[] = includeSecurityEvents ? [after, limit + 1] : [after, ...SECURITY_EVENT_TYPES, limit + 1];
     const rows = this.rows(
-      `SELECT seq, type, object_type, object_id, actor_id, data AS changes, at FROM events WHERE seq > ? ORDER BY seq LIMIT ?`,
-      after,
-      limit + 1,
+      `SELECT seq, type, object_type, object_id, actor_id, data AS changes, at FROM events WHERE seq > ?${securityFilter} ORDER BY seq LIMIT ?`,
+      ...args,
     ).map((r) => ({ ...r, changes: typeof r.changes === "string" ? JSON.parse(r.changes) : r.changes }) as Values);
     const items = rows.slice(0, limit);
     return { items, next_after: items.length ? (items[items.length - 1].seq as number) : after, has_more: rows.length > limit };
@@ -1156,7 +1159,7 @@ export class WorkspaceDO extends DurableObject<Env> {
         if (type === "tasks" && !data.assignee_id) data = { ...data, assignee_id: actor.id };
         else if (type !== "tasks" && !data.owner_id) data = { ...data, owner_id: actor.id };
       }
-      const newId = this.insertRecord(type, data, actor);
+      const newId = this.insertRecord(type, data, actor, viewer);
       if (type === "tasks" && typeof data.assignee_id === "string" && data.assignee_id && data.assignee_id !== actor.id) {
         notifyAssignee = { userId: data.assignee_id, title: String(data.title ?? "New task") };
       }
@@ -1186,7 +1189,7 @@ export class WorkspaceDO extends DurableObject<Env> {
       if (expectedVersion !== undefined && current.version !== expectedVersion) {
         throw new AppError("conflict", "This record was changed by someone else. Reload to see the latest version.");
       }
-      const values = this.prepareValues(type, patch, current);
+      const values = this.prepareValues(type, patch, current, viewer);
       const sets: string[] = [];
       const args: SqlStorageValue[] = [];
       for (const [k, v] of Object.entries(values)) {
@@ -2784,17 +2787,20 @@ export class WorkspaceDO extends DurableObject<Env> {
   // ---------------------------------------------------------------- company directory
 
   /** Which directory listings are already companies here: linked before, or same website domain. */
-  async directoryMatches(places: { id: string; domain: string | null }[]): Promise<Record<string, string>> {
+  async directoryMatches(places: { id: string; domain: string | null }[], viewer?: ViewerScope): Promise<Record<string, string>> {
     const out: Record<string, string> = {};
     if (!places.length) return out;
+    const ownerOnly = this.isOwnerOnly(viewer);
     const byExternal = new Map<string, string>();
     for (let i = 0; i < places.length; i += 50) {
       const ids = places.slice(i, i + 50).map((p) => p.id);
+      const ownerClause = ownerOnly ? " AND c.owner_id = ?" : "";
+      const args: SqlStorageValue[] = ownerOnly ? [...ids, viewer!.userId] : ids;
       for (const r of this.sql
         .exec(
           `SELECT m.external_id, c.id FROM import_map m JOIN companies c ON c.id = m.object_id AND c.deleted_at IS NULL
-           WHERE m.source = 'directory' AND m.object_type = 'companies' AND m.external_id IN (${ids.map(() => "?").join(",")})`,
-          ...ids,
+           WHERE m.source = 'directory' AND m.object_type = 'companies' AND m.external_id IN (${ids.map(() => "?").join(",")})${ownerClause}`,
+          ...args,
         )
         .toArray()) {
         byExternal.set(r.external_id as string, r.id as string);
@@ -2804,8 +2810,10 @@ export class WorkspaceDO extends DurableObject<Env> {
     const byDomain = new Map<string, string>();
     for (let i = 0; i < needDomain.length; i += 50) {
       const domains = needDomain.slice(i, i + 50);
+      const ownerClause = ownerOnly ? " AND owner_id = ?" : "";
+      const args: SqlStorageValue[] = ownerOnly ? [...domains, viewer!.userId] : domains;
       for (const r of this.sql
-        .exec(`SELECT domain, id FROM companies WHERE deleted_at IS NULL AND domain IN (${domains.map(() => "?").join(",")})`, ...domains)
+        .exec(`SELECT domain, id FROM companies WHERE deleted_at IS NULL AND domain IN (${domains.map(() => "?").join(",")})${ownerClause}`, ...args)
         .toArray()) {
         byDomain.set(r.domain as string, r.id as string);
       }
@@ -2825,11 +2833,14 @@ export class WorkspaceDO extends DurableObject<Env> {
   async addFromDirectory(
     places: { id: string; name: string; category: string | null; domain: string | null; phone: string | null; street: string | null; city: string | null; state: string | null; postal_code: string | null; industry: string }[],
     actor: Actor,
+    viewer?: ViewerScope,
   ): Promise<{ place_id: string; company_id: string; created: boolean }[]> {
     const results: { place_id: string; company_id: string; created: boolean }[] = [];
+    const ownerOnly = this.isOwnerOnly(viewer);
+    const assignOwner = this.getVisibilityModeSync() === "owner_only";
     this.ctx.storage.transactionSync(() => {
       for (const p of places) {
-        const data = {
+        const data: Values = {
           name: p.name,
           domain: p.domain,
           industry: p.industry,
@@ -2838,27 +2849,30 @@ export class WorkspaceDO extends DurableObject<Env> {
           city: p.city,
           state: p.state,
           postal_code: p.postal_code,
+          ...(assignOwner ? { owner_id: actor.id } : {}),
         };
         const linked = this.sql
           .exec(
-            `SELECT c.id FROM import_map m JOIN companies c ON c.id = m.object_id AND c.deleted_at IS NULL
+            `SELECT c.id, c.owner_id FROM import_map m JOIN companies c ON c.id = m.object_id AND c.deleted_at IS NULL
              WHERE m.source = 'directory' AND m.object_type = 'companies' AND m.external_id = ?`,
             p.id,
           )
           .toArray()[0];
         const existing =
           linked ??
-          (p.domain ? this.sql.exec(`SELECT id FROM companies WHERE domain = ? AND deleted_at IS NULL`, p.domain).toArray()[0] : undefined) ??
+          (p.domain ? this.sql.exec(`SELECT id, owner_id FROM companies WHERE domain = ? AND deleted_at IS NULL`, p.domain).toArray()[0] : undefined) ??
           (p.city
-            ? this.sql.exec(`SELECT id FROM companies WHERE lower(name) = lower(?) AND lower(coalesce(city, '')) = lower(?) AND deleted_at IS NULL LIMIT 1`, p.name, p.city).toArray()[0]
+            ? this.sql.exec(`SELECT id, owner_id FROM companies WHERE lower(name) = lower(?) AND lower(coalesce(city, '')) = lower(?) AND deleted_at IS NULL LIMIT 1`, p.name, p.city).toArray()[0]
             : undefined);
         let id: string;
         if (existing) {
+          // Never mutate or disclose a company owned by another rep in owner-only mode.
+          if (ownerOnly && existing.owner_id !== viewer!.userId) continue;
           id = existing.id as string;
-          const { name: _n, ...rest } = data;
+          const { name: _n, owner_id: _o, ...rest } = data;
           this.fillEmpty("companies", id, rest, actor);
         } else {
-          id = this.insertRecord("companies", data, actor);
+          id = this.insertRecord("companies", data, actor, viewer);
         }
         this.sql.exec(`INSERT OR REPLACE INTO import_map (source, object_type, external_id, object_id) VALUES ('directory', 'companies', ?, ?)`, p.id, id);
         results.push({ place_id: p.id, company_id: id, created: !existing });
@@ -2871,9 +2885,11 @@ export class WorkspaceDO extends DurableObject<Env> {
   // ---------------------------------------------------------------- public records
 
   /** Name and state to search public records with. */
-  async companyIdentity(id: string): Promise<{ name: string; state: string | null } | null> {
-    const co = this.sql.exec(`SELECT name, state FROM companies WHERE id = ? AND deleted_at IS NULL`, id).toArray()[0];
-    return co ? { name: co.name as string, state: (co.state as string) ?? null } : null;
+  async companyIdentity(id: string, viewer?: ViewerScope): Promise<{ name: string; state: string | null } | null> {
+    const co = this.sql.exec(`SELECT * FROM companies WHERE id = ? AND deleted_at IS NULL`, id).toArray()[0];
+    if (!co) return null;
+    this.assertVisibleTo("companies", co, viewer);
+    return { name: co.name as string, state: (co.state as string) ?? null };
   }
 
   /**
@@ -2881,12 +2897,13 @@ export class WorkspaceDO extends DurableObject<Env> {
    * company, or unlink one with record = null. Empty company fields become
    * suggestions; nothing a person entered is overwritten.
    */
-  async setPublicRecord(id: string, source: string, record: Values | null, actor: { id: string }): Promise<number> {
+  async setPublicRecord(id: string, source: string, record: Values | null, actor: { id: string }, viewer?: ViewerScope): Promise<number> {
     let added = 0;
     let found = false;
     this.ctx.storage.transactionSync(() => {
       const co = this.sql.exec(`SELECT * FROM companies WHERE id = ? AND deleted_at IS NULL`, id).toArray()[0];
       if (!co) return;
+      this.assertVisibleTo("companies", co, viewer);
       found = true;
       const now = Date.now();
       const all = (co.public_records ? JSON.parse(co.public_records as string) : {}) as Record<string, Values>;
@@ -3245,15 +3262,16 @@ export class WorkspaceDO extends DurableObject<Env> {
   /** Pipeline, forecast, win-rate and activity numbers for the dashboard (one currency at a time). */
   async dashboard(opts: { pipeline_id?: string; owner_id?: string; currency?: string }, now = Date.now(), viewer?: ViewerScope): Promise<Values> {
     // Owner-only mode: a member's dashboard covers their own deals, whatever owner filter was asked for.
-    if (this.isOwnerOnly(viewer)) opts = { ...opts, owner_id: viewer!.userId };
+    const ownerOnly = this.isOwnerOnly(viewer);
+    if (ownerOnly) opts = { ...opts, owner_id: viewer!.userId };
     // Every change to CRM data appends an event, so the highest event number
     // tells us whether a cached answer is still right. The hour is in the key
     // because the time windows (months, last 30/90 days) move with the clock.
-    const key = JSON.stringify([opts.pipeline_id ?? null, opts.owner_id ?? null, opts.currency ?? null, Math.floor(now / 3_600_000)]);
+    const key = JSON.stringify([opts.pipeline_id ?? null, opts.owner_id ?? null, opts.currency ?? null, ownerOnly, Math.floor(now / 3_600_000)]);
     const seq = Number(this.sql.exec(`SELECT coalesce(max(seq), 0) AS s FROM events`).one().s);
     const hit = this.dashboardCache.get(key);
     if (hit && hit.seq === seq) return hit.value;
-    const value = this.computeDashboard(opts, now);
+    const value = this.computeDashboard(opts, now, ownerOnly);
     if (this.dashboardCache.size >= 50) this.dashboardCache.clear();
     this.dashboardCache.set(key, { seq, value });
     return value;
@@ -3264,7 +3282,7 @@ export class WorkspaceDO extends DurableObject<Env> {
     return this.dashboardCache.size;
   }
 
-  private computeDashboard(opts: { pipeline_id?: string; owner_id?: string; currency?: string }, now: number): Values {
+  private computeDashboard(opts: { pipeline_id?: string; owner_id?: string; currency?: string }, now: number, ownerOnly = false): Values {
     const pipeline = opts.pipeline_id ?? (this.sql.exec(`SELECT id FROM pipelines ORDER BY position LIMIT 1`).toArray()[0]?.id as string);
     const currencies = this.rows(`SELECT currency, count(*) AS n FROM deals WHERE deleted_at IS NULL GROUP BY currency ORDER BY n DESC`);
     const currency = opts.currency ?? (currencies[0]?.currency as string) ?? "USD";
@@ -3331,7 +3349,7 @@ export class WorkspaceDO extends DurableObject<Env> {
       since,
       ...ownerArg,
     );
-    const goals = this.computeGoalsProgress(currency, opts.owner_id ?? null, now);
+    const goals = this.computeGoalsProgress(currency, opts.owner_id ?? null, now, ownerOnly);
     const won = Number(outcome.won ?? 0);
     const lost = Number(outcome.lost ?? 0);
     return {
@@ -3526,8 +3544,8 @@ export class WorkspaceDO extends DurableObject<Env> {
     }
   }
 
-  private insertRecord(type: ObjectType, input: Values, actor: Actor): string {
-    const values = this.prepareValues(type, input, null);
+  private insertRecord(type: ObjectType, input: Values, actor: Actor, viewer?: ViewerScope): string {
+    const values = this.prepareValues(type, input, null, viewer);
     if (type === "deals") {
       if (!values.pipeline_id) {
         const p = this.sql.exec(`SELECT id FROM pipelines ORDER BY position LIMIT 1`).toArray()[0];
@@ -3559,7 +3577,7 @@ export class WorkspaceDO extends DurableObject<Env> {
   }
 
   /** Validate references, uniqueness and custom fields; returns DB-ready column values. */
-  private prepareValues(type: ObjectType, input: Values, current: Row | null): Values {
+  private prepareValues(type: ObjectType, input: Values, current: Row | null, viewer?: ViewerScope): Values {
     const values: Values = {};
     for (const col of WRITABLE[type]) {
       if (input[col] !== undefined) values[col] = input[col] ?? null;
@@ -3587,9 +3605,19 @@ export class WorkspaceDO extends DurableObject<Env> {
     }
 
     const merged = { ...(current ?? {}), ...values } as Row;
-    if (values.company_id) this.assertExists("companies", values.company_id as string);
-    if (values.person_id) this.assertExists("people", values.person_id as string);
-    if (values.deal_id) this.assertExists("deals", values.deal_id as string);
+    const ownerOnly = this.isOwnerOnly(viewer);
+    if (values.company_id) {
+      this.assertExists("companies", values.company_id as string);
+      if (ownerOnly && values.company_id !== current?.company_id) assertRecordVisibleTo(this.sql, "companies", values.company_id as string, viewer);
+    }
+    if (values.person_id) {
+      this.assertExists("people", values.person_id as string);
+      if (ownerOnly && values.person_id !== current?.person_id) assertRecordVisibleTo(this.sql, "people", values.person_id as string, viewer);
+    }
+    if (values.deal_id) {
+      this.assertExists("deals", values.deal_id as string);
+      if (ownerOnly && values.deal_id !== current?.deal_id) assertRecordVisibleTo(this.sql, "deals", values.deal_id as string, viewer);
+    }
     if (type === "deals" && (values.stage_id || values.pipeline_id) && current) {
       if (values.pipeline_id && !values.stage_id) {
         values.stage_id = this.sql
@@ -3602,6 +3630,9 @@ export class WorkspaceDO extends DurableObject<Env> {
     if (type === "tasks" && (values.related_id || values.related_type)) {
       if (!merged.related_type || !merged.related_id) throw new AppError("validation", "Related record needs a type and id");
       this.assertExists(merged.related_type as ObjectType, merged.related_id as string);
+      if (ownerOnly && (merged.related_type !== current?.related_type || merged.related_id !== current?.related_id)) {
+        assertRecordVisibleTo(this.sql, merged.related_type as ObjectType, merged.related_id as string, viewer);
+      }
     }
     this.assertUnique(type, merged, current?.id as string | undefined);
     return values;
@@ -5154,7 +5185,10 @@ export class WorkspaceDO extends DurableObject<Env> {
 
   // ---------------------------------------------------------------- revenue goals
 
-  async listGoals(): Promise<Values[]> {
+  async listGoals(viewer?: ViewerScope): Promise<Values[]> {
+    if (this.isOwnerOnly(viewer)) {
+      return this.rows(`SELECT * FROM revenue_goals WHERE owner_id = ? ORDER BY period DESC`, viewer!.userId);
+    }
     return this.rows(`SELECT * FROM revenue_goals ORDER BY period DESC, owner_id IS NOT NULL ASC`);
   }
 
@@ -5193,7 +5227,7 @@ export class WorkspaceDO extends DurableObject<Env> {
     this.dashboardCache.clear();
   }
 
-  private computeGoalsProgress(currency: string, ownerId: string | null, now: number): Values[] {
+  private computeGoalsProgress(currency: string, ownerId: string | null, now: number, ownerOnly = false): Values[] {
     const d = new Date(now);
     const y = d.getUTCFullYear();
     const m = d.getUTCMonth(); // 0-11
@@ -5201,20 +5235,29 @@ export class WorkspaceDO extends DurableObject<Env> {
     const q = Math.floor(m / 3) + 1;
     const quarterPeriod = `${y}-Q${q}`;
 
-    const rows = ownerId
-      ? this.rows(
-          `SELECT * FROM revenue_goals WHERE currency = ? AND period IN (?, ?) AND (owner_id = ? OR owner_id IS NULL) ORDER BY period ASC, owner_id IS NOT NULL DESC`,
-          currency,
-          monthPeriod,
-          quarterPeriod,
-          ownerId,
-        )
-      : this.rows(
-          `SELECT * FROM revenue_goals WHERE currency = ? AND period IN (?, ?) ORDER BY period ASC, owner_id IS NOT NULL ASC`,
-          currency,
-          monthPeriod,
-          quarterPeriod,
-        );
+    const rows =
+      ownerId && ownerOnly
+        ? this.rows(
+            `SELECT * FROM revenue_goals WHERE currency = ? AND period IN (?, ?) AND owner_id = ? ORDER BY period ASC`,
+            currency,
+            monthPeriod,
+            quarterPeriod,
+            ownerId,
+          )
+        : ownerId
+          ? this.rows(
+              `SELECT * FROM revenue_goals WHERE currency = ? AND period IN (?, ?) AND (owner_id = ? OR owner_id IS NULL) ORDER BY period ASC, owner_id IS NOT NULL DESC`,
+              currency,
+              monthPeriod,
+              quarterPeriod,
+              ownerId,
+            )
+          : this.rows(
+              `SELECT * FROM revenue_goals WHERE currency = ? AND period IN (?, ?) ORDER BY period ASC, owner_id IS NOT NULL ASC`,
+              currency,
+              monthPeriod,
+              quarterPeriod,
+            );
 
     return rows.map((g) => {
       const period = String(g.period);
@@ -6344,12 +6387,22 @@ export class WorkspaceDO extends DurableObject<Env> {
 
   // ---------------------------------------------------------------- scheduled report emails
 
-  async listReportSchedules(): Promise<Values[]> {
-    return this.rows(
-      `SELECT rs.*, r.name AS report_name, r.spec AS report_spec
-       FROM report_schedules rs JOIN reports r ON r.id = rs.report_id
-       ORDER BY rs.created_at DESC`,
-    ).map((r) => ({
+  async listReportSchedules(viewer?: ViewerScope): Promise<Values[]> {
+    const ownerOnly = this.isOwnerOnly(viewer);
+    const rows = ownerOnly
+      ? this.rows(
+          `SELECT rs.*, r.name AS report_name, r.spec AS report_spec
+           FROM report_schedules rs JOIN reports r ON r.id = rs.report_id
+           WHERE rs.created_by = ?
+           ORDER BY rs.created_at DESC`,
+          viewer!.userId,
+        )
+      : this.rows(
+          `SELECT rs.*, r.name AS report_name, r.spec AS report_spec
+           FROM report_schedules rs JOIN reports r ON r.id = rs.report_id
+           ORDER BY rs.created_at DESC`,
+        );
+    return rows.map((r) => ({
       id: r.id,
       report_id: r.report_id,
       report_name: r.report_name,

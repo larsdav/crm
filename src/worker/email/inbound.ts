@@ -315,11 +315,11 @@ async function handleReply(message: ForwardableEmailMessage, env: Env, workspace
       content: a.content as ArrayBuffer,
     }));
   await sendMail(env, {
-    from: { email: `${alias}@${env.INBOUND_DOMAIN}`, name: `${from.name || from.email} via CRM` },
+    from: { email: `${alias}@${env.INBOUND_DOMAIN}`, name: `${from.name || from.email} via Clearline` },
     to: rep.email,
     replyTo: from.name ? { email: from.email, name: from.name } : from.email,
     subject,
-    text: `${text}\n\n—\nReply from ${from.name ? `${from.name} <${from.email}>` : from.email} to an email you sent from the CRM. ${note} Replying to this email goes straight to them.`,
+    text: `${text}\n\n—\nReply from ${from.name ? `${from.name} <${from.email}>` : from.email} to an email you sent from Clearline. ${note} Replying to this email goes straight to them.`,
     ...(attachments.length ? { attachments } : {}),
   });
 }

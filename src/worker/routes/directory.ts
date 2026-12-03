@@ -6,7 +6,8 @@ import { Hono } from "hono";
 import { z } from "zod";
 import { categoryLabel, DIRECTORY_ATTRIBUTION } from "../../shared/directory";
 import { ftsQuery } from "../do/workspace";
-import { type AppEnv, jsonBody, parse, requireRole, workspaceStub } from "../lib/context";
+import type { ViewerScope } from "../do/visibility";
+import { type AppEnv, jsonBody, parse, requireRole, viewerOf, workspaceStub } from "../lib/context";
 import { AppError } from "../lib/errors";
 
 export const directory = new Hono<AppEnv>();
@@ -75,17 +76,20 @@ directory.get("/directory/search", async (c) => {
   const q = parse(searchQuery, c.req.query());
   const rl = await c.env.RL_SEARCH.limit({ key: `user:${c.get("user").id}` });
   if (!rl.success) throw new AppError("rate_limited", "Slow down a little");
-  return c.json(await searchDirectory(c.env, c.get("membership").workspace_id, q));
+  return c.json(await searchDirectory(c.env, c.get("membership").workspace_id, q, viewerOf(c)));
 });
 
 /** Search the directory and mark listings already in this workspace's CRM. */
-export async function searchDirectory(env: Env, workspaceId: string, q: SearchQuery) {
+export async function searchDirectory(env: Env, workspaceId: string, q: SearchQuery, viewer?: ViewerScope) {
   const built = buildSearch(q);
   if (!built) return { items: [], page: q.page, has_more: false };
   const rows = (await env.DIRECTORY.prepare(built.sql).bind(...built.args).all<Record<string, unknown> & { id: string; domain: string | null; domain_shared: number; category: string | null }>()).results;
   const items = rows.slice(0, PAGE_SIZE);
   const matches = items.length
-    ? ((await workspaceStub(env, workspaceId).directoryMatches(items.map((p) => ({ id: p.id, domain: p.domain_shared ? null : p.domain })))) as Record<string, string>)
+    ? ((await workspaceStub(env, workspaceId).directoryMatches(
+        items.map((p) => ({ id: p.id, domain: p.domain_shared ? null : p.domain })),
+        viewer,
+      )) as Record<string, string>)
     : {};
   return {
     items: items.map((p) => ({ ...p, category_label: categoryLabel(p.category), company_id: matches[p.id] ?? null })),
@@ -99,10 +103,10 @@ export const addInput = z.object({ ids: z.array(z.string().uuid().or(z.string().
 directory.post("/directory/add", async (c) => {
   requireRole(c, "member");
   const { ids } = parse(addInput, await jsonBody(c, 20_000));
-  return c.json(await addToCrm(c.env, c.get("membership").workspace_id, ids, c.get("user").id));
+  return c.json(await addToCrm(c.env, c.get("membership").workspace_id, ids, c.get("user").id, viewerOf(c)));
 });
 
-export async function addToCrm(env: Env, workspaceId: string, ids: string[], actorId: string) {
+export async function addToCrm(env: Env, workspaceId: string, ids: string[], actorId: string, viewer?: ViewerScope) {
   const rows = (
     await env.DIRECTORY.prepare(
       `SELECT id, name, category, CASE WHEN domain_shared = 1 THEN NULL ELSE domain END AS domain, phone, street, city, state, postal_code
@@ -115,6 +119,7 @@ export async function addToCrm(env: Env, workspaceId: string, ids: string[], act
   const added = (await workspaceStub(env, workspaceId).addFromDirectory(
     rows.map((r) => ({ ...r, industry: categoryLabel(r.category) })),
     { id: actorId },
+    viewer,
   )) as { place_id: string; company_id: string; created: boolean }[];
   return { added: added.filter((a) => a.created).length, linked: added.filter((a) => !a.created).length, items: added };
 }

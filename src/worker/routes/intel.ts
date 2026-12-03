@@ -80,7 +80,7 @@ intel.get("/companies/:id/public-records/search", async (c) => {
   requireRole(c, "member");
   const id = recordId(c);
   const q = parse(z.object({ q: z.string().trim().min(2).max(120).optional(), state: z.string().regex(/^[A-Z]{2}$/).optional() }), c.req.query());
-  const co = await stub(c).companyIdentity(id);
+  const co = await stub(c).companyIdentity(id, viewerOf(c));
   if (!co) throw new AppError("not_found", "Not found");
   await recordsBudget(c);
   const name = q.q ?? co.name;
@@ -92,20 +92,21 @@ const SOURCE = z.enum(RECORD_SOURCES as [RecordSource, ...RecordSource[]]);
 intel.post("/companies/:id/public-records", async (c) => {
   requireRole(c, "member");
   const id = recordId(c);
+  const v = viewerOf(c);
   const body = parse(z.object({ source: SOURCE, id: z.string().trim().min(1).max(20) }), await jsonBody(c, 1000));
   if (body.source === "sam" && !samEnabled(c.env)) throw new AppError("validation", "SAM.gov lookups need a SAM.gov API key");
-  if (!(await stub(c).companyIdentity(id))) throw new AppError("not_found", "Not found");
+  if (!(await stub(c).companyIdentity(id, v))) throw new AppError("not_found", "Not found");
   await recordsBudget(c);
   const record = await fetchPublicRecord(c.env, body.source, body.id);
   if (!record) throw new AppError("not_found", "That record wasn't found at the source");
-  const suggestions = await stub(c).setPublicRecord(id, body.source, record as never, { id: c.get("user").id });
-  return c.json({ suggestions, company: await stub(c).get("companies", id, viewerOf(c)) });
+  const suggestions = await stub(c).setPublicRecord(id, body.source, record as never, { id: c.get("user").id }, v);
+  return c.json({ suggestions, company: await stub(c).get("companies", id, v) });
 });
 
 intel.delete("/companies/:id/public-records/:source", async (c) => {
   requireRole(c, "member");
   const source = parse(SOURCE, c.req.param("source"));
-  await stub(c).setPublicRecord(recordId(c), source, null, { id: c.get("user").id });
+  await stub(c).setPublicRecord(recordId(c), source, null, { id: c.get("user").id }, viewerOf(c));
   return c.json({ ok: true });
 });
 

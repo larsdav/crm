@@ -93,7 +93,7 @@ export function Shell() {
     queryKey: ["w", wid, "sample-data"],
     queryFn: () => api<{ has_sample_data: boolean }>(`/w/${wid}/sample-data`),
     enabled: Boolean(ws),
-    staleTime: 60_000,
+    staleTime: Infinity,
   });
   const [bannerDismissed, setBannerDismissed] = useState(false);
   const clearSample = useMutation({
@@ -218,7 +218,7 @@ export function Shell() {
               ))}
               <option value="__new">+ New workspace</option>
             </select>
-            <NotificationsBell wid={wid} align="left" />
+            {isDesktop && <NotificationsBell wid={wid} align="left" />}
             <Button variant="ghost" className="w-9 shrink-0 px-0 md:hidden" onClick={closeNav} aria-label="Close navigation">
               ✕
             </Button>
@@ -304,7 +304,7 @@ export function Shell() {
             </Button>
             <span className="truncate font-semibold">{ws.name}</span>
             <div className="ml-auto flex items-center gap-1">
-              <NotificationsBell wid={wid} align="right" />
+              {!isDesktop && <NotificationsBell wid={wid} align="right" />}
               <Button variant="ghost" className="w-10 px-0" onClick={() => setPalette(true)} aria-label="Search">
                 🔍
               </Button>

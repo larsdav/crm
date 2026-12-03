@@ -100,7 +100,7 @@ function samlResponse(opts: { inResponseTo: string; email: string; key?: string;
  * The IdP's form post to the ACS URL (cross-site: the IdP's origin, not ours), from the browser
  * holding `browserCookie` (the nonce cookie set by /start), or from one without it.
  */
-async function postAcs(samlResponseB64: string, browserCookie: string | null, relay = "") {
+async function postAcs(samlResponseB64: string, browserCookie: string | null, relay = "", ip = nextIp()) {
   const body = new URLSearchParams({ SAMLResponse: samlResponseB64, RelayState: relay }).toString();
   const res = await exports.default.fetch(`${ORIGIN}/api/auth/sso/${connId}/acs`, {
     method: "POST",
@@ -108,6 +108,7 @@ async function postAcs(samlResponseB64: string, browserCookie: string | null, re
     headers: {
       "content-type": "application/x-www-form-urlencoded",
       "content-length": String(body.length),
+      "cf-connecting-ip": ip,
       origin: "https://idp.acme-sso.example",
       ...(browserCookie ? { cookie: browserCookie } : {}),
     },
@@ -267,7 +268,7 @@ describe("SAML single sign-on", () => {
     const big = await exports.default.fetch(`${ORIGIN}/api/auth/sso/${connId}/acs`, {
       method: "POST",
       redirect: "manual",
-      headers: { "content-type": "application/x-www-form-urlencoded", "content-length": "5000000", cookie: started.cookie },
+      headers: { "content-type": "application/x-www-form-urlencoded", "content-length": "5000000", "cf-connecting-ip": nextIp(), cookie: started.cookie },
       body: "SAMLResponse=x",
     });
     expect(big.headers.get("location")).toBe("/login?error=sso_failed");
