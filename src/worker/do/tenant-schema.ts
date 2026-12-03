@@ -777,4 +777,35 @@ export const TENANT_MIGRATIONS: string[] = [
   CREATE INDEX events_type ON events(type, seq);
   CREATE INDEX events_actor ON events(actor_id, seq);
   `,
+  /* 24: large workspaces. Indexes for the pipeline board, the task tabs, the dashboard, goals and
+     leaderboard, quote reminders, nightly clean-up, and merge/erase; and every email in lowercase,
+     so a lookup by address can use the people_email index. */ `
+  CREATE INDEX deals_pipeline_updated ON deals(pipeline_id, updated_at DESC, id DESC) WHERE deleted_at IS NULL;
+  CREATE INDEX deals_pipeline_amount ON deals(pipeline_id, amount_minor DESC) WHERE deleted_at IS NULL;
+  CREATE INDEX deals_pipeline_closed ON deals(pipeline_id, closed_at) WHERE deleted_at IS NULL AND closed_at IS NOT NULL;
+  CREATE INDEX deals_closed_time ON deals(coalesce(closed_at, stage_changed_at, updated_at)) WHERE deleted_at IS NULL;
+  CREATE INDEX deals_currency_close ON deals(currency, close_date) WHERE deleted_at IS NULL;
+  CREATE INDEX deals_company_updated ON deals(company_id, updated_at DESC, id DESC) WHERE deleted_at IS NULL;
+  CREATE INDEX people_company_updated ON people(company_id, updated_at DESC, id DESC) WHERE deleted_at IS NULL;
+  CREATE INDEX tasks_open_assignee_due ON tasks(assignee_id, coalesce(due_at, 9007199254740991), id) WHERE deleted_at IS NULL AND done_at IS NULL;
+  CREATE INDEX tasks_done_updated ON tasks(updated_at DESC, id DESC) WHERE deleted_at IS NULL AND done_at IS NOT NULL;
+  CREATE INDEX tasks_done_assignee ON tasks(assignee_id, updated_at DESC, id DESC) WHERE deleted_at IS NULL AND done_at IS NOT NULL;
+  CREATE INDEX tasks_done_at ON tasks(done_at) WHERE deleted_at IS NULL AND done_at IS NOT NULL;
+  CREATE INDEX activities_recent ON activities(occurred_at, type, actor_id) WHERE deleted_at IS NULL;
+  CREATE INDEX quotes_expiry ON quotes(valid_until) WHERE deleted_at IS NULL AND status = 'sent' AND expiry_nudged_at IS NULL;
+  CREATE INDEX seq_enroll_sequence ON sequence_enrollments(sequence_id, status);
+  CREATE INDEX suggestions_activity ON suggestions(activity_id);
+  CREATE INDEX suggestions_resolved ON suggestions(resolved_at) WHERE status <> 'open';
+  CREATE INDEX notifications_created ON notifications(created_at);
+  CREATE INDEX notifications_read ON notifications(read_at) WHERE read_at IS NOT NULL;
+  CREATE INDEX ai_cache_created ON ai_cache(created_at);
+  CREATE INDEX email_tracking_person ON email_tracking(person_id);
+  CREATE INDEX bookings_person ON bookings(person_id) WHERE person_id IS NOT NULL;
+  -- Older versions could store an address with capitals. Two live people can't share an address,
+  -- so a row is left as it is when its lowercase form is already taken.
+  UPDATE people SET email = lower(trim(email))
+  WHERE email IS NOT NULL AND email <> lower(trim(email))
+    AND (deleted_at IS NOT NULL OR NOT EXISTS (
+      SELECT 1 FROM people o WHERE o.email = lower(trim(people.email)) AND o.deleted_at IS NULL AND o.id <> people.id));
+  `,
 ];

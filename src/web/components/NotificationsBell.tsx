@@ -67,7 +67,7 @@ export function NotificationsBell({ wid, align = "left" }: { wid: string; align?
     <div ref={wrapRef} className="relative">
       <button
         type="button"
-        aria-label={unread ? `Notifications (${unread} unread)` : "Notifications"}
+        aria-label={unread ? `Notifications (${unread > 99 ? "99+" : unread} unread)` : "Notifications"}
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
         className="relative flex size-8 items-center justify-center rounded-md text-muted hover:bg-surface-2 hover:text-fg"

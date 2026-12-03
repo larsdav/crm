@@ -173,18 +173,30 @@ const SORTS = {
   due_asc: { expr: () => "coalesce(t.due_at, 9007199254740991)", dir: "ASC" },
 } as const;
 
-const SELECT: Record<ObjectType, string> = {
-  people: `SELECT t.*, c.name AS company_name FROM people t LEFT JOIN companies c ON c.id = t.company_id`,
-  companies: `SELECT t.*, (SELECT count(*) FROM people p WHERE p.company_id = t.id AND p.deleted_at IS NULL) AS people_count,
-              (SELECT count(*) FROM deals d WHERE d.company_id = t.id AND d.deleted_at IS NULL) AS deals_count FROM companies t`,
-  deals: `SELECT t.*, s.name AS stage_name, s.kind AS stage_kind, s.probability AS stage_probability, s.rotting_days AS stage_rotting_days,
-          c.name AS company_name, p.first_name || coalesce(' ' || p.last_name, '') AS person_name,
-          p.email AS person_email, p.first_name AS person_first_name, p.last_name AS person_last_name,
-          (SELECT count(*) FROM tasks k WHERE k.related_type = 'deals' AND k.related_id = t.id AND k.done_at IS NULL AND k.deleted_at IS NULL) AS open_tasks,
+/**
+ * Per-record counts that cost a lookup each. List-style reads work them out only for the rows they
+ * return (`withCounts`), never for every row that matches before sorting and limiting.
+ * contact_count looks at the people on the deal's latest 50 activities, so a deal with years of
+ * email doesn't read every one of them.
+ */
+const COUNTS: Partial<Record<ObjectType, string>> = {
+  companies: `(SELECT count(*) FROM people p WHERE p.company_id = t.id AND p.deleted_at IS NULL) AS people_count,
+              (SELECT count(*) FROM deals d WHERE d.company_id = t.id AND d.deleted_at IS NULL) AS deals_count`,
+  deals: `(SELECT count(*) FROM tasks k WHERE k.related_type = 'deals' AND k.related_id = t.id AND k.done_at IS NULL AND k.deleted_at IS NULL) AS open_tasks,
           (SELECT count(*) FROM (SELECT t.person_id AS pid WHERE t.person_id IS NOT NULL
              UNION SELECT dp.person_id FROM deal_people dp WHERE dp.deal_id = t.id
-             UNION SELECT l2.object_id FROM activity_links l CROSS JOIN activity_links l2 ON l2.activity_id = l.activity_id AND l2.object_type = 'people'
-             WHERE l.object_type = 'deals' AND l.object_id = t.id)) AS contact_count
+             UNION SELECT l2.object_id FROM (SELECT activity_id FROM activity_links WHERE object_type = 'deals' AND object_id = t.id
+                                             ORDER BY occurred_at DESC LIMIT 50) l
+                   CROSS JOIN activity_links l2 ON l2.activity_id = l.activity_id AND l2.object_type = 'people')) AS contact_count`,
+};
+
+/** Each type's row with its joined names, without the per-record counts. */
+const BASE_SELECT: Record<ObjectType, string> = {
+  people: `SELECT t.*, c.name AS company_name FROM people t LEFT JOIN companies c ON c.id = t.company_id`,
+  companies: `SELECT t.* FROM companies t`,
+  deals: `SELECT t.*, s.name AS stage_name, s.kind AS stage_kind, s.probability AS stage_probability, s.rotting_days AS stage_rotting_days,
+          c.name AS company_name, p.first_name || coalesce(' ' || p.last_name, '') AS person_name,
+          p.email AS person_email, p.first_name AS person_first_name, p.last_name AS person_last_name
           FROM deals t JOIN stages s ON s.id = t.stage_id
           LEFT JOIN companies c ON c.id = t.company_id LEFT JOIN people p ON p.id = t.person_id`,
   tasks: `SELECT t.* FROM tasks t`,
@@ -193,6 +205,14 @@ const SELECT: Record<ObjectType, string> = {
             FROM records t JOIN object_defs o ON o.id = t.object_id
             LEFT JOIN companies c ON c.id = t.company_id LEFT JOIN people p ON p.id = t.person_id LEFT JOIN deals d ON d.id = t.deal_id`,
 };
+
+/** Large documents a list page leaves out (often several KB per company); opening the record returns them. */
+const LIST_OMIT: Partial<Record<ObjectType, string[]>> = { companies: ["enrichment", "public_records"] };
+
+/** One record with everything, counts included: for reads of a single row by id. */
+const SELECT = Object.fromEntries(
+  (Object.keys(BASE_SELECT) as ObjectType[]).map((t) => [t, COUNTS[t] ? BASE_SELECT[t].replace(/^SELECT t\.\*/, `SELECT t.*, ${COUNTS[t]}`) : BASE_SELECT[t]]),
+) as Record<ObjectType, string>;
 export const AUTO_ENRICH_PER_DAY = 100;
 /** Events the audit log's "Security & admin" filter shows. */
 export const SECURITY_EVENT_TYPES = [
@@ -221,6 +241,17 @@ const MAX_BOOKINGS_PER_LINK_PER_DAY = 40;
 const latestDateOnEarth = (now = Date.now()) => new Date(now - 12 * 3_600_000).toISOString().slice(0, 10);
 /** Suppression-list key: a hash of the address, so opt-outs survive erasure without keeping the address. */
 const emailKey = (email: string) => createHash("sha256").update(email.trim().toLowerCase()).digest("hex");
+/** Ids per `IN (...)` list: Durable Object SQLite allows at most 100 bound values per statement. */
+const MAX_IN = 90;
+/**
+ * Timeline columns. Long email bodies are cut short so a page of 50 can't run to megabytes; the
+ * full text is one request away (getActivity). List new activity columns here too.
+ */
+export const TIMELINE_BODY_CHARS = 5000;
+const TIMELINE_COLS = `a.id, a.type, a.subject, a.direction, a.occurred_at, a.actor_id, a.source, a.external_id, a.metadata,
+  a.created_at, a.deleted_at, a.pinned, a.updated_at,
+  CASE WHEN a.type = 'email' AND length(a.body) > ${TIMELINE_BODY_CHARS} THEN substr(a.body, 1, ${TIMELINE_BODY_CHARS}) ELSE a.body END AS body,
+  coalesce(a.type = 'email' AND length(a.body) > ${TIMELINE_BODY_CHARS}, 0) AS body_truncated`;
 const RECORD_LINK_COL = { companies: "company_id", people: "person_id", deals: "deal_id" } as const;
 
 const FREEMAIL = new Set([
@@ -349,8 +380,9 @@ export class WorkspaceDO extends DurableObject<Env> {
       if (q.status === "done") where.push("t.done_at IS NOT NULL");
     }
     if (q.tag_id && (type === "people" || type === "companies" || type === "deals")) {
-      where.push(`EXISTS (SELECT 1 FROM record_tags rt WHERE rt.object_type = ? AND rt.object_id = t.id AND rt.tag_id = ?)`);
-      args.push(type, q.tag_id);
+      // Driven from the tag's own rows, so a rare tag doesn't mean checking every record.
+      where.push(`t.id IN (SELECT rt.object_id FROM record_tags rt WHERE rt.tag_id = ? AND rt.object_type = ?)`);
+      args.push(q.tag_id, type);
     }
     if (q.stale_days && type !== "tasks") {
       const cutoff = Date.now() - q.stale_days * DAY;
@@ -377,14 +409,20 @@ export class WorkspaceDO extends DurableObject<Env> {
 
     const rows = this.sql
       .exec(
-        `SELECT * FROM (${SELECT[type]} WHERE ${where.join(" AND ")}
+        `SELECT * FROM (${BASE_SELECT[type]} WHERE ${where.join(" AND ")}
          ORDER BY ${expr} ${sort.dir}, t.id ${sort.dir} LIMIT ?)`,
         ...args,
         q.limit + 1,
       )
       .toArray();
     // Sort value for the cursor, computed the same way in a second cheap pass.
-    const items = rows.slice(0, q.limit).map(parseRow);
+    const items = this.withCounts(
+      type,
+      rows.slice(0, q.limit).map((r) => {
+        for (const k of LIST_OMIT[type] ?? []) delete r[k];
+        return parseRow(r);
+      }),
+    );
     if ((type === "people" || type === "companies" || type === "deals") && items.length) {
       const tagMap = this.tagsForRecords(type, items.map((i) => i.id as string));
       for (const item of items) item.tags = tagMap.get(item.id as string) ?? [];
@@ -410,16 +448,19 @@ export class WorkspaceDO extends DurableObject<Env> {
     const own = (col: string) => (mine ? ` AND ${col} = ?` : "");
     const ownArg = mine ? [mine] : [];
     if (type === "people") {
-      related.deals = this.rows(
-        `${SELECT.deals} WHERE t.id IN (SELECT id FROM deals WHERE person_id = ? UNION SELECT deal_id FROM deal_people WHERE person_id = ?) AND t.deleted_at IS NULL${own("t.owner_id")} ORDER BY t.updated_at DESC LIMIT 50`,
-        id,
-        id,
-        ...ownArg,
+      related.deals = this.withCounts(
+        "deals",
+        this.rows(
+          `${BASE_SELECT.deals} WHERE t.id IN (SELECT id FROM deals WHERE person_id = ? UNION SELECT deal_id FROM deal_people WHERE person_id = ?) AND t.deleted_at IS NULL${own("t.owner_id")} ORDER BY t.updated_at DESC LIMIT 50`,
+          id,
+          id,
+          ...ownArg,
+        ),
       );
     }
     if (type === "companies") {
       related.people = this.rows(`${SELECT.people} WHERE t.company_id = ? AND t.deleted_at IS NULL${own("t.owner_id")} ORDER BY t.updated_at DESC LIMIT 100`, id, ...ownArg);
-      related.deals = this.rows(`${SELECT.deals} WHERE t.company_id = ? AND t.deleted_at IS NULL${own("t.owner_id")} ORDER BY t.updated_at DESC LIMIT 50`, id, ...ownArg);
+      related.deals = this.withCounts("deals", this.rows(`${BASE_SELECT.deals} WHERE t.company_id = ? AND t.deleted_at IS NULL${own("t.owner_id")} ORDER BY t.updated_at DESC LIMIT 50`, id, ...ownArg));
     }
     if (type === "people" || type === "companies" || type === "deals") {
       related.records = this.rows(
@@ -431,26 +472,26 @@ export class WorkspaceDO extends DurableObject<Env> {
     }
     if (type === "deals") {
       related.quotes = this.rows(
-        `SELECT id, number, revision_number, title, status, currency, total_minor, valid_until, sent_at, updated_at FROM quotes WHERE deal_id = ? AND deleted_at IS NULL ORDER BY number DESC`,
+        `SELECT id, number, revision_number, title, status, currency, total_minor, valid_until, sent_at, updated_at FROM quotes WHERE deal_id = ? AND deleted_at IS NULL ORDER BY number DESC LIMIT 100`,
         id,
       );
       related.contacts = this.rows(
         `SELECT dp.person_id AS id, dp.role, p.first_name, p.last_name, p.email, p.title, c.name AS company_name
          FROM deal_people dp JOIN people p ON p.id = dp.person_id LEFT JOIN companies c ON c.id = p.company_id
-         WHERE dp.deal_id = ? AND p.deleted_at IS NULL${own("p.owner_id")} ORDER BY dp.created_at ASC`,
+         WHERE dp.deal_id = ? AND p.deleted_at IS NULL${own("p.owner_id")} ORDER BY dp.created_at ASC LIMIT 100`,
         id,
         ...ownArg,
       );
     }
     if (type !== "tasks") {
       related.tasks = this.rows(
-        `SELECT * FROM tasks WHERE related_type = ? AND related_id = ? AND deleted_at IS NULL${own("assignee_id")} ORDER BY done_at IS NOT NULL, due_at`,
+        `SELECT * FROM tasks WHERE related_type = ? AND related_id = ? AND deleted_at IS NULL${own("assignee_id")} ORDER BY done_at IS NOT NULL, due_at LIMIT 200`,
         type,
         id,
         ...ownArg,
       );
       related.attachments = this.rows(
-        `SELECT id, filename, content_type, size_bytes, uploaded_by, created_at FROM attachments WHERE object_type = ? AND object_id = ? ORDER BY created_at DESC`,
+        `SELECT id, filename, content_type, size_bytes, uploaded_by, created_at FROM attachments WHERE object_type = ? AND object_id = ? ORDER BY created_at DESC LIMIT 200`,
         type,
         id,
       );
@@ -496,7 +537,7 @@ export class WorkspaceDO extends DurableObject<Env> {
     }
     const rows = this.sql
       .exec(
-        `SELECT a.* FROM activity_links l JOIN activities a ON a.id = l.activity_id
+        `SELECT ${TIMELINE_COLS} FROM activity_links l JOIN activities a ON a.id = l.activity_id
          WHERE l.object_type = ? AND l.object_id = ? AND a.deleted_at IS NULL ${typeClause} ${extra}
          ORDER BY l.occurred_at DESC, l.activity_id DESC LIMIT ?`,
         ...args,
@@ -508,8 +549,9 @@ export class WorkspaceDO extends DurableObject<Env> {
     const pinned_items = !cursor
       ? this.sql
           .exec(
-            `SELECT a.* FROM activity_links l JOIN activities a ON a.id = l.activity_id
-             WHERE l.object_type = ? AND l.object_id = ? AND a.deleted_at IS NULL AND a.pinned = 1 ${typeClause}
+            // Starts from the few pinned activities (activities_pinned) rather than every activity on the record.
+            `SELECT ${TIMELINE_COLS} FROM activities a CROSS JOIN activity_links l ON l.activity_id = a.id AND l.object_type = ? AND l.object_id = ?
+             WHERE a.pinned = 1 AND a.deleted_at IS NULL ${typeClause}
              ORDER BY l.occurred_at DESC, l.activity_id DESC LIMIT 20`,
             ...baseArgs,
           )
@@ -518,6 +560,7 @@ export class WorkspaceDO extends DurableObject<Env> {
       : undefined;
 
     const allItems = pinned_items ? [...items, ...pinned_items] : items;
+    for (const item of allItems) item.body_truncated = Boolean(item.body_truncated);
     const emailIds = [...new Set(allItems.filter((a) => a.type === "email").map((a) => a.id as string))];
     if (emailIds.length) {
       const ph = emailIds.map(() => "?").join(",");
@@ -623,18 +666,18 @@ export class WorkspaceDO extends DurableObject<Env> {
         startOfDay,
         startOfDay + DAY,
       ),
-      closing_soon: this.rows(
-        `${SELECT.deals} WHERE t.deleted_at IS NULL AND s.kind = 'open' AND (t.owner_id = ?${unassigned("t.owner_id")})
+      closing_soon: this.withCounts("deals", this.rows(
+        `${BASE_SELECT.deals} WHERE t.deleted_at IS NULL AND s.kind = 'open' AND (t.owner_id = ?${unassigned("t.owner_id")})
          AND t.close_date IS NOT NULL AND t.close_date <= ? ORDER BY t.close_date LIMIT 50`,
         userId,
         in14,
-      ),
-      gone_quiet: this.rows(
-        `${SELECT.deals} WHERE t.deleted_at IS NULL AND s.kind = 'open' AND (t.owner_id = ?${unassigned("t.owner_id")})
+      )),
+      gone_quiet: this.withCounts("deals", this.rows(
+        `${BASE_SELECT.deals} WHERE t.deleted_at IS NULL AND s.kind = 'open' AND (t.owner_id = ?${unassigned("t.owner_id")})
          AND coalesce(t.last_activity_at, t.created_at) < ? ORDER BY coalesce(t.last_activity_at, t.created_at) LIMIT 50`,
         userId,
         now - 14 * DAY,
-      ),
+      )),
       today,
     };
   }
@@ -900,9 +943,9 @@ export class WorkspaceDO extends DurableObject<Env> {
       this.sql.exec(`DELETE FROM attachments WHERE object_type = 'people' AND object_id = ?`, id);
       this.sql.exec(`DELETE FROM reply_tokens WHERE person_id = ?`, id);
       this.sql.exec(`DELETE FROM unsubscribe_tokens WHERE person_id = ?`, id);
-      this.sql.exec(`DELETE FROM ai_cache WHERE key LIKE ?`, `summary:people:${id}:%`);
-      if (person.company_id) this.sql.exec(`DELETE FROM ai_cache WHERE key LIKE ?`, `summary:companies:${person.company_id}:%`);
-      for (const d of linkedDeals) this.sql.exec(`DELETE FROM ai_cache WHERE key LIKE ?`, `summary:deals:${d.id}:%`);
+      this.dropCachedSummaries("people", id);
+      if (person.company_id) this.dropCachedSummaries("companies", person.company_id as string);
+      for (const d of linkedDeals) this.dropCachedSummaries("deals", d.id as string);
       this.sql.exec(`DELETE FROM tasks WHERE related_type = 'people' AND related_id = ?`, id);
       this.sql.exec(`DELETE FROM suggestions WHERE object_type = 'people' AND object_id = ?`, id);
       this.sql.exec(`UPDATE events SET data = '{}' WHERE object_type = 'people' AND object_id = ?`, id);
@@ -1548,8 +1591,9 @@ export class WorkspaceDO extends DurableObject<Env> {
   /** The existing record an imported row refers to: a person by email; a company by domain, else exact name. */
   private findImportMatch(type: "people" | "companies", data: Values): Row | null {
     if (type === "people") {
-      const email = typeof data.email === "string" ? data.email.trim() : "";
-      return email ? (this.sql.exec(`SELECT * FROM people WHERE lower(email) = lower(?) AND deleted_at IS NULL LIMIT 1`, email).toArray()[0] ?? null) : null;
+      // Addresses are stored in lowercase, so a plain comparison can use the people_email index.
+      const email = typeof data.email === "string" ? data.email.trim().toLowerCase() : "";
+      return email ? (this.sql.exec(`SELECT * FROM people WHERE email = ? AND deleted_at IS NULL LIMIT 1`, email).toArray()[0] ?? null) : null;
     }
     const domain = typeof data.domain === "string" ? data.domain.trim().toLowerCase() : "";
     if (domain) {
@@ -1638,7 +1682,14 @@ export class WorkspaceDO extends DurableObject<Env> {
       if (typeof r.person_name === "string" && r.person_name.trim()) {
         const [first, ...rest] = r.person_name.trim().split(/\s+/);
         return (this.sql
-          .exec(`SELECT id FROM people WHERE deleted_at IS NULL AND lower(first_name) = lower(?) AND lower(coalesce(last_name, '')) = lower(?) LIMIT 1`, first, rest.join(" "))
+          // The full-name term matches the people_name index; the other two keep the match exact.
+          .exec(
+            `SELECT id FROM people WHERE deleted_at IS NULL AND lower(first_name || ' ' || coalesce(last_name, '')) = lower(?)
+             AND lower(first_name) = lower(?) AND lower(coalesce(last_name, '')) = lower(?) LIMIT 1`,
+            `${first} ${rest.join(" ")}`,
+            first,
+            rest.join(" "),
+          )
           .toArray()[0]?.id as string) ?? null;
       }
       return null;
@@ -2412,6 +2463,8 @@ export class WorkspaceDO extends DurableObject<Env> {
       attachments?: string[];
     },
     actor: Actor,
+    /** Open/click tracking for the email, recorded in the same call (sequence sends). */
+    tracking?: { open_token: string; sender_id: string; links: { token: string; target_url: string }[] },
   ): Promise<Values> {
     const id = this.ctx.storage.transactionSync(() => {
       const person = this.sql.exec(`SELECT id, company_id FROM people WHERE id = ? AND deleted_at IS NULL`, input.person_id).toArray()[0];
@@ -2466,6 +2519,9 @@ export class WorkspaceDO extends DurableObject<Env> {
       );
     });
     this.broadcast({ type: "change", object_type: "activities", id, op: "create", actor_id: actor.id });
+    if (tracking) {
+      await this.createEmailTracking({ ...tracking, activity_id: id, person_id: input.person_id, subject: input.subject });
+    }
     return parseRow(this.sql.exec(`SELECT * FROM activities WHERE id = ?`, id).one());
   }
 
@@ -3072,10 +3128,19 @@ export class WorkspaceDO extends DurableObject<Env> {
     return { key, context: lines.join("\n"), cached: hit ? JSON.parse(hit.value as string) : null };
   }
 
+  /**
+   * Remove a record's cached AI summaries. Keys start `summary:<type>:<id>:`; a key range uses
+   * the primary key where LIKE (case-insensitive) would read the whole cache.
+   */
+  private dropCachedSummaries(type: string, id: string): void {
+    const prefix = `summary:${type}:${id}:`;
+    // ';' sorts right after ':', so [prefix, ...;) is exactly the keys that start with the prefix.
+    this.sql.exec(`DELETE FROM ai_cache WHERE key >= ? AND key < ?`, prefix, `${prefix.slice(0, -1)};`);
+  }
+
   async putCache(key: string, value: Values): Promise<void> {
+    // Entries older than 30 days are removed by the nightly prune, not on every write.
     this.sql.exec(`INSERT OR REPLACE INTO ai_cache (key, value, created_at) VALUES (?, ?, ?)`, key, JSON.stringify(value), Date.now());
-    // Keep the cache small: drop entries older than 30 days.
-    this.sql.exec(`DELETE FROM ai_cache WHERE created_at < ?`, Date.now() - 30 * DAY);
   }
 
   /** Text and participants of an activity, for embedding and extraction. */
@@ -3223,10 +3288,11 @@ export class WorkspaceDO extends DurableObject<Env> {
       `SELECT substr(d.close_date, 1, 7) AS month, count(*) AS count, coalesce(sum(d.amount_minor), 0) AS amount,
          coalesce(sum(d.amount_minor * s.probability / 100.0), 0) AS weighted
        FROM deals d JOIN stages s ON s.id = d.stage_id
-       WHERE d.deleted_at IS NULL AND s.kind = 'open' AND d.currency = ? AND d.pipeline_id = ? AND d.close_date IS NOT NULL
-         AND substr(d.close_date, 1, 7) BETWEEN ? AND ? ${ownerSql}
+       WHERE d.deleted_at IS NULL AND s.kind = 'open' AND d.currency = ? AND d.pipeline_id = ?
+         AND d.close_date >= ? AND d.close_date < ? ${ownerSql}
        GROUP BY month`,
-      currency, pipeline, month(0), month(5), ...ownerArg,
+      // A date range (not substr) so deals_currency_close can find the six months directly.
+      currency, pipeline, `${month(0)}-01`, `${month(6)}-01`, ...ownerArg,
     );
     const wonRows = this.rows(
       `SELECT strftime('%Y-%m', d.closed_at / 1000, 'unixepoch') AS month, count(*) AS count, coalesce(sum(d.amount_minor), 0) AS amount
@@ -3252,7 +3318,7 @@ export class WorkspaceDO extends DurableObject<Env> {
        GROUP BY day, type ORDER BY day`,
       now - 30 * DAY, ...ownerArg,
     );
-    const at_risk = this.rows(`${SELECT.deals} WHERE t.deleted_at IS NULL AND s.kind = 'open' AND t.pipeline_id = ? ${opts.owner_id ? "AND t.owner_id = ?" : ""} ORDER BY t.amount_minor DESC LIMIT 200`, pipeline, ...ownerArg);
+    const at_risk = this.withCounts("deals", this.rows(`${BASE_SELECT.deals} WHERE t.deleted_at IS NULL AND s.kind = 'open' AND t.pipeline_id = ? ${opts.owner_id ? "AND t.owner_id = ?" : ""} ORDER BY t.amount_minor DESC LIMIT 200`, pipeline, ...ownerArg));
     const lost_reasons = this.rows(
       `SELECT coalesce(nullif(trim(d.lost_reason), ''), 'Unspecified') AS reason,
          count(*) AS count,
@@ -3349,7 +3415,7 @@ export class WorkspaceDO extends DurableObject<Env> {
   /** Nightly housekeeping: drop history past its retention period. Returns rows removed per table. */
   async prune(now = Date.now()): Promise<Record<string, number>> {
     const del = (sql: string, ...args: SqlStorageValue[]) => this.sql.exec(sql, ...args).rowsWritten;
-    return {
+    const removed = {
       automation_runs: del(`DELETE FROM automation_runs WHERE at < ? AND status <> 'running'`, now - RETENTION_DAYS.automation_runs * DAY),
       suggestions: del(`DELETE FROM suggestions WHERE status <> 'open' AND resolved_at < ?`, now - RETENTION_DAYS.suggestions * DAY),
       events: del(`DELETE FROM events WHERE dispatched = 1 AND at < ?`, now - RETENTION_DAYS.events * DAY),
@@ -3357,6 +3423,15 @@ export class WorkspaceDO extends DurableObject<Env> {
       // Read notifications go after 30 days, unread ones after 90.
       notifications: del(`DELETE FROM notifications WHERE (read_at IS NOT NULL AND read_at < ?) OR created_at < ?`, now - 30 * DAY, now - 90 * DAY),
     };
+    // Refresh the query planner's statistics for tables that changed a lot. Without them SQLite
+    // guesses which index to use; with them it can tell a rare tag or owner from a common one.
+    // SQLite keeps this cheap (it samples, and skips tables that haven't changed).
+    try {
+      this.sql.exec(`PRAGMA optimize`);
+    } catch (e) {
+      console.warn(JSON.stringify({ where: "prune", message: "PRAGMA optimize failed", error: String(e) }));
+    }
+    return removed;
   }
 
   private workspaceId(): string | null {
@@ -4727,7 +4802,7 @@ export class WorkspaceDO extends DurableObject<Env> {
     if (res.rowsWritten === 0) throw new AppError("not_found", "Sequence not found");
   }
 
-  async listDueAutoEnrollments(now = Date.now()): Promise<Values[]> {
+  async listDueAutoEnrollments(now = Date.now(), limit = 50): Promise<Values[]> {
     return this.rows(
       `SELECT e.id AS enrollment_id, e.created_by, s.weekdays_only, s.send_start_hour, s.send_end_hour, s.timezone, p.email
        FROM sequence_enrollments e
@@ -4741,8 +4816,9 @@ export class WorkspaceDO extends DurableObject<Env> {
          AND e.next_run_at IS NOT NULL
          AND e.next_run_at <= ?
        ORDER BY e.next_run_at ASC
-       LIMIT 50`,
+       LIMIT ?`,
       now,
+      Math.min(Math.max(limit, 1), 200),
     ).filter((r) => !this.isSuppressedSync(r.email as string)).map((r) => ({
       enrollment_id: r.enrollment_id,
       created_by: r.created_by,
@@ -4949,7 +5025,7 @@ export class WorkspaceDO extends DurableObject<Env> {
     this.ctx.storage.transactionSync(() => {
       const now = Date.now();
       this.sql.exec(`INSERT INTO email_suppressions (email_hash, reason, created_at) VALUES (?, ?, ?) ON CONFLICT(email_hash) DO UPDATE SET reason = excluded.reason`, key, reason, now);
-      for (const p of this.sql.exec(`SELECT id, email FROM people WHERE email IS NOT NULL AND deleted_at IS NULL AND lower(email) = lower(?)`, email.trim()).toArray()) {
+      for (const p of this.sql.exec(`SELECT id, email FROM people WHERE email = ? AND deleted_at IS NULL`, email.trim().toLowerCase()).toArray()) {
         this.sql.exec(`UPDATE sequence_enrollments SET status = 'paused', next_run_at = NULL, updated_at = ? WHERE person_id = ? AND status = 'active'`, now, p.id);
         this.insertActivity({ type: "system", subject: reason === "bounced" ? `Emails to ${p.email} are bouncing (or were reported as spam): sequences paused` : "Unsubscribed from sequence emails", actor_id: null, metadata: {} }, [["people", p.id as string]]);
       }
@@ -5197,18 +5273,38 @@ export class WorkspaceDO extends DurableObject<Env> {
 
   // ---------------------------------------------------------------- global tags
 
+  /** Adds the per-record counts (COUNTS) to rows that have already been chosen and limited. */
+  private withCounts(type: ObjectType, rows: Values[]): Values[] {
+    const cols = COUNTS[type];
+    if (!cols || !rows.length) return rows;
+    const byId = new Map(rows.map((r) => [r.id as string, r]));
+    const ids = [...byId.keys()];
+    for (let i = 0; i < ids.length; i += MAX_IN) {
+      const chunk = ids.slice(i, i + MAX_IN);
+      for (const c of this.sql.exec(`SELECT t.id, ${cols} FROM ${type} t WHERE t.id IN (${chunk.map(() => "?").join(",")})`, ...chunk)) {
+        Object.assign(byId.get(c.id as string)!, c);
+      }
+    }
+    return rows;
+  }
+
   private tagsForRecords(type: "people" | "companies" | "deals", ids: string[]): Map<string, Values[]> {
     const out = new Map<string, Values[]>();
-    if (!ids.length) return out;
-    const ph = ids.map(() => "?").join(",");
-    const rows = this.rows(
-      `SELECT rt.object_id, tg.id, tg.name, tg.color
-       FROM record_tags rt JOIN tags tg ON tg.id = rt.tag_id
-       WHERE rt.object_type = ? AND rt.object_id IN (${ph})
-       ORDER BY lower(tg.name) ASC`,
-      type,
-      ...ids,
-    );
+    // A statement takes at most 100 bound values, and a list page can hold 200 records.
+    const rows: Values[] = [];
+    for (let i = 0; i < ids.length; i += MAX_IN) {
+      const chunk = ids.slice(i, i + MAX_IN);
+      rows.push(
+        ...this.rows(
+          `SELECT rt.object_id, tg.id, tg.name, tg.color
+           FROM record_tags rt JOIN tags tg ON tg.id = rt.tag_id
+           WHERE rt.object_type = ? AND rt.object_id IN (${chunk.map(() => "?").join(",")})
+           ORDER BY lower(tg.name) ASC`,
+          type,
+          ...chunk,
+        ),
+      );
+    }
     for (const r of rows) {
       const oid = r.object_id as string;
       const arr = out.get(oid) ?? [];
@@ -5320,8 +5416,9 @@ export class WorkspaceDO extends DurableObject<Env> {
       userId,
       Math.min(Math.max(limit, 1), 100),
     );
+    // The bell shows "99+" past 99, so counting stops at 100.
     const unread_count = Number(
-      this.sql.exec(`SELECT count(*) AS n FROM notifications WHERE user_id = ? AND read_at IS NULL`, userId).one().n,
+      this.sql.exec(`SELECT count(*) AS n FROM (SELECT 1 FROM notifications WHERE user_id = ? AND read_at IS NULL LIMIT 100)`, userId).one().n,
     );
     return { items, unread_count };
   }
@@ -5762,24 +5859,21 @@ export class WorkspaceDO extends DurableObject<Env> {
 
   async onboardingStatus(): Promise<Values> {
     const dismissed = this.sql.exec(`SELECT value FROM meta WHERE key = 'onboarding_dismissed'`).toArray()[0]?.value === "1";
-    const contacts = Number(this.sql.exec(`SELECT count(*) AS n FROM people WHERE deleted_at IS NULL`).one().n);
-    const deals = Number(this.sql.exec(`SELECT count(*) AS n FROM deals WHERE deleted_at IS NULL`).one().n);
+    // Runs on every Today load: only whether anything exists, never how many.
+    const any = (sql: string) => this.sql.exec(`SELECT EXISTS (${sql}) AS x`).one().x === 1;
+    const contacts = any(`SELECT 1 FROM people WHERE deleted_at IS NULL`);
+    const deals = any(`SELECT 1 FROM deals WHERE deleted_at IS NULL`);
     const formsOrQuotes =
-      Number(this.sql.exec(`SELECT count(*) AS n FROM lead_forms`).one().n) +
-      Number(this.sql.exec(`SELECT count(*) AS n FROM quotes WHERE deleted_at IS NULL`).one().n) +
-      Number(this.sql.exec(`SELECT count(*) AS n FROM booking_links`).one().n);
+      any(`SELECT 1 FROM lead_forms`) || any(`SELECT 1 FROM quotes WHERE deleted_at IS NULL`) || any(`SELECT 1 FROM booking_links`);
     const automationsOrExtras =
-      Number(this.sql.exec(`SELECT count(*) AS n FROM automations`).one().n) +
-      Number(this.sql.exec(`SELECT count(*) AS n FROM sequences`).one().n) +
-      Number(this.sql.exec(`SELECT count(*) AS n FROM chat_alerts`).one().n) +
-      Number(this.sql.exec(`SELECT count(*) AS n FROM tags`).one().n);
+      any(`SELECT 1 FROM automations`) || any(`SELECT 1 FROM sequences`) || any(`SELECT 1 FROM chat_alerts`) || any(`SELECT 1 FROM tags`);
     const captureReplies = this.sql.exec(`SELECT value FROM meta WHERE key = 'capture_replies'`).toArray()[0]?.value === "1";
     return {
       dismissed,
-      has_contacts: contacts > 0,
-      has_deals: deals > 0,
-      has_forms_or_quotes: formsOrQuotes > 0,
-      has_automation: automationsOrExtras > 0,
+      has_contacts: contacts,
+      has_deals: deals,
+      has_forms_or_quotes: formsOrQuotes,
+      has_automation: automationsOrExtras,
       capture_replies: captureReplies,
     };
   }

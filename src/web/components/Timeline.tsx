@@ -378,11 +378,31 @@ function ActivityItem({
   const toast = useToast();
   const confirm = useConfirm();
   const [expanded, setExpanded] = useState(false);
+  // Long emails arrive cut short; the full text is fetched the first time someone expands one.
+  const [fullBody, setFullBody] = useState<string | null>(null);
+  const [loadingFull, setLoadingFull] = useState(false);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(a.body ?? "");
   const isPinned = Boolean(a.pinned);
   const canEditBody = canEdit && (a.type === "note" || a.type === "call" || a.type === "meeting");
-  const long = (a.body?.length ?? 0) > 400;
+  const truncated = Boolean(a.body_truncated) && fullBody === null;
+  const body = fullBody ?? a.body;
+  const long = (body?.length ?? 0) > 400 || truncated;
+  const toggleExpanded = async () => {
+    if (!expanded && truncated) {
+      setLoadingFull(true);
+      try {
+        const full = await api<Activity>(`/w/${wid}/activities/${a.id}`);
+        setFullBody(full.body ?? "");
+      } catch (e) {
+        toast({ message: e instanceof Error ? e.message : "Couldn't load the full email", tone: "error" });
+        return;
+      } finally {
+        setLoadingFull(false);
+      }
+    }
+    setExpanded((x) => !x);
+  };
   const label = a.type === "email" ? (a.direction === "outbound" ? "Email sent" : "Email received") : a.type[0].toUpperCase() + a.type.slice(1);
   const attachedFiles = a.metadata?.attachments ?? [];
 
@@ -521,15 +541,15 @@ function ActivityItem({
           </div>
         </form>
       ) : (
-        a.body && (
+        body && (
           <>
             {/* Rendered as text, never HTML: email content is untrusted. */}
             <p className={cx("whitespace-pre-wrap break-words text-sm", !expanded && long && "line-clamp-6")}>
-              {a.type === "email" ? a.body : renderWithMentions(a.body)}
+              {a.type === "email" ? body : renderWithMentions(body)}
             </p>
             {long && (
-              <button type="button" className="mt-1 text-xs text-accent hover:underline" onClick={() => setExpanded((e) => !e)}>
-                {expanded ? "Show less" : "Show more"}
+              <button type="button" className="mt-1 text-xs text-accent hover:underline disabled:opacity-60" disabled={loadingFull} onClick={() => void toggleExpanded()}>
+                {loadingFull ? "Loading…" : expanded ? "Show less" : "Show more"}
               </button>
             )}
           </>

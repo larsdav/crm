@@ -10,7 +10,7 @@ import { lookupCompany } from "./enrich";
 import { opsAlert } from "./lib/ops";
 import { runWorkspaceQuoteNudges } from "./lib/quote-nudges";
 import { runWorkspaceReportSchedules } from "./lib/report-scheduler";
-import { runWorkspaceSequences } from "./lib/sequence-runner";
+import { MAX_SEQUENCE_ROUNDS, runWorkspaceSequenceBatch } from "./lib/sequence-runner";
 import { deletePrefix } from "./jobs";
 import { batchesBySize } from "./lib/batch";
 import { sendDigest } from "./digest";
@@ -43,7 +43,8 @@ export type QueueMessage =
   /** Nightly backup and housekeeping for one workspace. */
   | { kind: "backup"; workspace_id: string; date: string }
   /** Hourly work for one workspace: due sequence steps, quote expiry reminders, scheduled reports. */
-  | { kind: "hourly"; workspace_id: string; at: number }
+  /** `round` is set on a follow-up run that only sends sequence emails (the last batch was full). */
+  | { kind: "hourly"; workspace_id: string; at: number; round?: number }
   | { kind: "digest"; user_id: string; date: string }
   /** An inbound email whose first processing attempt failed, kept in R2 under `key`. */
   | { kind: "inbound"; key: string };
@@ -111,13 +112,17 @@ function handleOne(msg: Message<QueueMessage>, env: Env): Promise<void> {
  * message can't send anything twice; a runner's failure is logged and doesn't stop the others.
  */
 async function hourlyJob(msg: Message<Extract<QueueMessage, { kind: "hourly" }>>, env: Env): Promise<void> {
-  const { workspace_id: wid, at } = msg.body;
+  const { workspace_id: wid, at, round = 0 } = msg.body;
   if (!(await workspaceExists(env, wid))) return msg.ack();
-  const results = await Promise.allSettled([
-    runWorkspaceSequences(env, wid, at),
-    runWorkspaceQuoteNudges(env, wid, at),
-    runWorkspaceReportSchedules(env, wid, at),
-  ]);
+  const sequences = runWorkspaceSequenceBatch(env, wid, at).then(async (r) => {
+    // More were due than one batch holds: carry on in a minute instead of waiting for the next hour.
+    if (r.full && round < MAX_SEQUENCE_ROUNDS) {
+      await env.JOBS.send({ kind: "hourly", workspace_id: wid, at: Date.now(), round: round + 1 } satisfies QueueMessage, { delaySeconds: 60 });
+    }
+  });
+  const results = await Promise.allSettled(
+    round > 0 ? [sequences] : [sequences, runWorkspaceQuoteNudges(env, wid, at), runWorkspaceReportSchedules(env, wid, at)],
+  );
   results.forEach((r, i) => {
     if (r.status === "rejected") {
       console.error(JSON.stringify({ level: "error", where: ["sequences", "quote-nudges", "report-schedules"][i], workspace: wid, error: String(r.reason).slice(0, 300) }));

@@ -1704,6 +1704,50 @@ function assert(cond, message) {
     assert(!/clearlinecrm\.com/.test(await page.locator("body").innerText()), "an address on a domain we don't own is still shown");
   });
 
+  // ---- 13. Pre-launch audit, batch G: long emails arrive cut short and load in full on demand
+  await check("timeline: a cut-short email loads its full text on Show more", async () => {
+    const full = `Start of a long email. ${"Lorem ipsum dolor sit amet. ".repeat(40)}THE VERY END`;
+    const item = {
+      id: "e2e-long-email",
+      type: "email",
+      subject: "A long thread",
+      body: full.slice(0, 500),
+      body_truncated: true,
+      direction: "inbound",
+      occurred_at: Date.now(),
+      actor_id: null,
+      source: "email",
+      metadata: {},
+      created_at: Date.now(),
+      pinned: 0,
+    };
+    let fetched = 0;
+    await page.route("**/api/w/*/people/*/timeline*", async (r) => {
+      const res = await r.fetch();
+      const json = await res.json();
+      await r.fulfill({ response: res, json: { ...json, items: [item, ...json.items] } });
+    });
+    await page.route(`**/api/w/*/activities/${item.id}`, (r) => {
+      fetched++;
+      return r.fulfill({ json: { ...item, body: full, body_truncated: false, links: [] } });
+    });
+    try {
+      await go(`/people/${ids.hank}`);
+      const article = page.locator("article", { hasText: "A long thread" });
+      await article.waitFor();
+      assert(!(await article.innerText()).includes("THE VERY END"), "the end of the email showed before expanding");
+      await article.getByRole("button", { name: "Show more" }).click();
+      await article.getByText(/THE VERY END/).waitFor();
+      assert(fetched === 1, `full email fetched ${fetched} times`);
+      await article.getByRole("button", { name: "Show less" }).click();
+      await article.getByRole("button", { name: "Show more" }).click();
+      assert(fetched === 1, "the full email was fetched again");
+    } finally {
+      await page.unroute("**/api/w/*/people/*/timeline*");
+      await page.unroute(`**/api/w/*/activities/${item.id}`);
+    }
+  });
+
   // ---------------------------------------------------------------- summary
   const failed = results.filter((r) => !r.ok);
   console.log(`\n${results.length - failed.length}/${results.length} regression checks passed`);

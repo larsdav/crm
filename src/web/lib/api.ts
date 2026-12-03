@@ -114,6 +114,8 @@ export interface Activity {
   type: "note" | "email" | "call" | "meeting" | "system";
   subject: string | null;
   body: string | null;
+  /** The timeline cuts long emails short; GET /activities/:id has the full text. */
+  body_truncated?: number | boolean;
   direction: "inbound" | "outbound" | null;
   occurred_at: number;
   updated_at?: number | null;

@@ -209,6 +209,9 @@ crm.post("/notes", async (c) => {
   return c.json(note, 201);
 });
 
+/** One activity in full, with the records it's linked to (the timeline cuts long emails short). */
+crm.get("/activities/:id", async (c) => c.json(await stub(c).getActivity(recordId(c), viewer(c))));
+
 crm.patch("/activities/:id", async (c) => {
   requireRole(c, "member");
   const id = recordId(c);

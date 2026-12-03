@@ -57,6 +57,17 @@ GROUP BY method
 4. Delete the restored workspace (Settings → Workspace → Delete).
 5. Note the date and the time the restore took.
 
+## Workspace databases
+
+- Each workspace is its own SQLite database inside a Durable Object. A statement can bind at most
+  100 values, so code that builds `IN (...)` lists must split them into chunks (`MAX_IN` in
+  `src/worker/do/workspace.ts`).
+- The nightly prune also runs `PRAGMA optimize`, so the query planner's statistics stay current.
+- Automatic sequence emails go out 50 at a time. If a batch fills up, the hourly job queues another
+  round a minute later, up to 10 rounds an hour.
+- `test/audit-db.test.ts` seeds a large workspace and fails if a common screen reads more rows than
+  its budget. Run it after changing a query or an index.
+
 ## Email
 
 - DMARC for `predigg.com` is `p=reject`. Aggregate reports go to Cloudflare DMARC Management

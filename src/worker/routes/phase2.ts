@@ -310,6 +310,7 @@ export function openApiDocument(appUrl: string) {
       },
       "/w/{workspace_id}/notes": { post: { summary: "Log a note, call or meeting on a record (supports optional backdated occurred_at)", requestBody: { content: { "application/json": { schema: schema(noteInput) } } }, responses: { 201: { description: "Activity" } } } },
       "/w/{workspace_id}/activities/{id}": {
+        get: { summary: "One activity in full, with its linked records (the timeline cuts emails over 5,000 characters short and sets body_truncated)", responses: { 200: { description: "Activity with links" } } },
         patch: { summary: "Edit a note/call/meeting body or pin/unpin an activity", requestBody: { content: { "application/json": { schema: schema(activityPatchInput) } } }, responses: { 200: { description: "Updated activity" } } },
         delete: { summary: "Delete a non-system activity", responses: { 204: { description: "Deleted" } } },
       },

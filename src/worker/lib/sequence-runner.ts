@@ -27,15 +27,25 @@ export function isWithinSendWindow(
   return hour >= opts.send_start_hour && hour < opts.send_end_hour;
 }
 
+/** Enrollments handled per run. A full batch that made progress is followed by another run straight away. */
+export const SEQUENCE_BATCH = 50;
+/** Follow-up runs per hour at most (with the first, up to 550 sends an hour; the daily caps still apply). */
+export const MAX_SEQUENCE_ROUNDS = 10;
+
 /** Process due automated sequence enrollments for a single workspace. Returns count sent. */
 export async function runWorkspaceSequences(env: Env, wid: string, now = Date.now()): Promise<number> {
+  return (await runWorkspaceSequenceBatch(env, wid, now)).sent;
+}
+
+/** One batch of due enrollments. `full` means more may be waiting. */
+export async function runWorkspaceSequenceBatch(env: Env, wid: string, now = Date.now()): Promise<{ sent: number; full: boolean }> {
   const ws = await env.DB.prepare(`SELECT id, name, inbound_alias FROM workspaces WHERE id = ?`)
     .bind(wid)
     .first<{ id: string; name: string; inbound_alias: string }>();
-  if (!ws) return 0;
+  if (!ws) return { sent: 0, full: false };
 
   const stub = workspaceStub(env, wid);
-  const due = (await stub.listDueAutoEnrollments(now)) as unknown as {
+  const due = (await stub.listDueAutoEnrollments(now, SEQUENCE_BATCH)) as unknown as {
     enrollment_id: string;
     created_by: string;
     weekdays_only: boolean;
@@ -43,7 +53,7 @@ export async function runWorkspaceSequences(env: Env, wid: string, now = Date.no
     send_end_hour: number;
     timezone: string;
   }[];
-  if (!due.length) return 0;
+  if (!due.length) return { sent: 0, full: false };
 
   let sentCount = 0;
   const userCache = new Map<string, { id: string; email: string; name: string | null } | null>();
@@ -51,6 +61,9 @@ export async function runWorkspaceSequences(env: Env, wid: string, now = Date.no
   const waiting = due.filter((item) => !isWithinSendWindow(now, item)).map((item) => item.enrollment_id);
   if (waiting.length) await stub.deferEnrollments(waiting, now + 60 * 60 * 1000);
   let perms: Awaited<ReturnType<typeof stub.memberPermissions>> | null = null;
+  // Read once per batch, not once per email.
+  let emailCfg: Awaited<ReturnType<typeof stub.emailSettings>> | null = null;
+  let stopped = false;
   for (const item of due) {
     if (!isWithinSendWindow(now, item)) continue;
 
@@ -78,7 +91,10 @@ export async function runWorkspaceSequences(env: Env, wid: string, now = Date.no
     }
     // The sender's own daily cap (shared by all their workspaces), then the workspace's.
     if (!(await takeUserDaily(env.DB, sender.id, "email", undefined, now))) continue;
-    if (!(await stub.reserveDaily("email", undefined, now))) break;
+    if (!(await stub.reserveDaily("email", undefined, now))) {
+      stopped = true;
+      break;
+    }
 
     try {
       // Claim first: the enrollment moves past this step before anything is sent.
@@ -99,7 +115,7 @@ export async function runWorkspaceSequences(env: Env, wid: string, now = Date.no
       const subject = renderEmailTemplate(prep.step.subject, vars);
       const unsub = withUnsubscribe(env, ws.id, prep.unsubscribe_token, renderEmailTemplate(prep.step.body, vars));
       const body = unsub.body;
-      const emailCfg = await stub.emailSettings();
+      emailCfg ??= await stub.emailSettings();
       const track = emailCfg.track_opens || emailCfg.track_clicks;
       const prepared = track
         ? prepareTrackedEmail(env.APP_URL, ws.id, body, {
@@ -129,7 +145,8 @@ export async function runWorkspaceSequences(env: Env, wid: string, now = Date.no
       sentCount++;
       // From here the email is out: problems recording it are logged, never a reason to send it again.
       const messageId = (sent as { messageId?: string } | void)?.messageId ?? null;
-      const activity = (await stub.logOutboundEmail(
+      // One call logs the email and its open/click tracking together.
+      await stub.logOutboundEmail(
         {
           person_id: prep.person.id,
           subject,
@@ -140,20 +157,17 @@ export async function runWorkspaceSequences(env: Env, wid: string, now = Date.no
           reply_to: typeof replyTo === "string" ? replyTo : replyTo.email,
         },
         { id: sender.id },
-      )) as unknown as Record<string, unknown>;
-      if (prepared && typeof activity.id === "string") {
-        await stub.createEmailTracking({
-          open_token: prepared.openToken,
-          activity_id: activity.id,
-          person_id: prep.person.id,
-          sender_id: sender.id,
-          subject,
-          links: prepared.links.map((l) => ({ token: l.token, target_url: l.targetUrl })),
-        });
-      }
+        prepared
+          ? {
+              open_token: prepared.openToken,
+              sender_id: sender.id,
+              links: prepared.links.map((l) => ({ token: l.token, target_url: l.targetUrl })),
+            }
+          : undefined,
+      );
     } catch (err) {
       console.error(JSON.stringify({ level: "warn", where: "sequence-runner", wid, enrollment: item.enrollment_id, error: String(err) }));
     }
   }
-  return sentCount;
+  return { sent: sentCount, full: !stopped && due.length >= SEQUENCE_BATCH && sentCount > 0 };
 }
