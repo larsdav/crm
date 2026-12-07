@@ -5,6 +5,7 @@ import { api, type Rec } from "../lib/api";
 import { relative } from "../lib/format";
 import { invalidateRecords, useFeatures } from "../lib/hooks";
 import { useWorkspace } from "./Shell";
+import { IconSparkles } from "./Icons";
 import { Badge, Button, Card, Input, Skeleton, useToast } from "./ui";
 import { httpsOnly } from "../../shared/links";
 
@@ -56,7 +57,7 @@ export function CatchMeUp({ type, id }: { type: RecordType; id: string }) {
   const s = gen.data ?? data;
   return (
     <Card
-      title="✨ Catch me up"
+      title={<span className="inline-flex items-center gap-1.5"><IconSparkles size={14} className="text-accent" /> Catch me up</span>}
       actions={
         s && (
           <Button size="sm" variant="ghost" onClick={() => gen.mutate(true)} loading={gen.isPending}>
@@ -137,7 +138,7 @@ export function Suggestions({ type, id }: { type: RecordType; id: string }) {
   });
   if (!q.data?.items.length) return null;
   return (
-    <Card title={<span className="flex items-center gap-2">✨ Suggestions <Badge tone="accent">{q.data.items.length}</Badge></span>}>
+    <Card title={<span className="inline-flex items-center gap-1.5"><IconSparkles size={14} className="text-accent" /> Suggestions <Badge tone="accent">{q.data.items.length}</Badge></span>}>
       <ul className="space-y-2">
         {q.data.items.map((s) => (
           <li key={s.id} className="flex flex-wrap items-center gap-2 text-sm">

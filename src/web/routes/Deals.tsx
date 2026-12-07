@@ -18,6 +18,7 @@ import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { defaultRangeExtractor, type Range, useVirtualizer } from "@tanstack/react-virtual";
 import { memo, useCallback, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { IconAlertTriangle } from "../components/Icons";
 import { type Column, RecordTable } from "../components/RecordTable";
 import { BulkBar, ColumnPicker, FilterBar, type FilterFieldOption, SavedViewsBar } from "../components/ListControls";
 import { useWorkspace } from "../components/Shell";
@@ -718,9 +719,12 @@ const DealCardBody = memo(function DealCardBody({ deal, wid }: { deal: Rec; wid:
         <span className="text-muted">{deal.close_date ? date(deal.close_date as string) : `${daysInStage}d in stage`}</span>
       </div>
       {signals.length > 0 && (
-        <p className="mt-1.5 text-xs text-warning" title={signals.map((s) => s.label).join("\n")}>
-          ⚠ {signals[0].label}
-          {signals.length > 1 && ` +${signals.length - 1}`}
+        <p className="mt-1.5 flex items-center gap-1 text-xs text-warning" title={signals.map((s) => s.label).join("\n")}>
+          <IconAlertTriangle size={12} />
+          <span className="truncate">
+            {signals[0].label}
+            {signals.length > 1 && ` +${signals.length - 1}`}
+          </span>
         </p>
       )}
     </div>

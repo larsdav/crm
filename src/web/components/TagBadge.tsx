@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { TAG_COLORS, type TagColor } from "../../shared/extras";
+import { TAG_COLORS, type TagColor } from "../../shared/extras-core";
 import { api } from "../lib/api";
 import { invalidateConfig, invalidateRecords } from "../lib/hooks";
 import { Button, cx, Input, useToast } from "./ui";

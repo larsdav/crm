@@ -11,7 +11,7 @@
 import { Hono } from "hono";
 import { z } from "zod";
 import { companyInput, dealInput, personInput } from "../../shared/schema";
-import { dealSignals } from "../../shared/health";
+import { type DealLike, dealSignals } from "../../shared/health";
 import { type AppEnv, type Ctx, jsonBody, workspaceStub, viewerOf } from "../lib/context";
 import { reportSpec } from "../../shared/reports";
 import { AppError, fromUnknown } from "../lib/errors";
@@ -25,11 +25,71 @@ export const mcp = new Hono<AppEnv>();
 const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const id = z.string().regex(/^[0-9A-HJKMNP-TV-Z]{26}$/, "Invalid id");
 
-interface Tool {
+interface ToolDef<S extends z.ZodObject> {
+  description: string;
+  input: S;
+  write?: boolean;
+  run: (c: Ctx, args: z.infer<S>) => Promise<unknown>;
+}
+
+interface RegisteredTool {
   description: string;
   input: z.ZodObject;
   write?: boolean;
-  run: (c: Ctx, args: any) => Promise<unknown>;
+  run: (c: Ctx, args: unknown) => Promise<unknown>;
+}
+
+function defineTool<S extends z.ZodObject>(def: ToolDef<S>): RegisteredTool {
+  return {
+    description: def.description,
+    input: def.input,
+    write: def.write,
+    run: (c, args) => def.run(c, args as z.infer<S>),
+  };
+}
+
+interface ProductRow {
+  id: string;
+  name: string;
+  sku: string | null;
+  unit_price_minor: number;
+  currency: string;
+  description: string | null;
+}
+
+interface QuoteSummaryRow {
+  id: string;
+  number: number;
+  title: string | null;
+  deal_name: string | null;
+  status: string;
+  total_minor: number;
+  currency: string;
+}
+
+interface QuoteLineRow {
+  name: string;
+  quantity_milli: number;
+  unit_price_minor: number;
+  discount_bp: number;
+  total_minor: number;
+}
+
+interface QuoteDetailRow extends QuoteSummaryRow {
+  deal_id: string;
+  valid_until: string | null;
+  lines: QuoteLineRow[];
+  subtotal_minor: number;
+  discount_minor: number;
+  tax_minor: number;
+}
+
+interface DashboardSummary {
+  currency: string;
+  by_stage: { name: string; count: number; amount: number; weighted: number }[];
+  forecast: { month: string; amount: number; weighted: number }[];
+  win_rate: unknown;
+  open_deals: ({ id: string; name: string; stage_name: string } & DealLike)[];
 }
 
 const stub = (c: Ctx) => workspaceStub(c.env, c.get("membership").workspace_id);
@@ -48,13 +108,13 @@ const slim = (r: Record<string, unknown>) =>
     }),
   );
 
-const TOOLS: Record<string, Tool> = {
-  search_crm: {
+const TOOLS: Record<string, RegisteredTool> = {
+  search_crm: defineTool({
     description: "Search people, companies, deals, tasks, notes and emails by keyword or meaning. Returns ids to use with get_record.",
     input: z.object({ query: z.string().min(1).max(200) }),
     run: async (c, a) => hybridSearch(c.env, c.get("membership").workspace_id, a.query, 15, viewer(c)),
-  },
-  get_record: {
+  }),
+  get_record: defineTool({
     description: "Get a person, company, deal or custom-object record ('records') with related records, deal health signals and its 15 most recent timeline items.",
     input: z.object({ type: z.enum(["people", "companies", "deals", "records"]), id }),
     run: async (c, a) => {
@@ -67,13 +127,13 @@ const TOOLS: Record<string, Tool> = {
         timeline: timeline.items.map((t) => ({ type: t.type, subject: t.subject, body: String(t.body ?? "").slice(0, 600), at: new Date(Number(t.occurred_at)).toISOString() })),
       };
     },
-  },
-  list_custom_objects: {
+  }),
+  list_custom_objects: defineTool({
     description: "List the workspace's custom object types (e.g. Projects, Contracts) with their ids, for use with list_records.",
     input: z.object({}),
     run: async (c) => stub(c).objectDefs(),
-  },
-  list_records: {
+  }),
+  list_records: defineTool({
     description:
       "List people, companies, deals, tasks or custom-object records ('records', pass object_id from list_custom_objects), newest first. Optional text filter. For deals, status 'open' limits to open deals.",
     input: z.object({
@@ -84,14 +144,14 @@ const TOOLS: Record<string, Tool> = {
       limit: z.number().int().min(1).max(50).default(20),
     }),
     run: async (c, a) => ((await stub(c).list(a.type, { q: a.query, status: a.status, limit: a.limit, object_id: a.object_id }, viewer(c))) as unknown as { items: Record<string, unknown>[] }).items.map(slim),
-  },
-  run_report: {
+  }),
+  run_report: defineTool({
     description:
       "Run a report: count, sum, average, min or max of a field over deals, people, companies, tasks, activities or custom-object records, optionally grouped (e.g. by stage, owner, or created_at per month) and filtered. Money is in minor units of the returned currency. Example: {\"object\":\"deals\",\"measure\":{\"fn\":\"sum\",\"field\":\"amount\"},\"group_by\":{\"field\":\"stage\"},\"filters\":[{\"field\":\"status\",\"op\":\"eq\",\"value\":\"open\"}]}. Call report_fields first to see the fields.",
     input: reportSpec,
     run: async (c, a) => stub(c).runReport(a, c.get("user").id, undefined, viewerOf(c)),
-  },
-  report_fields: {
+  }),
+  report_fields: defineTool({
     description: "List the objects and fields that run_report can use, with their types and known values.",
     input: z.object({}),
     run: async (c) =>
@@ -101,30 +161,30 @@ const TOOLS: Record<string, Tool> = {
         label: o.label,
         fields: o.fields.map((f) => ({ key: f.key, type: f.type, values: f.values })),
       })),
-  },
-  create_record: {
+  }),
+  create_record: defineTool({
     description: "Create a record of a custom object (get object ids from list_custom_objects). Optionally link a company, person or deal if the object allows it.",
     input: z.object({ object_id: id, name: z.string().min(1).max(200), company_id: id.optional(), person_id: id.optional(), deal_id: id.optional() }),
     write: true,
     run: async (c, a) => slim(await stub(c).create("records", a, actor(c), viewerOf(c))),
-  },
-  list_products: {
+  }),
+  list_products: defineTool({
     description: "List the price book: products with unit prices (major currency units) for building quotes.",
     input: z.object({}),
     run: async (c) =>
-      ((await stub(c).listProducts()) as Record<string, any>[]).map((p) => ({ id: p.id, name: p.name, sku: p.sku, unit_price: p.unit_price_minor / 100, currency: p.currency, description: p.description })),
-  },
-  list_quotes: {
+      ((await stub(c).listProducts()) as unknown as ProductRow[]).map((p) => ({ id: p.id, name: p.name, sku: p.sku, unit_price: p.unit_price_minor / 100, currency: p.currency, description: p.description })),
+  }),
+  list_quotes: defineTool({
     description: "List quotes (number, status, total), optionally for one deal.",
     input: z.object({ deal_id: id.optional() }),
     run: async (c, a) =>
-      ((await stub(c).listQuotes(a.deal_id, viewerOf(c))) as Record<string, any>[]).map((q) => ({ id: q.id, number: `Q-${q.number}`, title: q.title, deal: q.deal_name, status: q.status, total: q.total_minor / 100, currency: q.currency })),
-  },
-  get_quote: {
+      ((await stub(c).listQuotes(a.deal_id, viewerOf(c))) as unknown as QuoteSummaryRow[]).map((q) => ({ id: q.id, number: `Q-${q.number}`, title: q.title, deal: q.deal_name, status: q.status, total: q.total_minor / 100, currency: q.currency })),
+  }),
+  get_quote: defineTool({
     description: "Get one quote with its lines and totals (major currency units).",
     input: z.object({ id }),
     run: async (c, a) => {
-      const q = (await stub(c).getQuote(a.id, viewerOf(c))) as Record<string, any>;
+      const q = (await stub(c).getQuote(a.id, viewerOf(c))) as unknown as QuoteDetailRow;
       return {
         id: q.id,
         number: `Q-${q.number}`,
@@ -132,15 +192,15 @@ const TOOLS: Record<string, Tool> = {
         deal: { id: q.deal_id, name: q.deal_name },
         currency: q.currency,
         valid_until: q.valid_until,
-        lines: q.lines.map((l: any) => ({ name: l.name, quantity: formatQty(l.quantity_milli), unit_price: l.unit_price_minor / 100, discount_pct: l.discount_bp / 100, total: l.total_minor / 100 })),
+        lines: q.lines.map((l) => ({ name: l.name, quantity: formatQty(l.quantity_milli), unit_price: l.unit_price_minor / 100, discount_pct: l.discount_bp / 100, total: l.total_minor / 100 })),
         subtotal: q.subtotal_minor / 100,
         discount: q.discount_minor / 100,
         tax: q.tax_minor / 100,
         total: q.total_minor / 100,
       };
     },
-  },
-  create_quote: {
+  }),
+  create_quote: defineTool({
     description:
       "Create a DRAFT quote on a deal (a person reviews and sends it). Lines use product_id from list_products or a free-text name; prices in major units (e.g. 480.00); discounts in percent.",
     input: z.object({
@@ -163,8 +223,8 @@ const TOOLS: Record<string, Tool> = {
     }),
     write: true,
     run: async (c, a) => {
-      const products = new Map(((await stub(c).listProducts(true)) as Record<string, any>[]).map((p) => [p.id, p]));
-      const lines = a.lines.map((l: any, i: number) => {
+      const products = new Map(((await stub(c).listProducts(true)) as unknown as ProductRow[]).map((p) => [p.id, p]));
+      const lines = a.lines.map((l, i) => {
         const p = l.product_id ? products.get(l.product_id) : null;
         if (l.product_id && !p) throw new AppError("validation", `Line ${i + 1}: unknown product_id`);
         const name = l.name ?? p?.name;
@@ -190,11 +250,11 @@ const TOOLS: Record<string, Tool> = {
           notes: a.notes ?? null,
         },
         actor(c),
-      )) as Record<string, any>;
+      )) as unknown as QuoteSummaryRow;
       return { id: q.id, number: `Q-${q.number}`, status: q.status, total: q.total_minor / 100, currency: q.currency, url: `${c.env.APP_URL}/w/${c.get("membership").workspace_id}/quotes/${q.id}` };
     },
-  },
-  search_directory: {
+  }),
+  search_directory: defineTool({
     description:
       "Search the open-data business directory (company listings, no people) by name/type/city, e.g. 'dental rochester'. Results show company_id when already in the CRM. Use add_from_directory to add them.",
     input: z.object({ query: z.string().max(120).optional(), state: z.string().regex(/^[A-Z]{2}$/).default("MN"), category: z.string().max(60).optional(), city: z.string().max(80).optional(), page: z.number().int().min(0).max(40).default(0) }),
@@ -202,18 +262,18 @@ const TOOLS: Record<string, Tool> = {
       const q = searchQuery.parse({ q: a.query, state: a.state, category: a.category, city: a.city?.toLowerCase(), page: a.page });
       const r = await searchDirectory(c.env, c.get("membership").workspace_id, q, viewerOf(c));
       return {
-        items: r.items.map((x: any) => ({ id: x.id, name: x.name, category: x.category_label, city: x.city, phone: x.phone, website: x.domain, in_crm: x.company_id })),
+        items: r.items.map((x) => ({ id: x.id, name: x.name, category: x.category_label, city: x.city, phone: x.phone, website: x.domain, in_crm: x.company_id })),
         has_more: r.has_more,
       };
     },
-  },
-  add_from_directory: {
+  }),
+  add_from_directory: defineTool({
     description: "Add directory listings (ids from search_directory) to the CRM as companies. Deduplicates against existing companies.",
     input: addInput,
     write: true,
     run: async (c, a) => addToCrm(c.env, c.get("membership").workspace_id, a.ids, c.get("user").id, viewerOf(c)),
-  },
-  search_public_records: {
+  }),
+  search_public_records: defineTool({
     description:
       "Look a CRM company up in public records: SEC EDGAR (publicly traded companies), IRS nonprofit records (via ProPublica) and SAM.gov (federal contractors, when a SAM.gov key is configured). Searches by the company's name and state unless a query is given. Returns candidates; use link_public_record with the right one.",
     input: z.object({ company_id: id, query: z.string().min(2).max(120).optional() }),
@@ -227,8 +287,8 @@ const TOOLS: Record<string, Tool> = {
       const name = a.query ?? co.name;
       return { query: { name, state: co.state }, sources: await searchPublicRecords(c.env, { name, state: co.state }) };
     },
-  },
-  link_public_record: {
+  }),
+  link_public_record: defineTool({
     description: "Link a public record (a candidate from search_public_records) to a company. Stores its facts on the company and suggests values for empty fields.",
     input: z.object({ company_id: id, source: z.enum(["sec", "nonprofit", "sam"]), id: z.string().max(20) }),
     write: true,
@@ -242,25 +302,25 @@ const TOOLS: Record<string, Tool> = {
       const suggestions = await stub(c).setPublicRecord(a.company_id, a.source, record as never, actor(c), v);
       return { linked: { source: a.source, id: record.id, name: record.name, url: record.url }, facts: record.facts, suggestions };
     },
-  },
-  pipeline_overview: {
+  }),
+  pipeline_overview: defineTool({
     description: "Pipeline totals by stage, 6-month weighted forecast, 90-day win rate, and open deals with health warnings.",
     input: z.object({}),
     run: async (c) => {
-      const d = (await stub(c).dashboard({}, undefined, viewerOf(c))) as Record<string, any>;
+      const d = (await stub(c).dashboard({}, undefined, viewerOf(c))) as unknown as DashboardSummary;
       return {
         currency: d.currency,
-        by_stage: d.by_stage.map((s: any) => ({ stage: s.name, count: s.count, amount: s.amount / 100, weighted: Math.round(s.weighted) / 100 })),
-        forecast: d.forecast.map((f: any) => ({ month: f.month, amount: f.amount / 100, weighted: Math.round(f.weighted) / 100 })),
+        by_stage: d.by_stage.map((s) => ({ stage: s.name, count: s.count, amount: s.amount / 100, weighted: Math.round(s.weighted) / 100 })),
+        forecast: d.forecast.map((f) => ({ month: f.month, amount: f.amount / 100, weighted: Math.round(f.weighted) / 100 })),
         win_rate: d.win_rate,
         deals_needing_attention: d.open_deals
-          .map((x: any) => ({ id: x.id, name: x.name, stage: x.stage_name, signals: dealSignals(x).map((s) => s.label) }))
-          .filter((x: any) => x.signals.length)
+          .map((x) => ({ id: x.id, name: x.name, stage: x.stage_name, signals: dealSignals(x).map((s) => s.label) }))
+          .filter((x) => x.signals.length)
           .slice(0, 15),
       };
     },
-  },
-  create_note: {
+  }),
+  create_note: defineTool({
     description: "Log a note, call or meeting on a person, company, deal or custom-object record ('records').",
     input: z.object({
       target_type: z.enum(["people", "companies", "deals", "records"]),
@@ -270,8 +330,8 @@ const TOOLS: Record<string, Tool> = {
     }),
     write: true,
     run: async (c, a) => slim(await stub(c).addNote({ target_type: a.target_type, target_id: a.target_id, body: a.body, type: a.kind }, actor(c), viewer(c))),
-  },
-  create_task: {
+  }),
+  create_task: defineTool({
     description: "Create a task, optionally due on a date (YYYY-MM-DD) and linked to a person, company or deal.",
     input: z.object({
       title: z.string().min(1).max(300),
@@ -289,20 +349,20 @@ const TOOLS: Record<string, Tool> = {
           viewerOf(c),
         ),
       ),
-  },
-  create_person: {
+  }),
+  create_person: defineTool({
     description: "Create a person. Fails if someone with the same email already exists (search first).",
     input: personInput.pick({ first_name: true, last_name: true, email: true, title: true, phone: true, company_id: true }),
     write: true,
     run: async (c, a) => slim(await stub(c).create("people", a, actor(c), viewerOf(c))),
-  },
-  create_company: {
+  }),
+  create_company: defineTool({
     description: "Create a company. Fails if one with the same domain already exists (search first).",
     input: companyInput.pick({ name: true, domain: true, industry: true }),
     write: true,
     run: async (c, a) => slim(await stub(c).create("companies", a, actor(c), viewerOf(c))),
-  },
-  update_deal: {
+  }),
+  update_deal: defineTool({
     description: "Update a deal: move it to a stage by name (e.g. 'Proposal', 'Won'), or change amount (in major units, e.g. 12000.50), close date or name.",
     input: z.object({
       id,
@@ -319,7 +379,7 @@ const TOOLS: Record<string, Tool> = {
         const deal = (await stub(c).get("deals", a.id, v)) as Record<string, unknown>;
         const pipelines = (await stub(c).pipelines()) as { id: string; stages: { id: string; name: string }[] }[];
         const stages = pipelines.find((p) => p.id === deal.pipeline_id)?.stages ?? [];
-        const stage = stages.find((s) => s.name.toLowerCase() === a.stage.toLowerCase());
+        const stage = stages.find((s) => s.name.toLowerCase() === a.stage!.toLowerCase());
         if (!stage) throw new AppError("validation", `Unknown stage "${a.stage}". Stages: ${stages.map((s) => s.name).join(", ")}`);
         patch.stage_id = stage.id;
       }
@@ -329,7 +389,7 @@ const TOOLS: Record<string, Tool> = {
       if (!Object.keys(patch).length) throw new AppError("validation", "Nothing to update");
       return slim(await stub(c).update("deals", a.id, patch, actor(c), undefined, v));
     },
-  },
+  }),
 };
 
 const MAX_BODY_BYTES = 200_000;

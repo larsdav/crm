@@ -3,6 +3,7 @@ import { Link } from "@tanstack/react-router";
 import { type FormEvent, useState } from "react";
 import { dealSignals } from "../../shared/health";
 import { BarChart } from "../components/BarChart";
+import { IconAlertTriangle } from "../components/Icons";
 import { useWorkspace } from "../components/Shell";
 import { Badge, Button, Card, cx, Dialog, EmptyState, Field, Input, openRowLink, QueryError, ROW_LINK, Select, Skeleton, SkeletonCard, useToast } from "../components/ui";
 import { api, type Rec } from "../lib/api";
@@ -182,7 +183,8 @@ export function DashboardPage() {
                     <span className="flex w-full flex-wrap gap-1 md:w-auto">
                       {signals.map((s) => (
                         <Badge key={s.code} tone={s.severity === "high" ? "danger" : "warning"}>
-                          ⚠ {s.label}
+                          <IconAlertTriangle size={11} className="mr-1 inline-block" />
+                          {s.label}
                         </Badge>
                       ))}
                     </span>

@@ -5,9 +5,23 @@ import { dateTime, initials, relative } from "../lib/format";
 import { invalidateRecords, useCan, useMembers } from "../lib/hooks";
 import { useWorkspace } from "./Shell";
 import { type AddNoteVars, OFFLINE_MUTATIONS } from "../lib/offlineMutations";
+import { IconCalendar, IconDot, IconFileText, IconMail, IconPhone } from "./Icons";
 import { Badge, Button, cx, Input, QueryError, Skeleton, Textarea, useConfirm, useToast } from "./ui";
 
-const ICON: Record<Activity["type"], string> = { note: "📝", email: "✉", call: "📞", meeting: "👥", system: "•" };
+function ActivityIcon({ type, size = 12 }: { type: Activity["type"]; size?: number }) {
+  switch (type) {
+    case "note":
+      return <IconFileText size={size} />;
+    case "email":
+      return <IconMail size={size} />;
+    case "call":
+      return <IconPhone size={size} />;
+    case "meeting":
+      return <IconCalendar size={size} />;
+    case "system":
+      return <IconDot size={size} />;
+  }
+}
 type TimelineFilter = "" | "note" | "email" | "calls_meetings" | "system";
 const FILTERS: { value: TimelineFilter; label: string }[] = [
   { value: "", label: "All" },
@@ -131,8 +145,8 @@ export function Timeline({ type, id }: { type: "people" | "companies" | "deals" 
         <ol className="relative space-y-4 border-l border-border pl-5">
           {items.map((a) => (
             <li key={a.id} className="relative">
-              <span aria-hidden className="absolute -left-[29px] flex size-5 items-center justify-center rounded-full border border-border bg-bg text-[10px]">
-                {ICON[a.type]}
+              <span aria-hidden className="absolute -left-[29px] flex size-5 items-center justify-center rounded-full border border-border bg-bg text-muted">
+                <ActivityIcon type={a.type} size={11} />
               </span>
               {a.type === "system" ? (
                 <p className="text-xs text-muted">
@@ -680,9 +694,9 @@ function Composer({
                 (e.currentTarget.parentElement?.children[KINDS.indexOf(next)] as HTMLElement | undefined)?.focus();
               }}
               onClick={() => setKind(k)}
-              className={cx("h-8 rounded px-2.5 text-xs capitalize", kind === k ? "bg-accent-soft text-accent" : "text-muted hover:bg-surface-2")}
+              className={cx("inline-flex h-8 items-center gap-1.5 rounded px-2.5 text-xs capitalize", kind === k ? "bg-accent-soft text-accent" : "text-muted hover:bg-surface-2")}
             >
-              {ICON[k]} {k}
+              <ActivityIcon type={k} size={13} /> {k}
             </button>
           ))}
         </div>

@@ -21,12 +21,15 @@ export function NotificationsBell({ wid, align = "left" }: { wid: string; align?
   const toast = useToast();
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
 
   const key = ["w", wid, "notifications"];
   const q = useQuery({
     queryKey: key,
     queryFn: () => api<{ items: NotificationItem[]; unread_count: number }>(`/w/${wid}/notifications`),
-    refetchInterval: 60_000,
+    // Live WebSocket pushes "notifications" events immediately; poll only as a quiet fallback.
+    staleTime: 30_000,
+    refetchInterval: 5 * 60_000,
   });
 
   const markRead = useMutation({
@@ -42,7 +45,10 @@ export function NotificationsBell({ wid, align = "left" }: { wid: string; align?
       if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
+      if (e.key === "Escape") {
+        setOpen(false);
+        triggerRef.current?.focus();
+      }
     };
     document.addEventListener("mousedown", onDoc);
     window.addEventListener("keydown", onKey);
@@ -66,6 +72,7 @@ export function NotificationsBell({ wid, align = "left" }: { wid: string; align?
   return (
     <div ref={wrapRef} className="relative">
       <button
+        ref={triggerRef}
         type="button"
         aria-label={unread ? `Notifications (${unread > 99 ? "99+" : unread} unread)` : "Notifications"}
         aria-expanded={open}

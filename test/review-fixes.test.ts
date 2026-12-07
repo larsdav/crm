@@ -70,6 +70,7 @@ describe("security", () => {
     expect(await takeUserDaily(env.DB, uid, "email", 2, now)).toBe(true);
     expect(await takeUserDaily(env.DB, uid, "email", 2, now)).toBe(false);
     expect(await takeUserDaily(env.DB, uid, "email", 2, now + DAY)).toBe(true);
+    await env.DB.prepare(`DELETE FROM daily_usage WHERE user_id = ?`).bind(uid).run();
   });
 
   it("caps emails and website lookups per workspace per day", async () => {

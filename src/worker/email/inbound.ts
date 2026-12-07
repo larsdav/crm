@@ -7,7 +7,7 @@
  * (SPF or DKIM aligned with that domain). Email Routing alone only requires
  * *some* SPF/DKIM pass, which a forger can get for their own domain.
  */
-import PostalMime, { type Address } from "postal-mime";
+import type { Address } from "postal-mime";
 import type { EmailAddress } from "../do/workspace";
 import { ulid } from "../lib/util";
 import { sendMail } from "../lib/mail";
@@ -91,6 +91,7 @@ export async function handleInboundEmail(message: ForwardableEmailMessage, env: 
   if (!members.some((m) => m.email === envelope && m.role !== "viewer")) return message.setReject("Sender is not allowed to log to this workspace");
 
   const raw = await new Response(message.raw).arrayBuffer();
+  const { default: PostalMime } = await import("postal-mime");
   const parsed = await PostalMime.parse(raw);
   // Identify the member by the From header, which DKIM signs and DMARC checks: the envelope sender
   // alone is whatever the sending server claims. Otherwise a DKIM-valid message from the attacker's
@@ -266,6 +267,7 @@ async function handleReply(message: ForwardableEmailMessage, env: Env, workspace
     .first<{ email: string; name: string | null }>();
 
   const raw = await new Response(message.raw).arrayBuffer();
+  const { default: PostalMime } = await import("postal-mime");
   const parsed = await PostalMime.parse(raw);
   const sender = message.from.toLowerCase();
   const from = flatten(parsed.from ? [parsed.from] : [])[0] ?? { email: sender, name: null };

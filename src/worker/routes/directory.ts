@@ -83,7 +83,7 @@ directory.get("/directory/search", async (c) => {
 export async function searchDirectory(env: Env, workspaceId: string, q: SearchQuery, viewer?: ViewerScope) {
   const built = buildSearch(q);
   if (!built) return { items: [], page: q.page, has_more: false };
-  const rows = (await env.DIRECTORY.prepare(built.sql).bind(...built.args).all<Record<string, unknown> & { id: string; domain: string | null; domain_shared: number; category: string | null }>()).results;
+  const rows = (await env.DIRECTORY.prepare(built.sql).bind(...built.args).all<Record<string, unknown> & { id: string; name: string; city: string | null; phone: string | null; domain: string | null; domain_shared: number; category: string | null }>()).results;
   const items = rows.slice(0, PAGE_SIZE);
   const matches = items.length
     ? ((await workspaceStub(env, workspaceId).directoryMatches(

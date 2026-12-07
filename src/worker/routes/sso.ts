@@ -13,7 +13,7 @@
  *     can't lock everyone out.
  */
 import { countSignup } from "../lib/metrics";
-import { type CacheItem, type CacheProvider, SAML, ValidateInResponseTo } from "@node-saml/node-saml";
+import type { CacheItem, CacheProvider, SAML } from "@node-saml/node-saml";
 import { Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { z } from "zod";
@@ -89,8 +89,9 @@ function requestCache(db: D1Database, nonceHash: string | null): CacheProvider &
   };
 }
 
-function samlFor(env: Env, conn: Connection, nonceHash: string | null = null): SAML {
-  return new SAML({
+async function samlFor(env: Env, conn: Connection, nonceHash: string | null = null): Promise<SAML> {
+  const { SAML: SamlClient, ValidateInResponseTo } = await import("@node-saml/node-saml");
+  return new SamlClient({
     callbackUrl: acsUrl(env, conn.id),
     entryPoint: conn.idp_sso_url,
     issuer: spEntityId(env, conn.id),
@@ -267,11 +268,17 @@ ssoAdmin.patch("/sso", async (c) => {
   if (enforce) {
     const res = await c.env.DB.prepare(
       `DELETE FROM sessions WHERE coalesce(method, '') <> 'sso' AND id_hash <> ?
-         AND user_id IN (SELECT id FROM users WHERE substr(email, -length(?) - 1) = '@' || ?)`,
+         AND user_id IN (SELECT id FROM users WHERE substr(email, -length(?) - 1) = '@' || ?)
+       RETURNING user_id`,
     )
       .bind(c.get("sessionHash") ?? "", conn.domain, conn.domain)
-      .run();
-    signedOut = res.meta.changes ?? 0;
+      .all<{ user_id: string }>();
+    signedOut = res.results.length;
+    const evicted = [...new Set(res.results.map((r) => r.user_id))];
+    if (evicted.length) {
+      const ws = workspaceStub(c.env, conn.workspace_id);
+      c.executionCtx.waitUntil(Promise.allSettled(evicted.map((uid) => ws.closeUserSockets(uid, "SSO required"))));
+    }
   }
   await workspaceStub(c.env, conn.workspace_id).logSecurityEvent("sso_configured", "workspace", null, c.get("user").id, { enforce, signed_out: signedOut });
   c.executionCtx.waitUntil(notifyOwners(c, enforce ? `Single sign-on is now required for ${conn.domain}` : `Single sign-on is no longer required for ${conn.domain}`));
@@ -317,7 +324,7 @@ ssoAuth.get("/auth/sso/start", async (c) => {
   if (!(await c.env.RL_API.limit({ key: `sso-conn:${conn.id}` })).success) return fail(c, "rate_limited");
   const next = safeNextPath(c.req.query("next"), c.env.APP_URL) ?? "";
   const nonce = randomToken(24);
-  const url = await samlFor(c.env, conn, await sha256(nonce)).getAuthorizeUrlAsync(next, new URL(c.env.APP_URL).host, {});
+  const url = await (await samlFor(c.env, conn, await sha256(nonce))).getAuthorizeUrlAsync(next, new URL(c.env.APP_URL).host, {});
   // SameSite=None: the IdP posts the response back cross-site, and this cookie must come with it.
   setCookie(c, NONCE_COOKIE, nonce, { path: "/", secure: true, httpOnly: true, sameSite: "None", maxAge: REQUEST_TTL / 1000 });
   return c.redirect(url, 302);
@@ -327,7 +334,7 @@ ssoAuth.get("/auth/sso/start", async (c) => {
 ssoAuth.get("/auth/sso/:id/metadata", async (c) => {
   const conn = await c.env.DB.prepare(`SELECT * FROM sso_connections WHERE id = ?`).bind(c.req.param("id")).first<Connection>();
   if (!conn) throw new AppError("not_found", "Not found");
-  const xml = samlFor(c.env, conn).generateServiceProviderMetadata(null, null);
+  const xml = (await samlFor(c.env, conn)).generateServiceProviderMetadata(null, null);
   return c.body(xml, 200, { "content-type": "application/samlmetadata+xml" });
 });
 
@@ -352,7 +359,7 @@ ssoAuth.post("/auth/sso/:id/acs", async (c) => {
   try {
     // Without the cookie from /start (another browser, or a forged cross-site post) no request matches.
     const nonceHash = nonce && nonce.length <= 64 ? await sha256(nonce) : null;
-    ({ profile } = (await samlFor(c.env, conn, nonceHash).validatePostResponseAsync({ SAMLResponse: samlResponse })) as { profile: Record<string, unknown> | null });
+    ({ profile } = (await (await samlFor(c.env, conn, nonceHash)).validatePostResponseAsync({ SAMLResponse: samlResponse })) as { profile: Record<string, unknown> | null });
   } catch (err) {
     console.warn(JSON.stringify({ level: "warn", where: "sso-acs", connection: conn.id, error: String(err).slice(0, 300) }));
     return fail(c, "sso_failed");

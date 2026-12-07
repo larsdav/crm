@@ -57,9 +57,7 @@ import {
   type stagePlaybookInput,
   type tagInput,
 } from "../../shared/extras";
-import { createHash } from "node:crypto";
 import type { z } from "zod";
-import { isValidSlot } from "../../shared/booking";
 import { DEFAULT_MEMBER_PERMISSIONS, type MemberPermission, type MemberPermissions } from "../../shared/permissions";
 import {
   assertActivityVisibleTo,
@@ -91,6 +89,11 @@ import {
   type TrashPurgeResult,
 } from "./trash";
 import { sendMail } from "../lib/mail";
+import * as sampleData from "./sample-data";
+import * as bookingsDo from "./bookings";
+import { FREEMAIL } from "./bookings";
+import * as sequencesDo from "./sequences";
+import * as analyticsDo from "./analytics";
 
 export { ftsQuery, type ViewerScope };
 
@@ -99,6 +102,9 @@ type Values = Record<string, unknown>;
 export interface Actor {
   id: string;
 }
+
+/** Workspace-wide configuration types broadcast to every open tab even in owner_only visibility mode. */
+const WORKSPACE_WIDE_BROADCAST_TYPES = new Set(["pipelines", "fields", "objects", "tags", "products", "reports"]);
 
 /** Tables included in exports/backups, with their primary-key columns (for keyset paging). */
 export const EXPORT_TABLES: Record<string, string[]> = {
@@ -233,14 +239,11 @@ export const SECURITY_EVENT_TYPES = [
   "trash_emptied",
   "permanently_deleted",
 ];
-const MAX_BOOKINGS_PER_LINK_PER_DAY = 40;
 /**
  * A quote "valid until 2 Dec" is valid until 2 Dec has ended everywhere, i.e. in the last time
  * zone (UTC-12). Comparing with the UTC date expired quotes up to a day early in the Americas.
  */
 const latestDateOnEarth = (now = Date.now()) => new Date(now - 12 * 3_600_000).toISOString().slice(0, 10);
-/** Suppression-list key: a hash of the address, so opt-outs survive erasure without keeping the address. */
-const emailKey = (email: string) => createHash("sha256").update(email.trim().toLowerCase()).digest("hex");
 /** Ids per `IN (...)` list: Durable Object SQLite allows at most 100 bound values per statement. */
 const MAX_IN = 90;
 /**
@@ -253,12 +256,6 @@ const TIMELINE_COLS = `a.id, a.type, a.subject, a.direction, a.occurred_at, a.ac
   CASE WHEN a.type = 'email' AND length(a.body) > ${TIMELINE_BODY_CHARS} THEN substr(a.body, 1, ${TIMELINE_BODY_CHARS}) ELSE a.body END AS body,
   coalesce(a.type = 'email' AND length(a.body) > ${TIMELINE_BODY_CHARS}, 0) AS body_truncated`;
 const RECORD_LINK_COL = { companies: "company_id", people: "person_id", deals: "deal_id" } as const;
-
-const FREEMAIL = new Set([
-  "gmail.com", "googlemail.com", "yahoo.com", "outlook.com", "hotmail.com", "live.com", "msn.com",
-  "icloud.com", "me.com", "aol.com", "proton.me", "protonmail.com", "pm.me", "gmx.com", "yandex.com",
-  "mail.com", "fastmail.com", "hey.com", "zoho.com",
-]);
 
 export interface EmailAddress {
   email: string;
@@ -500,7 +497,7 @@ export class WorkspaceDO extends DurableObject<Env> {
       record.tags = this.tagsForRecords(type, [id]).get(id) ?? [];
     }
     if (type === "people" && record.email) {
-      const reason = this.suppressionReasonSync(record.email as string);
+      const reason = sequencesDo.emailSuppressionReason(this.sql, record.email as string);
       record.email_unsubscribed = reason !== null;
       record.email_blocked = reason; // "unsubscribed" | "bounced" | null
     }
@@ -3462,8 +3459,9 @@ export class WorkspaceDO extends DurableObject<Env> {
     if (request.headers.get("Upgrade") !== "websocket") return new Response("Expected WebSocket", { status: 426 });
     const userId = request.headers.get("x-user-id");
     if (!userId) return new Response("Forbidden", { status: 403 });
+    const role = request.headers.get("x-user-role") === "admin" ? "admin" : "member";
     const [client, server] = Object.values(new WebSocketPair());
-    this.ctx.acceptWebSocket(server, [`user:${userId}`]);
+    this.ctx.acceptWebSocket(server, [`user:${userId}`, `role:${role}`]);
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -3475,10 +3473,15 @@ export class WorkspaceDO extends DurableObject<Env> {
     ws.close(code === 1005 || code === 1006 ? 1000 : code, reason);
   }
 
+  /** Close live WebSockets for a user (e.g. session revoked or SSO enforced) without touching calendar feeds. */
+  async closeUserSockets(userId: string, reason = "Session ended"): Promise<void> {
+    for (const ws of this.ctx.getWebSockets(`user:${userId}`)) ws.close(4403, reason);
+  }
+
   /** Disconnect a user (e.g. removed from the workspace) and revoke their private calendar feed. */
   async disconnectUser(userId: string): Promise<void> {
     this.sql.exec(`DELETE FROM calendar_tokens WHERE user_id = ?`, userId);
-    for (const ws of this.ctx.getWebSockets(`user:${userId}`)) ws.close(4403, "Access revoked");
+    await this.closeUserSockets(userId, "Access revoked");
   }
 
   /** Record a workspace-level security or administrative event in the audit trail. */
@@ -3497,12 +3500,29 @@ export class WorkspaceDO extends DurableObject<Env> {
   /**
    * Tell open tabs something changed. With `toUser`, only that person's tabs hear it (their own
    * notifications); those changes also leave the dashboard cache alone, since no CRM data moved.
+   * In owner_only mode, record/activity broadcasts only go to admins and the acting user so reps
+   * never receive metadata about other reps' writes or trigger redundant refetches.
    */
   private broadcast(event: ChangeEvent, toUser?: string) {
     // Every write path announces itself here, including ones that add no audit event (imports).
     if (!toUser) this.dashboardCache.clear();
     const msg = JSON.stringify(event);
-    for (const ws of this.ctx.getWebSockets(toUser ? `user:${toUser}` : undefined)) {
+    let targets: Iterable<WebSocket>;
+    if (toUser) {
+      targets = this.ctx.getWebSockets(`user:${toUser}`);
+    } else if (
+      this.getVisibilityModeSync() === "owner_only" &&
+      !WORKSPACE_WIDE_BROADCAST_TYPES.has(event.object_type)
+    ) {
+      const scoped = new Set<WebSocket>(this.ctx.getWebSockets("role:admin"));
+      if (event.actor_id) {
+        for (const ws of this.ctx.getWebSockets(`user:${event.actor_id}`)) scoped.add(ws);
+      }
+      targets = scoped;
+    } else {
+      targets = this.ctx.getWebSockets();
+    }
+    for (const ws of targets) {
       try {
         ws.send(msg);
       } catch {
@@ -4536,587 +4556,108 @@ export class WorkspaceDO extends DurableObject<Env> {
 
   // ---------------------------------------------------------------- guided sample data
 
+  private sampleDataDeps(): sampleData.SampleDataDeps {
+    return {
+      sql: this.sql,
+      transactionSync: (fn) => this.ctx.storage.transactionSync(fn),
+      index: (t, id) => this.index(t, id),
+      unindex: (t, id) => this.unindex(t, id),
+      insertActivity: (a, links) => this.insertActivity(a, links),
+      writeQuoteLines: (qid, cur, lines) => this.writeQuoteLines(qid, cur, lines),
+      refreshQuote: (qid) => this.refreshQuote(qid),
+      clearDashboardCache: () => this.dashboardCache.clear(),
+      broadcast: (e) => this.broadcast(e),
+    };
+  }
+
   async hasSampleData(): Promise<boolean> {
-    const row = this.sql.exec(`SELECT value FROM meta WHERE key = 'sample_ids'`).toArray()[0];
-    return !!row?.value;
+    return sampleData.hasSampleData(this.sql);
   }
 
   async seedSampleData(actor: Actor): Promise<{ created: number }> {
-    if (await this.hasSampleData()) return { created: 0 };
-    const now = Date.now();
-    const dayStr = (offsetDays: number) => new Date(now + offsetDays * DAY).toISOString().slice(0, 10);
-    const ids: Record<string, string[]> = { companies: [], people: [], deals: [], tasks: [], activities: [], products: [], quotes: [], email_templates: [], saved_views: [] };
-
-    this.ctx.storage.transactionSync(() => {
-      const stages = this.rows(`SELECT s.id, s.pipeline_id, s.name, s.position, s.kind FROM stages s JOIN pipelines p ON p.id = s.pipeline_id ORDER BY p.position, s.position`);
-      const pipelineId = stages[0]?.pipeline_id as string | undefined;
-      const openStages = stages.filter((s) => s.pipeline_id === pipelineId && s.kind === "open");
-      const wonStage = stages.find((s) => s.pipeline_id === pipelineId && s.kind === "won") ?? openStages[openStages.length - 1];
-      const stageAt = (idx: number) => (openStages[Math.min(idx, openStages.length - 1)]?.id ?? stages[0]?.id) as string;
-
-      const mkCo = (name: string, domain: string, industry: string, size: string, city: string, state: string) => {
-        const id = ulid();
-        this.sql.exec(
-          `INSERT INTO companies (id, name, domain, industry, size, city, state, owner_id, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          id, name, domain, industry, size, city, state, actor.id, actor.id, now, now,
-        );
-        this.index("companies", id);
-        ids.companies.push(id);
-        return id;
-      };
-      const cNorth = mkCo("Northstar Logistics", "northstar-logistics.example", "Supply Chain", "51-200", "Minneapolis", "MN");
-      const cHarbor = mkCo("Harbor Health", "harbor-health.example", "Healthcare", "201-500", "Boston", "MA");
-      const cCinder = mkCo("Cinder Robotics", "cinder-robotics.example", "Manufacturing", "11-50", "Austin", "TX");
-      const cLoom = mkCo("Redwood Studio", "redwood-studio.example", "Design Agency", "11-50", "Portland", "OR");
-
-      const mkP = (first: string, last: string, email: string, title: string, companyId: string) => {
-        const id = ulid();
-        this.sql.exec(
-          `INSERT INTO people (id, first_name, last_name, email, title, company_id, owner_id, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          id, first, last, email, title, companyId, actor.id, actor.id, now, now,
-        );
-        this.index("people", id);
-        ids.people.push(id);
-        return id;
-      };
-      const pElena = mkP("Elena", "Vance", "elena@northstar-logistics.example", "VP of Operations", cNorth);
-      const pMarcus = mkP("Marcus", "Chen", "marcus@northstar-logistics.example", "IT Director", cNorth);
-      const pPriya = mkP("Priya", "Nair", "priya@harbor-health.example", "Chief Operating Officer", cHarbor);
-      const pDevon = mkP("Devon", "Brooks", "devon@cinder-robotics.example", "Head of Procurement", cCinder);
-      const pHannah = mkP("Hannah", "Lind", "hannah@redwood-studio.example", "Managing Partner", cLoom);
-
-      if (pipelineId && openStages.length) {
-        const mkD = (name: string, stageId: string, amount: number, closeDate: string, companyId: string, personId: string, closedAt: number | null = null) => {
-          const id = ulid();
-          this.sql.exec(
-            `INSERT INTO deals (id, name, pipeline_id, stage_id, amount_minor, currency, close_date, company_id, person_id, owner_id, stage_changed_at, closed_at, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'USD', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            id, name, pipelineId, stageId, amount, closeDate, companyId, personId, actor.id, now - 4 * DAY, closedAt, actor.id, now - 8 * DAY, now,
-          );
-          this.index("deals", id);
-          ids.deals.push(id);
-          return id;
-        };
-        const dNorth = mkD("Northstar Annual Rollout", stageAt(2), 48_000_00, dayStr(12), cNorth, pElena);
-        const dHarbor = mkD("Harbor Clinic Expansion", stageAt(1), 72_000_00, dayStr(25), cHarbor, pPriya);
-        const dCinder = mkD("Cinder Pilot Program", stageAt(0), 18_500_00, dayStr(35), cCinder, pDevon);
-        const dLoom = mkD("Redwood Team License", (wonStage?.id as string) ?? stageAt(2), 14_400_00, dayStr(-3), cLoom, pHannah, now - 3 * DAY);
-
-        // Multi-contact buying committee on Northstar deal
-        this.sql.exec(`INSERT OR IGNORE INTO deal_people (deal_id, person_id, role, created_at) VALUES (?, ?, 'Champion', ?), (?, ?, 'Technical', ?)`, dNorth, pElena, now, dNorth, pMarcus, now);
-
-        // Sample tasks (one overdue, one today, two upcoming)
-        const mkT = (title: string, dueOffsetDays: number, relType: string, relId: string) => {
-          const id = ulid();
-          this.sql.exec(
-            `INSERT INTO tasks (id, title, due_at, assignee_id, related_type, related_id, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            id, title, now + dueOffsetDays * DAY, actor.id, relType, relId, actor.id, now, now,
-          );
-          this.index("tasks", id);
-          ids.tasks.push(id);
-        };
-        mkT("Send revised security checklist to Marcus", -1, "deals", dNorth);
-        mkT("Follow up with Elena on rollout quote", 0, "deals", dNorth);
-        mkT("Prep discovery agenda for Harbor Health", 2, "deals", dHarbor);
-        mkT("Schedule onboarding kickoff with Hannah", 4, "deals", dLoom);
-
-        // Sample activities
-        const a1 = this.insertActivity(
-          { type: "call", subject: "Discovery call with Elena & Marcus", body: "Team needs 45 seats across 3 regional hubs. Main priorities: fast search, automated email capture, and clean quotes.", actor_id: actor.id, occurred_at: now - 3 * DAY },
-          [["deals", dNorth], ["companies", cNorth], ["people", pElena], ["people", pMarcus]],
-        );
-        const a2 = this.insertActivity(
-          { type: "note", subject: "Harbor Health requirements", body: "Priya wants a live demo focused on custom objects and reporting next Tuesday.", actor_id: actor.id, occurred_at: now - 2 * DAY },
-          [["deals", dHarbor], ["companies", cHarbor], ["people", pPriya]],
-        );
-        const a3 = this.insertActivity(
-          { type: "meeting", subject: "Kickoff intro with Devon", body: "Evaluating a 90-day pilot before scaling to full operations team.", actor_id: actor.id, occurred_at: now - 1 * DAY },
-          [["deals", dCinder], ["companies", cCinder], ["people", pDevon]],
-        );
-        ids.activities.push(a1, a2, a3);
-
-        // Sample products & quote
-        const prod1 = ulid();
-        const prod2 = ulid();
-        this.sql.exec(
-          `INSERT INTO products (id, name, sku, description, unit_price_minor, currency, active, created_at, updated_at) VALUES (?, 'Annual Team Plan', 'PLAN-YR', 'Unlimited records, automations, and API access', 3600000, 'USD', 1, ?, ?), (?, 'Guided Onboarding & Migration', 'ONB-01', 'Data import, pipeline setup, and team training', 1200000, 'USD', 1, ?, ?)`,
-          prod1, now, now, prod2, now, now,
-        );
-        ids.products.push(prod1, prod2);
-
-        const qId = ulid();
-        const used = Number(this.sql.exec(`SELECT coalesce(max(number), 0) AS m FROM quotes`).one().m);
-        const qNum = Math.max(used, 1000) + 1;
-        this.sql.exec(`INSERT OR REPLACE INTO meta (key, value) VALUES ('quote_seq', ?)`, String(qNum));
-        this.sql.exec(
-          `INSERT INTO quotes (id, number, deal_id, title, currency, valid_until, discount_bp, tax_bp, tax_label, notes, terms, created_by, created_at, updated_at)
-           VALUES (?, ?, ?, 'Northstar Annual Rollout', 'USD', ?, 0, 0, 'Tax', 'Includes priority migration support.', 'Net 30 upon acceptance.', ?, ?, ?)`,
-          qId, qNum, dNorth, dayStr(30), actor.id, now, now,
-        );
-        this.writeQuoteLines(qId, "USD", [
-          { product_id: prod1, name: "Annual Team Plan", description: "45 seats across 3 hubs", quantity_milli: 1000, unit_price_minor: 3600000, discount_bp: 0 },
-          { product_id: prod2, name: "Guided Onboarding & Migration", description: "White-glove data import & training", quantity_milli: 1000, unit_price_minor: 1200000, discount_bp: 0 },
-        ]);
-        this.refreshQuote(qId);
-        ids.quotes.push(qId);
-      }
-
-      // Sample email templates
-      const t1 = ulid();
-      const t2 = ulid();
-      this.sql.exec(
-        `INSERT INTO email_templates (id, name, subject, body, created_by, created_at, updated_at) VALUES
-         (?, 'Quick follow-up', 'Checking in, {{first_name}}', 'Hi {{first_name}},\n\nWanted to quickly follow up on our last conversation and see if you had any questions on next steps for {{company}}.\n\nHappy to jump on a 10-minute call this week if helpful.\n\nBest,\n{{sender_name}}', ?, ?, ?),
-         (?, 'Post-demo recap', 'Recap & next steps for {{company}}', 'Hi {{first_name}},\n\nThanks for making time today! Here is a quick summary of what we covered and the next steps we discussed.\n\nLet me know if you want me to loop in anyone else on your team.\n\nBest,\n{{sender_name}}', ?, ?, ?)`,
-        t1, actor.id, now, now, t2, actor.id, now, now,
-      );
-      ids.email_templates.push(t1, t2);
-
-      // Sample saved view
-      const v1 = ulid();
-      this.sql.exec(
-        `INSERT INTO saved_views (id, object_type, object_id, name, config, shared, created_by, created_at, updated_at) VALUES (?, 'people', NULL, 'VPs & Executives', ?, 1, ?, ?, ?)`,
-        v1,
-        JSON.stringify({ sort: "updated_desc", filters: [{ field: "title", op: "contains", value: "VP" }] }),
-        actor.id,
-        now,
-        now,
-      );
-      ids.saved_views.push(v1);
-
-      this.sql.exec(`INSERT OR REPLACE INTO meta (key, value) VALUES ('sample_ids', ?)`, JSON.stringify(ids));
-    });
-
-    this.dashboardCache.clear();
-    this.broadcast({ type: "change", object_type: "deals", id: ids.deals[0] ?? "", op: "create", actor_id: actor.id });
-    return { created: Object.values(ids).reduce((a, b) => a + b.length, 0) };
+    return sampleData.seedSampleData(this.sampleDataDeps(), actor);
   }
 
   async clearSampleData(actor: Actor): Promise<{ removed: number }> {
-    const row = this.sql.exec(`SELECT value FROM meta WHERE key = 'sample_ids'`).toArray()[0];
-    if (!row?.value) return { removed: 0 };
-    const ids = JSON.parse(row.value as string) as Record<string, string[]>;
-    let removed = 0;
-    this.ctx.storage.transactionSync(() => {
-      for (const id of ids.quotes ?? []) {
-        this.sql.exec(`DELETE FROM quote_lines WHERE quote_id = ?`, id);
-        removed += this.sql.exec(`DELETE FROM quotes WHERE id = ?`, id).rowsWritten;
-      }
-      for (const id of ids.products ?? []) removed += this.sql.exec(`DELETE FROM products WHERE id = ?`, id).rowsWritten;
-      for (const id of ids.activities ?? []) {
-        this.sql.exec(`DELETE FROM activity_links WHERE activity_id = ?`, id);
-        this.unindex("activities", id);
-        removed += this.sql.exec(`DELETE FROM activities WHERE id = ?`, id).rowsWritten;
-      }
-      for (const id of ids.tasks ?? []) {
-        this.unindex("tasks", id);
-        removed += this.sql.exec(`DELETE FROM tasks WHERE id = ?`, id).rowsWritten;
-      }
-      for (const id of ids.deals ?? []) {
-        this.sql.exec(`DELETE FROM deal_people WHERE deal_id = ?`, id);
-        this.sql.exec(`DELETE FROM activity_links WHERE object_type = 'deals' AND object_id = ?`, id);
-        this.unindex("deals", id);
-        removed += this.sql.exec(`DELETE FROM deals WHERE id = ?`, id).rowsWritten;
-      }
-      for (const id of ids.people ?? []) {
-        this.sql.exec(`DELETE FROM deal_people WHERE person_id = ?`, id);
-        this.sql.exec(`DELETE FROM activity_links WHERE object_type = 'people' AND object_id = ?`, id);
-        this.unindex("people", id);
-        removed += this.sql.exec(`DELETE FROM people WHERE id = ?`, id).rowsWritten;
-      }
-      for (const id of ids.companies ?? []) {
-        this.sql.exec(`DELETE FROM activity_links WHERE object_type = 'companies' AND object_id = ?`, id);
-        this.unindex("companies", id);
-        removed += this.sql.exec(`DELETE FROM companies WHERE id = ?`, id).rowsWritten;
-      }
-      for (const id of ids.email_templates ?? []) removed += this.sql.exec(`DELETE FROM email_templates WHERE id = ?`, id).rowsWritten;
-      for (const id of ids.saved_views ?? []) removed += this.sql.exec(`DELETE FROM saved_views WHERE id = ?`, id).rowsWritten;
-      this.sql.exec(`DELETE FROM meta WHERE key = 'sample_ids'`);
-    });
-    this.dashboardCache.clear();
-    this.broadcast({ type: "change", object_type: "deals", id: "", op: "delete", actor_id: actor.id });
-    return { removed };
+    return sampleData.clearSampleData(this.sampleDataDeps(), actor);
   }
 
-  // ---------------------------------------------------------------- follow-up sequences
+  // ---------------------------------------------------------------- follow-up sequences & unsubscribe
+
+  private sequenceDeps(): sequencesDo.SequenceDeps {
+    return {
+      sql: this.sql,
+      transactionSync: (fn) => this.ctx.storage.transactionSync(fn),
+      event: (t, ot, oid, aid, data) => this.event(t, ot, oid, aid, data),
+      insertActivity: (a, links) => this.insertActivity(a, links),
+    };
+  }
 
   async listSequences(): Promise<Values[]> {
-    return this.rows(
-      `SELECT s.*, (SELECT count(*) FROM sequence_enrollments e WHERE e.sequence_id = s.id AND e.status = 'active') AS active_count
-       FROM sequences s ORDER BY s.created_at DESC`,
-    ).map((r) => ({
-      ...r,
-      steps: typeof r.steps === "string" ? JSON.parse(r.steps) : r.steps,
-      enabled: Boolean(r.enabled),
-      auto_send: Boolean(r.auto_send),
-      weekdays_only: Boolean(r.weekdays_only),
-    }));
+    return sequencesDo.listSequences(this.sql);
   }
 
   async createSequence(input: z.infer<typeof sequenceInput>, actor: Actor): Promise<Values> {
-    const id = ulid();
-    const now = Date.now();
-    this.sql.exec(
-      `INSERT INTO sequences (id, name, steps, enabled, auto_send, weekdays_only, send_start_hour, send_end_hour, timezone, created_by, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      id,
-      input.name,
-      JSON.stringify(input.steps),
-      input.enabled ? 1 : 0,
-      input.auto_send ? 1 : 0,
-      input.weekdays_only ? 1 : 0,
-      input.send_start_hour ?? 9,
-      input.send_end_hour ?? 17,
-      input.timezone ?? "UTC",
-      actor.id,
-      now,
-      now,
-    );
-    this.event("created", "sequences", id, actor.id, { name: input.name });
-    return {
-      id,
-      name: input.name,
-      steps: input.steps,
-      enabled: input.enabled,
-      auto_send: Boolean(input.auto_send),
-      weekdays_only: Boolean(input.weekdays_only),
-      send_start_hour: input.send_start_hour ?? 9,
-      send_end_hour: input.send_end_hour ?? 17,
-      timezone: input.timezone ?? "UTC",
-      active_count: 0,
-      created_by: actor.id,
-      created_at: now,
-      updated_at: now,
-    };
+    return sequencesDo.createSequence(this.sequenceDeps(), input, actor);
   }
 
   async updateSequence(id: string, patch: z.infer<typeof sequencePatch>): Promise<Values> {
-    const cur = this.sql.exec(`SELECT * FROM sequences WHERE id = ?`, id).toArray()[0];
-    if (!cur) throw new AppError("not_found", "Sequence not found");
-    const name = patch.name ?? (cur.name as string);
-    const steps = patch.steps ? JSON.stringify(patch.steps) : (cur.steps as string);
-    const enabled = patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : (cur.enabled as number);
-    const auto_send = patch.auto_send !== undefined ? (patch.auto_send ? 1 : 0) : (cur.auto_send as number);
-    const weekdays_only = patch.weekdays_only !== undefined ? (patch.weekdays_only ? 1 : 0) : (cur.weekdays_only as number);
-    const send_start_hour = patch.send_start_hour ?? (cur.send_start_hour as number);
-    const send_end_hour = patch.send_end_hour ?? (cur.send_end_hour as number);
-    const timezone = patch.timezone ?? (cur.timezone as string);
-    const now = Date.now();
-    this.sql.exec(
-      `UPDATE sequences SET name = ?, steps = ?, enabled = ?, auto_send = ?, weekdays_only = ?, send_start_hour = ?, send_end_hour = ?, timezone = ?, updated_at = ? WHERE id = ?`,
-      name,
-      steps,
-      enabled,
-      auto_send,
-      weekdays_only,
-      send_start_hour,
-      send_end_hour,
-      timezone,
-      now,
-      id,
-    );
-    return {
-      id,
-      name,
-      steps: JSON.parse(steps),
-      enabled: Boolean(enabled),
-      auto_send: Boolean(auto_send),
-      weekdays_only: Boolean(weekdays_only),
-      send_start_hour,
-      send_end_hour,
-      timezone,
-      updated_at: now,
-    };
+    return sequencesDo.updateSequence(this.sql, id, patch);
   }
 
   async deleteSequence(id: string): Promise<void> {
-    const res = this.sql.exec(`DELETE FROM sequences WHERE id = ?`, id);
-    if (res.rowsWritten === 0) throw new AppError("not_found", "Sequence not found");
+    sequencesDo.deleteSequence(this.sql, id);
   }
 
   async listDueAutoEnrollments(now = Date.now(), limit = 50): Promise<Values[]> {
-    return this.rows(
-      `SELECT e.id AS enrollment_id, e.created_by, s.weekdays_only, s.send_start_hour, s.send_end_hour, s.timezone, p.email
-       FROM sequence_enrollments e
-       JOIN sequences s ON s.id = e.sequence_id
-       JOIN people p ON p.id = e.person_id
-       WHERE e.status = 'active'
-         AND s.enabled = 1
-         AND s.auto_send = 1
-         AND p.deleted_at IS NULL
-         AND p.email IS NOT NULL
-         AND e.next_run_at IS NOT NULL
-         AND e.next_run_at <= ?
-       ORDER BY e.next_run_at ASC
-       LIMIT ?`,
-      now,
-      Math.min(Math.max(limit, 1), 200),
-    ).filter((r) => !this.isSuppressedSync(r.email as string)).map((r) => ({
-      enrollment_id: r.enrollment_id,
-      created_by: r.created_by,
-      weekdays_only: Boolean(r.weekdays_only),
-      send_start_hour: Number(r.send_start_hour ?? 9),
-      send_end_hour: Number(r.send_end_hour ?? 17),
-      timezone: String(r.timezone ?? "UTC"),
-    }));
+    return sequencesDo.listDueAutoEnrollments(this.sql, now, limit);
   }
 
   async enrollInSequence(sequenceId: string, personId: string, actor: Actor): Promise<Values> {
-    const seq = this.sql.exec(`SELECT * FROM sequences WHERE id = ?`, sequenceId).toArray()[0];
-    if (!seq) throw new AppError("not_found", "Sequence not found");
-    if (!seq.enabled) throw new AppError("validation", "This sequence is paused");
-    const person = this.sql.exec(`SELECT id, email FROM people WHERE id = ? AND deleted_at IS NULL`, personId).toArray()[0];
-    if (!person) throw new AppError("not_found", "Person not found");
-    if (!person.email) throw new AppError("validation", "Add an email address to this person before enrolling in a sequence");
-    if (this.isSuppressedSync(person.email as string)) throw new AppError("validation", "This person unsubscribed from sequence emails");
-    const dup = this.sql.exec(`SELECT id FROM sequence_enrollments WHERE sequence_id = ? AND person_id = ? AND status = 'active'`, sequenceId, personId).toArray()[0];
-    if (dup) throw new AppError("conflict", "This person is already active in that sequence");
-    const steps = JSON.parse(seq.steps as string) as { delay_days: number }[];
-    const now = Date.now();
-    const id = ulid();
-    const nextRun = steps.length ? now + (steps[0].delay_days ?? 0) * DAY : null;
-    this.sql.exec(
-      `INSERT INTO sequence_enrollments (id, sequence_id, person_id, current_step, next_run_at, status, created_by, created_at, updated_at) VALUES (?, ?, ?, 0, ?, 'active', ?, ?, ?)`,
-      id,
-      sequenceId,
-      personId,
-      nextRun,
-      actor.id,
-      now,
-      now,
-    );
-    this.event("sequence_enrolled", "people", personId, actor.id, { sequence_id: sequenceId, sequence_name: seq.name });
-    return { id, sequence_id: sequenceId, sequence_name: seq.name, person_id: personId, current_step: 0, total_steps: steps.length, next_run_at: nextRun, status: "active", created_at: now };
+    return sequencesDo.enrollInSequence(this.sequenceDeps(), sequenceId, personId, actor);
   }
 
   async listPersonEnrollments(personId: string): Promise<Values[]> {
-    return this.rows(
-      `SELECT e.*, s.name AS sequence_name, s.steps AS sequence_steps
-       FROM sequence_enrollments e JOIN sequences s ON s.id = e.sequence_id
-       WHERE e.person_id = ? ORDER BY e.created_at DESC`,
-      personId,
-    ).map((r) => {
-      const steps = typeof r.sequence_steps === "string" ? JSON.parse(r.sequence_steps) : [];
-      return {
-        id: r.id,
-        sequence_id: r.sequence_id,
-        sequence_name: r.sequence_name,
-        person_id: r.person_id,
-        current_step: r.current_step,
-        total_steps: Array.isArray(steps) ? steps.length : 0,
-        next_step: Array.isArray(steps) ? (steps[Number(r.current_step)] ?? null) : null,
-        next_run_at: r.next_run_at,
-        status: r.status,
-        created_at: r.created_at,
-        updated_at: r.updated_at,
-      };
-    });
+    return sequencesDo.listPersonEnrollments(this.sql, personId);
   }
 
   async updateEnrollmentStatus(enrollmentId: string, status: "active" | "paused", viewer?: ViewerScope): Promise<Values> {
-    const row = this.sql.exec(`SELECT * FROM sequence_enrollments WHERE id = ?`, enrollmentId).toArray()[0];
-    if (!row) throw new AppError("not_found", "Enrollment not found");
-    this.assertEnrollmentVisible(row, viewer);
-    if (row.status === "completed") throw new AppError("conflict", "Completed enrollments cannot be resumed");
-    const now = Date.now();
-    this.sql.exec(`UPDATE sequence_enrollments SET status = ?, updated_at = ? WHERE id = ?`, status, now, enrollmentId);
-    return { id: enrollmentId, status, updated_at: now };
+    return sequencesDo.updateEnrollmentStatus(this.sql, enrollmentId, status, viewer);
   }
 
-  async prepareNextSequenceStep(enrollmentId: string): Promise<{
-    enrollment_id: string;
-    sequence_name: string;
-    step_index: number;
-    total_steps: number;
-    step: { delay_days: number; subject: string; body: string };
-    person: { id: string; first_name: string; last_name: string | null; email: string; company_name: string | null };
-  }> {
-    return this.readNextSequenceStep(enrollmentId);
+  async prepareNextSequenceStep(enrollmentId: string): Promise<sequencesDo.SequenceStepPrep> {
+    return sequencesDo.readNextSequenceStep(this.sql, enrollmentId);
   }
 
-  private readNextSequenceStep(enrollmentId: string) {
-    const row = this.sql
-      .exec(
-        `SELECT e.*, s.name AS sequence_name, s.steps AS sequence_steps, p.first_name, p.last_name, p.email, c.name AS company_name
-         FROM sequence_enrollments e
-         JOIN sequences s ON s.id = e.sequence_id
-         JOIN people p ON p.id = e.person_id
-         LEFT JOIN companies c ON c.id = p.company_id
-         WHERE e.id = ? AND p.deleted_at IS NULL`,
-        enrollmentId,
-      )
-      .toArray()[0];
-    if (!row) throw new AppError("not_found", "Enrollment not found");
-    if (row.status !== "active") throw new AppError("conflict", `Enrollment is ${row.status}`);
-    if (!row.email) throw new AppError("validation", "Person has no email address");
-    const steps = JSON.parse(row.sequence_steps as string) as { delay_days: number; subject: string; body: string }[];
-    const idx = Number(row.current_step);
-    if (idx >= steps.length) throw new AppError("conflict", "All steps have already been sent");
-    return {
-      enrollment_id: enrollmentId,
-      sequence_name: row.sequence_name as string,
-      step_index: idx,
-      total_steps: steps.length,
-      step: steps[idx],
-      person: {
-        id: row.person_id as string,
-        first_name: row.first_name as string,
-        last_name: (row.last_name as string | null) ?? null,
-        email: row.email as string,
-        company_name: (row.company_name as string | null) ?? null,
-      },
-    };
+  async claimNextSequenceStep(
+    enrollmentId: string,
+    viewer?: ViewerScope,
+  ): Promise<sequencesDo.SequenceStepPrep & { advanced: { current_step: number; status: string; next_run_at: number | null }; unsubscribe_token: string }> {
+    return sequencesDo.claimNextSequenceStep(this.sequenceDeps(), enrollmentId, viewer);
   }
 
-  /**
-   * Claim the next step of an enrollment for sending: read it and move the
-   * enrollment past it in one step. Two senders (the hourly run and a "send
-   * next" click, or two overlapping runs) can't both get the same step, and a
-   * failure after the email went out can't make it go out again. If the send
-   * itself fails, releaseSequenceStep() puts the step back.
-   */
-  /** Owner-only mode: an enrollment is visible to whoever can see its person. */
-  private assertEnrollmentVisible(row: Row, viewer?: ViewerScope): void {
-    if (!this.isOwnerOnly(viewer)) return;
-    const person = this.sql.exec(`SELECT owner_id FROM people WHERE id = ?`, row.person_id).toArray()[0];
-    if (person?.owner_id !== viewer!.userId) throw new AppError("not_found", "Enrollment not found");
-  }
-
-  async claimNextSequenceStep(enrollmentId: string, viewer?: ViewerScope): Promise<
-    Awaited<ReturnType<WorkspaceDO["prepareNextSequenceStep"]>> & { advanced: { current_step: number; status: string; next_run_at: number | null }; unsubscribe_token: string }
-  > {
-    let out!: Awaited<ReturnType<WorkspaceDO["claimNextSequenceStep"]>>;
-    let error: unknown = null;
-    this.ctx.storage.transactionSync(() => {
-      // prepareNextSequenceStep is synchronous apart from its async signature; run its checks inline.
-      try {
-        if (viewer) {
-          const row = this.sql.exec(`SELECT * FROM sequence_enrollments WHERE id = ?`, enrollmentId).toArray()[0];
-          if (!row) throw new AppError("not_found", "Enrollment not found");
-          this.assertEnrollmentVisible(row, viewer);
-        }
-        const prep = this.readNextSequenceStep(enrollmentId);
-        if (this.isSuppressedSync(prep.person.email)) {
-          this.sql.exec(`UPDATE sequence_enrollments SET status = 'paused', next_run_at = NULL, updated_at = ? WHERE id = ?`, Date.now(), enrollmentId);
-          throw new AppError("conflict", "This person unsubscribed from sequence emails");
-        }
-        const advanced = this.advanceEnrollmentStepSync(enrollmentId, prep.step_index);
-        out = { ...prep, advanced, unsubscribe_token: this.unsubscribeTokenSync(prep.person.id, prep.person.email) };
-      } catch (err) {
-        error = err;
-      }
-    });
-    if (error) throw error;
-    return out;
-  }
-
-  // ---------------------------------------------------------------- unsubscribe (sequence emails)
-
-  private isSuppressedSync(email: string): boolean {
-    return this.sql.exec(`SELECT 1 FROM email_suppressions WHERE email_hash = ?`, emailKey(email)).toArray().length > 0;
-  }
-
-  /** The person's unsubscribe token for their current address (made on first use). */
-  private unsubscribeTokenSync(personId: string, email: string): string {
-    const key = emailKey(email);
-    const row = this.sql.exec(`SELECT token FROM unsubscribe_tokens WHERE person_id = ? AND email_hash = ?`, personId, key).toArray()[0];
-    if (row) return row.token as string;
-    const token = randomToken(16);
-    this.sql.exec(`INSERT INTO unsubscribe_tokens (token, person_id, email_hash, created_at) VALUES (?, ?, ?, ?)`, token, personId, key, Date.now());
-    return token;
-  }
-
-  /**
-   * One-click unsubscribe from a sequence email: the address goes on this
-   * workspace's suppression list and every enrollment for it stops.
-   */
   async unsubscribeByToken(token: string): Promise<boolean> {
-    const row = this.sql.exec(`SELECT person_id, email_hash FROM unsubscribe_tokens WHERE token = ?`, token).toArray()[0];
-    if (!row) return false;
-    this.ctx.storage.transactionSync(() => {
-      const now = Date.now();
-      this.sql.exec(`INSERT OR IGNORE INTO email_suppressions (email_hash, reason, created_at) VALUES (?, 'unsubscribed', ?)`, row.email_hash, now);
-      this.sql.exec(
-        `UPDATE sequence_enrollments SET status = 'paused', next_run_at = NULL, updated_at = ? WHERE person_id = ? AND status = 'active'`,
-        now,
-        row.person_id,
-      );
-      if (this.sql.exec(`SELECT 1 FROM people WHERE id = ? AND deleted_at IS NULL`, row.person_id).toArray().length) {
-        this.insertActivity({ type: "system", subject: "Unsubscribed from sequence emails", actor_id: null, metadata: {} }, [["people", row.person_id as string]]);
-      }
-    });
-    return true;
+    return sequencesDo.unsubscribeByToken(this.sequenceDeps(), token);
   }
 
-  /**
-   * Remember that an address can't be emailed (it bounced or reported spam: Email Service refused
-   * it), and pause every sequence enrollment for it.
-   */
   async suppressEmail(email: string, reason: "bounced" | "unsubscribed"): Promise<void> {
-    const key = emailKey(email);
-    this.ctx.storage.transactionSync(() => {
-      const now = Date.now();
-      this.sql.exec(`INSERT INTO email_suppressions (email_hash, reason, created_at) VALUES (?, ?, ?) ON CONFLICT(email_hash) DO UPDATE SET reason = excluded.reason`, key, reason, now);
-      for (const p of this.sql.exec(`SELECT id, email FROM people WHERE email = ? AND deleted_at IS NULL`, email.trim().toLowerCase()).toArray()) {
-        this.sql.exec(`UPDATE sequence_enrollments SET status = 'paused', next_run_at = NULL, updated_at = ? WHERE person_id = ? AND status = 'active'`, now, p.id);
-        this.insertActivity({ type: "system", subject: reason === "bounced" ? `Emails to ${p.email} are bouncing (or were reported as spam): sequences paused` : "Unsubscribed from sequence emails", actor_id: null, metadata: {} }, [["people", p.id as string]]);
-      }
-    });
+    sequencesDo.suppressEmail(this.sequenceDeps(), email, reason);
   }
 
-  /** Why emails to this address are blocked ("unsubscribed" or "bounced"), or null. */
-  private suppressionReasonSync(email: string): string | null {
-    return (this.sql.exec(`SELECT reason FROM email_suppressions WHERE email_hash = ?`, emailKey(email)).toArray()[0]?.reason as string) ?? null;
-  }
-
-  /** Whether sequence emails to this person are blocked because they unsubscribed. */
   async isUnsubscribed(personId: string): Promise<boolean> {
-    const p = this.sql.exec(`SELECT email FROM people WHERE id = ?`, personId).toArray()[0];
-    return Boolean(p?.email && this.isSuppressedSync(p.email as string));
+    return sequencesDo.isPersonUnsubscribed(this.sql, personId);
   }
 
-  /** Enrollments due now but outside their send window wait an hour, so they don't hold up others. */
   async deferEnrollments(ids: string[], until: number): Promise<void> {
-    for (const id of ids) this.sql.exec(`UPDATE sequence_enrollments SET next_run_at = ? WHERE id = ? AND status = 'active'`, until, id);
+    sequencesDo.deferEnrollments(this.sql, ids, until);
   }
 
-  /** Undo a claim whose email couldn't be sent, so the step is tried again later. */
   async releaseSequenceStep(enrollmentId: string, stepIndex: number, retryAt = Date.now() + 60 * 60 * 1000): Promise<void> {
-    this.sql.exec(
-      `UPDATE sequence_enrollments SET current_step = ?, status = 'active', next_run_at = ?, updated_at = ? WHERE id = ? AND current_step = ?`,
-      stepIndex,
-      retryAt,
-      Date.now(),
-      enrollmentId,
-      stepIndex + 1,
-    );
+    sequencesDo.releaseSequenceStep(this.sql, enrollmentId, stepIndex, retryAt);
   }
 
   async advanceEnrollmentStep(enrollmentId: string): Promise<{ current_step: number; status: string; next_run_at: number | null }> {
-    return this.advanceEnrollmentStepSync(enrollmentId);
-  }
-
-  /** Move past the current step; with `expectedStep`, only if the enrollment is still on it. */
-  private advanceEnrollmentStepSync(enrollmentId: string, expectedStep?: number): { current_step: number; status: string; next_run_at: number | null } {
-    const row = this.sql
-      .exec(`SELECT e.*, s.steps AS sequence_steps FROM sequence_enrollments e JOIN sequences s ON s.id = e.sequence_id WHERE e.id = ?`, enrollmentId)
-      .toArray()[0];
-    if (!row) throw new AppError("not_found", "Enrollment not found");
-    if (expectedStep !== undefined && Number(row.current_step) !== expectedStep) throw new AppError("conflict", "This step was just sent");
-    const steps = JSON.parse(row.sequence_steps as string) as { delay_days: number }[];
-    const nextIdx = Number(row.current_step) + 1;
-    const now = Date.now();
-    const completed = nextIdx >= steps.length;
-    const status = completed ? "completed" : "active";
-    const nextRun = completed ? null : now + (steps[nextIdx]?.delay_days ?? 1) * DAY;
-    this.sql.exec(
-      `UPDATE sequence_enrollments SET current_step = ?, status = ?, next_run_at = ?, updated_at = ? WHERE id = ?`,
-      nextIdx,
-      status,
-      nextRun,
-      now,
-      enrollmentId,
-    );
-    return { current_step: nextIdx, status, next_run_at: nextRun };
+    return sequencesDo.advanceEnrollmentStepSync(this.sql, enrollmentId);
   }
 
   // ---------------------------------------------------------------- pipeline & stage editor
@@ -5478,347 +5019,44 @@ export class WorkspaceDO extends DurableObject<Env> {
 
   // ---------------------------------------------------------------- meeting booking links
 
+  private bookingDeps(): bookingsDo.BookingDeps {
+    return {
+      sql: this.sql,
+      transactionSync: (fn) => this.ctx.storage.transactionSync(fn),
+      index: (t, id) => this.index(t, id),
+      event: (t, ot, oid, aid, data) => this.event(t, ot, oid, aid, data),
+      insertActivity: (a, links) => this.insertActivity(a, links),
+      workspaceId: () => this.workspaceId(),
+      createNotification: (input) => this.createNotification(input),
+      broadcast: (e) => this.broadcast(e),
+    };
+  }
+
   async listBookingLinks(): Promise<Values[]> {
-    return this.rows(`SELECT * FROM booking_links ORDER BY created_at DESC`).map((r) => ({
-      id: r.id,
-      name: r.name,
-      host_user_id: r.user_id,
-      title: r.title,
-      description: r.description,
-      duration_min: r.duration_min,
-      days_of_week: typeof r.days_of_week === "string" ? JSON.parse(r.days_of_week) : r.days_of_week,
-      start_hour: r.start_hour,
-      end_hour: r.end_hour,
-      timezone: r.timezone,
-      location: r.location,
-      create_deal: Boolean(r.create_deal),
-      enabled: Boolean(r.enabled),
-      bookings_count: r.bookings_count,
-      created_at: r.created_at,
-      updated_at: r.updated_at,
-    }));
+    return bookingsDo.listBookingLinks(this.sql);
   }
 
   async createBookingLink(userId: string, input: z.infer<typeof bookingLinkInput>): Promise<{ link: Values; token: string }> {
-    const id = ulid();
-    const token = randomToken(24);
-    const hash = await sha256(token);
-    const preview = token.slice(0, 6);
-    const name = (input.name?.trim() || input.title).slice(0, 100);
-    const now = Date.now();
-    this.sql.exec(
-      `INSERT INTO booking_links (id, user_id, name, token_hash, token_preview, title, description, duration_min, days_of_week, start_hour, end_hour, timezone, location, create_deal, enabled, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      id,
-      userId,
-      name,
-      hash,
-      preview,
-      input.title,
-      input.description ?? "",
-      input.duration_min ?? 30,
-      JSON.stringify(input.days_of_week ?? [1, 2, 3, 4, 5]),
-      input.start_hour ?? 9,
-      input.end_hour ?? 17,
-      input.timezone ?? "UTC",
-      input.location ?? "Video call",
-      input.create_deal ? 1 : 0,
-      input.enabled ? 1 : 0,
-      now,
-      now,
-    );
-    const link = {
-      id,
-      name,
-      host_user_id: userId,
-      title: input.title,
-      description: input.description ?? "",
-      duration_min: input.duration_min ?? 30,
-      days_of_week: input.days_of_week ?? [1, 2, 3, 4, 5],
-      start_hour: input.start_hour ?? 9,
-      end_hour: input.end_hour ?? 17,
-      timezone: input.timezone ?? "UTC",
-      location: input.location ?? "Video call",
-      create_deal: Boolean(input.create_deal),
-      enabled: Boolean(input.enabled),
-      bookings_count: 0,
-      created_at: now,
-      updated_at: now,
-    };
-    return { link, token };
+    return bookingsDo.createBookingLink(this.sql, userId, input);
   }
 
   async updateBookingLink(id: string, patch: z.infer<typeof bookingLinkPatch>): Promise<Values> {
-    const cur = this.sql.exec(`SELECT * FROM booking_links WHERE id = ?`, id).toArray()[0];
-    if (!cur) throw new AppError("not_found", "Booking link not found");
-    const now = Date.now();
-    const name = (patch.name?.trim() || (cur.name as string)).slice(0, 100);
-    const title = patch.title ?? (cur.title as string);
-    const description = patch.description ?? (cur.description as string);
-    const duration_min = patch.duration_min ?? (cur.duration_min as number);
-    const days_of_week = patch.days_of_week ? JSON.stringify(patch.days_of_week) : (cur.days_of_week as string);
-    const start_hour = patch.start_hour ?? (cur.start_hour as number);
-    const end_hour = patch.end_hour ?? (cur.end_hour as number);
-    const timezone = patch.timezone ?? (cur.timezone as string);
-    const location = patch.location ?? (cur.location as string);
-    const create_deal = patch.create_deal !== undefined ? (patch.create_deal ? 1 : 0) : (cur.create_deal as number);
-    const enabled = patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : (cur.enabled as number);
-    this.sql.exec(
-      `UPDATE booking_links SET name = ?, title = ?, description = ?, duration_min = ?, days_of_week = ?, start_hour = ?, end_hour = ?, timezone = ?, location = ?, create_deal = ?, enabled = ?, updated_at = ? WHERE id = ?`,
-      name,
-      title,
-      description,
-      duration_min,
-      days_of_week,
-      start_hour,
-      end_hour,
-      timezone,
-      location,
-      create_deal,
-      enabled,
-      now,
-      id,
-    );
-    return {
-      id,
-      name,
-      host_user_id: cur.user_id,
-      title,
-      description,
-      duration_min,
-      days_of_week: JSON.parse(days_of_week),
-      start_hour,
-      end_hour,
-      timezone,
-      location,
-      create_deal: Boolean(create_deal),
-      enabled: Boolean(enabled),
-      bookings_count: cur.bookings_count,
-      updated_at: now,
-    };
+    return bookingsDo.updateBookingLink(this.sql, id, patch);
   }
 
   async deleteBookingLink(id: string): Promise<void> {
-    const res = this.sql.exec(`DELETE FROM booking_links WHERE id = ?`, id);
-    if (res.rowsWritten === 0) throw new AppError("not_found", "Booking link not found");
+    bookingsDo.deleteBookingLink(this.sql, id);
   }
 
   async getPublicBookingLink(tokenHash: string, now = Date.now()): Promise<{ link: Values; busy: { start_at: number; end_at: number }[] } | null> {
-    const row = this.sql.exec(`SELECT * FROM booking_links WHERE token_hash = ? AND enabled = 1`, tokenHash).toArray()[0];
-    if (!row) return null;
-    const busy = this.rows(
-      `SELECT start_at, end_at FROM bookings WHERE host_user_id = ? AND end_at > ? AND start_at < ? ORDER BY start_at ASC`,
-      row.user_id,
-      now,
-      now + 15 * DAY,
-    ).map((b) => ({ start_at: Number(b.start_at), end_at: Number(b.end_at) }));
-    return {
-      link: {
-        id: row.id,
-        host_user_id: row.user_id,
-        title: row.title,
-        description: row.description,
-        duration_min: row.duration_min,
-        days_of_week: JSON.parse(row.days_of_week as string),
-        start_hour: row.start_hour,
-        end_hour: row.end_hour,
-        timezone: row.timezone,
-        location: row.location,
-      },
-      busy,
-    };
+    return bookingsDo.getPublicBookingLink(this.sql, tokenHash, now);
   }
 
   async submitBooking(
     tokenHash: string,
     input: z.infer<typeof publicBookingSubmitInput>,
   ): Promise<{ booking: Values; link: Values; person_id: string; deal_id: string | null; host_user_id: string }> {
-    const row = this.sql.exec(`SELECT * FROM booking_links WHERE token_hash = ? AND enabled = 1`, tokenHash).toArray()[0];
-    if (!row) throw new AppError("not_found", "Booking link not found");
-
-    const now = Date.now();
-    const durationMs = Number(row.duration_min) * 60_000;
-    const startAt = input.start_at;
-    const endAt = startAt + durationMs;
-    if (startAt < now - 60_000 || startAt > now + 31 * DAY) {
-      throw new AppError("validation", "Choose an upcoming time slot within the next 30 days");
-    }
-    // Only the link's own slots: right weekday, inside its hours (in its time zone), on its grid.
-    const rules = {
-      days_of_week: JSON.parse(String(row.days_of_week ?? "[1,2,3,4,5]")) as number[],
-      start_hour: Number(row.start_hour),
-      end_hour: Number(row.end_hour),
-      duration_min: Number(row.duration_min),
-      timezone: String(row.timezone || "UTC"),
-    };
-    if (!isValidSlot(rules, startAt)) throw new AppError("validation", "That time isn't one of this link's available slots. Please pick another.");
-    // A link can't be used to flood a calendar (or send confirmation emails) without limit.
-    const today = Number(
-      this.sql.exec(`SELECT count(*) AS n FROM bookings WHERE link_id = ? AND created_at > ?`, row.id, now - DAY).one().n,
-    );
-    if (today >= MAX_BOOKINGS_PER_LINK_PER_DAY) throw new AppError("rate_limited", "This booking page has reached today's limit. Please try again tomorrow.");
-
-    const hostUserId = row.user_id as string;
-    const email = input.email.trim().toLowerCase();
-    const guestName = input.name.trim();
-    const [firstName, lastName] = splitName(guestName, email);
-    const companyName = input.company?.trim() || null;
-
-    let personId = "";
-    let companyId: string | null = null;
-    let dealId: string | null = null;
-    const bookingId = ulid();
-
-    this.ctx.storage.transactionSync(() => {
-      const conflict = this.sql
-        .exec(`SELECT id FROM bookings WHERE host_user_id = ? AND start_at < ? AND end_at > ? LIMIT 1`, hostUserId, endAt, startAt)
-        .toArray()[0];
-      if (conflict) throw new AppError("conflict", "That time slot was just booked. Please pick another time.");
-
-      const domain = !FREEMAIL.has(email.split("@")[1] ?? "") ? email.split("@")[1] : null;
-      if (domain) {
-        const co = this.sql.exec(`SELECT id FROM companies WHERE domain = ? AND deleted_at IS NULL`, domain).toArray()[0];
-        if (co) companyId = co.id as string;
-      }
-      if (!companyId && companyName) {
-        const co = this.sql.exec(`SELECT id FROM companies WHERE lower(name) = lower(?) AND deleted_at IS NULL`, companyName).toArray()[0];
-        if (co) companyId = co.id as string;
-      }
-      if (!companyId && (companyName || domain)) {
-        companyId = ulid();
-        const coName = companyName || domain!;
-        this.sql.exec(
-          `INSERT INTO companies (id, name, domain, owner_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`,
-          companyId,
-          coName,
-          domain,
-          hostUserId,
-          now,
-          now,
-        );
-        this.index("companies", companyId);
-        this.event("created", "companies", companyId, null, { name: coName, source: "booking" });
-      }
-
-      const existingPerson = this.sql.exec(`SELECT id, company_id FROM people WHERE email = ? AND deleted_at IS NULL`, email).toArray()[0];
-      if (existingPerson) {
-        personId = existingPerson.id as string;
-        if (!companyId && existingPerson.company_id) companyId = existingPerson.company_id as string;
-      } else {
-        personId = ulid();
-        this.sql.exec(
-          `INSERT INTO people (id, first_name, last_name, email, company_id, owner_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-          personId,
-          firstName,
-          lastName,
-          email,
-          companyId,
-          hostUserId,
-          now,
-          now,
-        );
-        this.index("people", personId);
-        this.event("created", "people", personId, null, { first_name: firstName, email, source: "booking" });
-      }
-
-      if (row.create_deal) {
-        const pipelineId = this.sql.exec(`SELECT id FROM pipelines ORDER BY position LIMIT 1`).toArray()[0]?.id as string | undefined;
-        const stageId = pipelineId
-          ? (this.sql.exec(`SELECT id FROM stages WHERE pipeline_id = ? ORDER BY position LIMIT 1`, pipelineId).toArray()[0]?.id as string | undefined)
-          : undefined;
-        if (pipelineId && stageId) {
-          dealId = ulid();
-          const dealName = `${companyName ?? guestName} — ${row.title}`.slice(0, 200);
-          this.sql.exec(
-            `INSERT INTO deals (id, name, pipeline_id, stage_id, company_id, person_id, owner_id, stage_changed_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            dealId,
-            dealName,
-            pipelineId,
-            stageId,
-            companyId,
-            personId,
-            hostUserId,
-            now,
-            now,
-            now,
-          );
-          this.index("deals", dealId);
-          this.event("created", "deals", dealId, null, { name: dealName, source: "booking" });
-        }
-      }
-
-      this.sql.exec(
-        `INSERT INTO bookings (id, link_id, host_user_id, person_id, deal_id, guest_name, guest_email, start_at, end_at, notes, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        bookingId,
-        row.id,
-        hostUserId,
-        personId,
-        dealId,
-        guestName,
-        email,
-        startAt,
-        endAt,
-        input.notes ?? "",
-        now,
-      );
-      this.sql.exec(`UPDATE booking_links SET bookings_count = bookings_count + 1, updated_at = ? WHERE id = ?`, now, row.id);
-
-      const links: [string, string][] = [["people", personId]];
-      if (companyId) links.push(["companies", companyId]);
-      if (dealId) links.push(["deals", dealId]);
-      const bodyParts = [
-        `Meeting booked via "${row.title}" (${row.duration_min} min · ${row.location})`,
-        `When: ${new Date(startAt).toUTCString()}`,
-        `Guest: ${guestName} <${email}>`,
-        input.notes ? `Notes: ${input.notes}` : "",
-      ].filter(Boolean);
-      this.insertActivity(
-        {
-          type: "meeting",
-          subject: `${row.title} with ${guestName}`,
-          body: bodyParts.join("\n"),
-          direction: "inbound",
-          occurred_at: startAt,
-          actor_id: hostUserId,
-          source: "booking",
-          metadata: { booking_id: bookingId, start_at: startAt, end_at: endAt, location: row.location },
-        },
-        links,
-      );
-    });
-
-    const wid = this.workspaceId();
-    await this.createNotification({
-      user_id: hostUserId,
-      type: "booking_created",
-      title: `New meeting: ${guestName}`,
-      body: `${row.title} on ${new Date(startAt).toUTCString()}`,
-      link: wid ? `/w/${wid}/people/${personId}` : null,
-    });
-    this.broadcast({ type: "change", object_type: "people", id: personId, op: "create", actor_id: null });
-    if (dealId) this.broadcast({ type: "change", object_type: "deals", id: dealId, op: "create", actor_id: null });
-
-    return {
-      booking: {
-        id: bookingId,
-        guest_name: guestName,
-        guest_email: email,
-        start_at: startAt,
-        end_at: endAt,
-        notes: input.notes ?? "",
-      },
-      link: {
-        id: row.id,
-        title: row.title,
-        duration_min: row.duration_min,
-        location: row.location,
-        timezone: row.timezone,
-      },
-      person_id: personId,
-      deal_id: dealId,
-      host_user_id: hostUserId,
-    };
+    return bookingsDo.submitBooking(this.bookingDeps(), tokenHash, input);
   }
 
   // ---------------------------------------------------------------- Slack & Teams chat alerts
@@ -6173,113 +5411,7 @@ export class WorkspaceDO extends DurableObject<Env> {
   // ---------------------------------------------------------------- team leaderboard
 
   async teamLeaderboard(opts: { days?: number; currency?: string; pipeline_id?: string }, now = Date.now()): Promise<Values> {
-    const days = Math.min(Math.max(opts.days ?? 30, 1), 365);
-    const since = now - days * DAY;
-    const currency =
-      opts.currency ??
-      (this.sql.exec(`SELECT currency FROM deals WHERE deleted_at IS NULL GROUP BY currency ORDER BY count(*) DESC LIMIT 1`).toArray()[0]?.currency as string | undefined) ??
-      "USD";
-    const pipeSql = opts.pipeline_id ? "AND d.pipeline_id = ?" : "";
-    const pipeArg = opts.pipeline_id ? [opts.pipeline_id] : [];
-
-    const closed = this.rows(
-      `SELECT d.owner_id,
-         sum(CASE WHEN s.kind = 'won' THEN 1 ELSE 0 END) AS won_count,
-         coalesce(sum(CASE WHEN s.kind = 'won' AND d.currency = ? THEN d.amount_minor ELSE 0 END), 0) AS won_minor,
-         sum(CASE WHEN s.kind = 'lost' THEN 1 ELSE 0 END) AS lost_count,
-         avg(CASE WHEN s.kind = 'won' THEN (coalesce(d.closed_at, d.stage_changed_at, d.updated_at) - d.created_at) / 86400000.0 END) AS avg_cycle_days
-       FROM deals d JOIN stages s ON s.id = d.stage_id
-       WHERE d.deleted_at IS NULL AND d.owner_id IS NOT NULL AND s.kind <> 'open'
-         AND coalesce(d.closed_at, d.stage_changed_at, d.updated_at) >= ? ${pipeSql}
-       GROUP BY d.owner_id`,
-      currency,
-      since,
-      ...pipeArg,
-    );
-    const open = this.rows(
-      `SELECT d.owner_id,
-         count(*) AS open_count,
-         coalesce(sum(CASE WHEN d.currency = ? THEN d.amount_minor ELSE 0 END), 0) AS open_minor,
-         coalesce(sum(CASE WHEN d.currency = ? THEN d.amount_minor * s.probability / 100.0 ELSE 0 END), 0) AS weighted_open_minor
-       FROM deals d JOIN stages s ON s.id = d.stage_id
-       WHERE d.deleted_at IS NULL AND d.owner_id IS NOT NULL AND s.kind = 'open' ${pipeSql}
-       GROUP BY d.owner_id`,
-      currency,
-      currency,
-      ...pipeArg,
-    );
-    const activities = this.rows(
-      `SELECT actor_id AS owner_id, count(*) AS activities_count
-       FROM activities WHERE deleted_at IS NULL AND type <> 'system' AND actor_id IS NOT NULL AND occurred_at >= ?
-       GROUP BY actor_id`,
-      since,
-    );
-    const tasksDone = this.rows(
-      `SELECT assignee_id AS owner_id, count(*) AS tasks_completed
-       FROM tasks WHERE deleted_at IS NULL AND assignee_id IS NOT NULL AND done_at >= ?
-       GROUP BY assignee_id`,
-      since,
-    );
-
-    const d = new Date(now);
-    const monthPeriod = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
-    const quarterPeriod = `${d.getUTCFullYear()}-Q${Math.floor(d.getUTCMonth() / 3) + 1}`;
-    const goals = this.rows(
-      `SELECT owner_id, target_minor, period FROM revenue_goals WHERE currency = ? AND owner_id IS NOT NULL AND period IN (?, ?) ORDER BY period ASC`,
-      currency,
-      monthPeriod,
-      quarterPeriod,
-    );
-
-    const byOwner: Record<string, Values> = {};
-    const ensure = (uid: string) =>
-      (byOwner[uid] ??= {
-        owner_id: uid,
-        won_count: 0,
-        won_minor: 0,
-        lost_count: 0,
-        win_rate: null,
-        open_count: 0,
-        open_minor: 0,
-        weighted_open_minor: 0,
-        avg_cycle_days: null,
-        activities_count: 0,
-        tasks_completed: 0,
-        target_minor: null,
-        attainment_pct: null,
-      });
-
-    for (const r of closed) {
-      const e = ensure(r.owner_id as string);
-      const w = Number(r.won_count ?? 0);
-      const l = Number(r.lost_count ?? 0);
-      e.won_count = w;
-      e.won_minor = Number(r.won_minor ?? 0);
-      e.lost_count = l;
-      e.win_rate = w + l > 0 ? w / (w + l) : null;
-      e.avg_cycle_days = r.avg_cycle_days != null ? Number(r.avg_cycle_days) : null;
-    }
-    for (const r of open) {
-      const e = ensure(r.owner_id as string);
-      e.open_count = Number(r.open_count ?? 0);
-      e.open_minor = Number(r.open_minor ?? 0);
-      e.weighted_open_minor = Math.round(Number(r.weighted_open_minor ?? 0));
-    }
-    for (const r of activities) {
-      ensure(r.owner_id as string).activities_count = Number(r.activities_count ?? 0);
-    }
-    for (const r of tasksDone) {
-      ensure(r.owner_id as string).tasks_completed = Number(r.tasks_completed ?? 0);
-    }
-    for (const g of goals) {
-      const e = ensure(g.owner_id as string);
-      if (e.target_minor == null) {
-        const target = Number(g.target_minor ?? 0);
-        e.target_minor = target;
-        e.attainment_pct = target > 0 ? Math.round(((e.won_minor as number) / target) * 100) : null;
-      }
-    }
-    return { currency, days, stats: byOwner };
+    return analyticsDo.teamLeaderboard(this.sql, opts, now);
   }
 
   // ---------------------------------------------------------------- quote revisions & expiry nudges
@@ -6388,126 +5520,36 @@ export class WorkspaceDO extends DurableObject<Env> {
   // ---------------------------------------------------------------- scheduled report emails
 
   async listReportSchedules(viewer?: ViewerScope): Promise<Values[]> {
-    const ownerOnly = this.isOwnerOnly(viewer);
-    const rows = ownerOnly
-      ? this.rows(
-          `SELECT rs.*, r.name AS report_name, r.spec AS report_spec
-           FROM report_schedules rs JOIN reports r ON r.id = rs.report_id
-           WHERE rs.created_by = ?
-           ORDER BY rs.created_at DESC`,
-          viewer!.userId,
-        )
-      : this.rows(
-          `SELECT rs.*, r.name AS report_name, r.spec AS report_spec
-           FROM report_schedules rs JOIN reports r ON r.id = rs.report_id
-           ORDER BY rs.created_at DESC`,
-        );
-    return rows.map((r) => ({
-      id: r.id,
-      report_id: r.report_id,
-      report_name: r.report_name,
-      report_spec: typeof r.report_spec === "string" ? JSON.parse(r.report_spec) : r.report_spec,
-      name: r.name,
-      recipients: typeof r.recipients === "string" ? JSON.parse(r.recipients) : r.recipients,
-      cadence: r.cadence,
-      day_of_week: r.day_of_week,
-      hour_utc: r.hour_utc,
-      timezone: r.timezone ?? "UTC",
-      enabled: Boolean(r.enabled),
-      last_sent_at: r.last_sent_at,
-      created_by: r.created_by,
-      created_at: r.created_at,
-      updated_at: r.updated_at,
-    }));
+    return analyticsDo.listReportSchedules(this.sql, viewer);
   }
 
   async createReportSchedule(input: z.infer<typeof reportScheduleInput>, actor: Actor): Promise<Values> {
-    const rep = this.sql.exec(`SELECT id, name, spec FROM reports WHERE id = ?`, input.report_id).toArray()[0];
-    if (!rep) throw new AppError("not_found", "Saved report not found");
-    const id = ulid();
-    const now = Date.now();
-    this.sql.exec(
-      `INSERT INTO report_schedules (id, report_id, name, recipients, cadence, day_of_week, hour_utc, timezone, enabled, created_by, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      id,
-      input.report_id,
-      input.name,
-      JSON.stringify(input.recipients),
-      input.cadence,
-      input.day_of_week,
-      input.hour_utc,
-      input.timezone,
-      input.enabled ? 1 : 0,
-      actor.id,
-      now,
-      now,
-    );
-    return {
-      id,
-      report_id: input.report_id,
-      report_name: rep.name,
-      report_spec: JSON.parse(rep.spec as string),
-      name: input.name,
-      recipients: input.recipients,
-      cadence: input.cadence,
-      day_of_week: input.day_of_week,
-      hour_utc: input.hour_utc,
-      timezone: input.timezone,
-      enabled: Boolean(input.enabled),
-      last_sent_at: null,
-      created_by: actor.id,
-      created_at: now,
-      updated_at: now,
-    };
+    return analyticsDo.createReportSchedule(this.sql, input, actor);
   }
 
   async updateReportSchedule(id: string, patch: z.infer<typeof reportSchedulePatch>): Promise<Values> {
-    const cur = this.sql.exec(`SELECT * FROM report_schedules WHERE id = ?`, id).toArray()[0];
-    if (!cur) throw new AppError("not_found", "Report schedule not found");
-    const now = Date.now();
-    const name = patch.name ?? (cur.name as string);
-    const recipients = patch.recipients ? JSON.stringify(patch.recipients) : (cur.recipients as string);
-    const cadence = patch.cadence ?? (cur.cadence as string);
-    const day_of_week = patch.day_of_week ?? (cur.day_of_week as number);
-    const hour_utc = patch.hour_utc ?? (cur.hour_utc as number);
-    const timezone = patch.timezone ?? (cur.timezone as string);
-    const enabled = patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : (cur.enabled as number);
-    this.sql.exec(
-      `UPDATE report_schedules SET name = ?, recipients = ?, cadence = ?, day_of_week = ?, hour_utc = ?, timezone = ?, enabled = ?, updated_at = ? WHERE id = ?`,
-      name,
-      recipients,
-      cadence,
-      day_of_week,
-      hour_utc,
-      timezone,
-      enabled,
-      now,
-      id,
-    );
-    return {
-      id,
-      report_id: cur.report_id,
-      name,
-      recipients: JSON.parse(recipients),
-      cadence,
-      day_of_week,
-      hour_utc,
-      enabled: Boolean(enabled),
-      last_sent_at: cur.last_sent_at,
-      updated_at: now,
-    };
+    return analyticsDo.updateReportSchedule(this.sql, id, patch);
   }
 
   async deleteReportSchedule(id: string): Promise<void> {
-    const res = this.sql.exec(`DELETE FROM report_schedules WHERE id = ?`, id);
-    if (res.rowsWritten === 0) throw new AppError("not_found", "Report schedule not found");
+    analyticsDo.deleteReportSchedule(this.sql, id);
   }
 
   async markReportScheduleSent(id: string, now = Date.now()): Promise<void> {
-    this.sql.exec(`UPDATE report_schedules SET last_sent_at = ?, updated_at = ? WHERE id = ?`, now, now, id);
+    analyticsDo.markReportScheduleSent(this.sql, id, now);
   }
 
   // ---------------------------------------------------------------- optional email open & link tracking
+
+  private trackingDeps(): analyticsDo.TrackingDeps {
+    return {
+      sql: this.sql,
+      transactionSync: (fn) => this.ctx.storage.transactionSync(fn),
+      workspaceId: () => this.workspaceId(),
+      createNotification: (input) => this.createNotification(input),
+      broadcast: (e) => this.broadcast(e),
+    };
+  }
 
   async createEmailTracking(input: {
     open_token: string;
@@ -6517,87 +5559,15 @@ export class WorkspaceDO extends DurableObject<Env> {
     subject: string;
     links: { token: string; target_url: string }[];
   }): Promise<void> {
-    const id = ulid();
-    const now = Date.now();
-    this.ctx.storage.transactionSync(() => {
-      this.sql.exec(
-        `INSERT INTO email_tracking (id, token, activity_id, person_id, sender_id, subject, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        id,
-        input.open_token,
-        input.activity_id,
-        input.person_id,
-        input.sender_id,
-        input.subject.slice(0, 300),
-        now,
-      );
-      for (const l of input.links) {
-        this.sql.exec(
-          `INSERT INTO email_tracking_links (id, tracking_id, token, target_url) VALUES (?, ?, ?, ?)`,
-          ulid(),
-          id,
-          l.token,
-          l.target_url.slice(0, 2000),
-        );
-      }
-    });
+    analyticsDo.createEmailTracking(this.trackingDeps(), input);
   }
 
   async recordEmailOpen(token: string): Promise<{ recorded: boolean; first_open?: boolean; sender_id?: string; person_id?: string; subject?: string }> {
-    const row = this.sql.exec(`SELECT * FROM email_tracking WHERE token = ?`, token).toArray()[0];
-    if (!row) return { recorded: false };
-    const now = Date.now();
-    const firstOpen = Number(row.opens ?? 0) === 0;
-    this.sql.exec(
-      `UPDATE email_tracking SET opens = opens + 1, first_opened_at = coalesce(first_opened_at, ?), last_opened_at = ? WHERE id = ?`,
-      now,
-      now,
-      row.id,
-    );
-    if (firstOpen && row.sender_id) {
-      const wid = this.workspaceId();
-      await this.createNotification({
-        user_id: row.sender_id as string,
-        type: "email_opened",
-        title: `Email opened: ${String(row.subject || "(no subject)").slice(0, 100)}`,
-        body: "A prospect just opened your email.",
-        link: wid ? `/w/${wid}/people/${row.person_id}` : null,
-      });
-    }
-    this.broadcast({ type: "change", object_type: "activities", id: row.activity_id as string, op: "update", actor_id: null });
-    return { recorded: true, first_open: firstOpen, sender_id: row.sender_id as string, person_id: row.person_id as string, subject: row.subject as string };
+    return analyticsDo.recordEmailOpen(this.trackingDeps(), token);
   }
 
   async recordEmailClick(linkToken: string): Promise<{ target_url: string } | null> {
-    const link = this.sql.exec(`SELECT * FROM email_tracking_links WHERE token = ?`, linkToken).toArray()[0];
-    if (!link) return null;
-    const parent = this.sql.exec(`SELECT * FROM email_tracking WHERE id = ?`, link.tracking_id).toArray()[0];
-    const now = Date.now();
-    const firstClick = parent ? Number(parent.clicks ?? 0) === 0 : false;
-    this.ctx.storage.transactionSync(() => {
-      this.sql.exec(`UPDATE email_tracking_links SET clicks = clicks + 1, last_clicked_at = ? WHERE id = ?`, now, link.id);
-      if (parent) {
-        this.sql.exec(
-          `UPDATE email_tracking SET clicks = clicks + 1, first_clicked_at = coalesce(first_clicked_at, ?), last_clicked_at = ? WHERE id = ?`,
-          now,
-          now,
-          parent.id,
-        );
-      }
-    });
-    if (firstClick && parent?.sender_id) {
-      const wid = this.workspaceId();
-      await this.createNotification({
-        user_id: parent.sender_id as string,
-        type: "email_clicked",
-        title: `Link clicked: ${String(parent.subject || "(no subject)").slice(0, 100)}`,
-        body: `Clicked ${String(link.target_url).slice(0, 140)}`,
-        link: wid ? `/w/${wid}/people/${parent.person_id}` : null,
-      });
-    }
-    if (parent) {
-      this.broadcast({ type: "change", object_type: "activities", id: parent.activity_id as string, op: "update", actor_id: null });
-    }
-    return { target_url: link.target_url as string };
+    return analyticsDo.recordEmailClick(this.trackingDeps(), linkToken);
   }
 }
 

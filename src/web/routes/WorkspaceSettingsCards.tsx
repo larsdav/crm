@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type FieldErrors, fieldErrors } from "../lib/formErrors";
 import { type FormEvent, useEffect, useState } from "react";
-import { CHAT_ALERT_EVENTS, type ChatAlertEvent, TAG_COLORS, type TagColor } from "../../shared/extras";
+import { CHAT_ALERT_EVENTS, type ChatAlertEvent, TAG_COLORS, type TagColor } from "../../shared/extras-core";
 import { useWorkspace } from "../components/Shell";
 import { TagBadge, tagDotClass, useTags } from "../components/TagBadge";
 import { Badge, Button, Card, cx, Dialog, Field, Input, QueryError, Select, SkeletonList, useConfirm, useCopy, useToast } from "../components/ui";

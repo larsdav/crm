@@ -10,6 +10,20 @@ import { LegalLinks } from "./LegalFooter";
 import { NotificationsBell } from "./NotificationsBell";
 import type { CreateType } from "./RecordForms";
 import { WorkspaceShortcuts } from "./Shortcuts";
+import {
+  IconBarChart,
+  IconBuilding,
+  IconCheckSquare,
+  IconCompass,
+  IconLayers,
+  IconMenu,
+  IconSearch,
+  IconSettings,
+  IconSun,
+  IconTable,
+  IconUsers,
+  IconX,
+} from "./Icons";
 import { NoWorkspaceAccess } from "./NotFound";
 import { Button, cx, FullPageSpinner, QueryError, useToast } from "./ui";
 
@@ -49,15 +63,15 @@ export function useWorkspace() {
 const isPalette = (e: KeyboardEvent) => (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k";
 
 const NAV = [
-  { to: "/w/$wid", label: "Today", icon: "☀", exact: true },
-  { to: "/w/$wid/people", label: "People", icon: "👤" },
-  { to: "/w/$wid/companies", label: "Companies", icon: "🏢" },
-  { to: "/w/$wid/find", label: "Find companies", icon: "⌕" },
-  { to: "/w/$wid/deals", label: "Deals", icon: "◆" },
-  { to: "/w/$wid/tasks", label: "Tasks", icon: "✓" },
-  { to: "/w/$wid/dashboard", label: "Dashboard", icon: "▤" },
-  { to: "/w/$wid/reports", label: "Reports", icon: "▦" },
-  { to: "/w/$wid/settings", label: "Settings", icon: "⚙" },
+  { to: "/w/$wid", label: "Today", Icon: IconSun, exact: true },
+  { to: "/w/$wid/people", label: "People", Icon: IconUsers },
+  { to: "/w/$wid/companies", label: "Companies", Icon: IconBuilding },
+  { to: "/w/$wid/find", label: "Find companies", Icon: IconCompass },
+  { to: "/w/$wid/deals", label: "Deals", Icon: IconLayers },
+  { to: "/w/$wid/tasks", label: "Tasks", Icon: IconCheckSquare },
+  { to: "/w/$wid/dashboard", label: "Dashboard", Icon: IconBarChart },
+  { to: "/w/$wid/reports", label: "Reports", Icon: IconTable },
+  { to: "/w/$wid/settings", label: "Settings", Icon: IconSettings },
 ] as const;
 
 export function Shell() {
@@ -220,7 +234,7 @@ export function Shell() {
             </select>
             {isDesktop && <NotificationsBell wid={wid} align="left" />}
             <Button variant="ghost" className="w-9 shrink-0 px-0 md:hidden" onClick={closeNav} aria-label="Close navigation">
-              ✕
+              <IconX size={16} />
             </Button>
           </div>
           <div className="flex items-center gap-1.5 p-3">
@@ -254,9 +268,7 @@ export function Shell() {
                 onClick={() => setNavOpen(false)}
                 className="flex items-center gap-2 rounded-md px-2 py-1.5 text-sm text-muted hover:bg-surface-2 hover:text-fg [&.active]:bg-accent-soft [&.active]:font-medium [&.active]:text-accent"
               >
-                <span aria-hidden className="w-4 text-center">
-                  {n.icon}
-                </span>
+                <n.Icon size={15} />
                 {n.label}
               </Link>
             ))}
@@ -300,13 +312,13 @@ export function Shell() {
         <div className="flex min-w-0 flex-1 flex-col">
           <header className="flex items-center gap-2 border-b border-border px-3 py-2 md:hidden">
             <Button ref={menuButton} variant="ghost" className="w-10 px-0" onClick={() => setNavOpen(true)} aria-label="Open navigation" aria-expanded={navOpen} aria-controls="app-nav">
-              ☰
+              <IconMenu size={18} />
             </Button>
             <span className="truncate font-semibold">{ws.name}</span>
             <div className="ml-auto flex items-center gap-1">
               {!isDesktop && <NotificationsBell wid={wid} align="right" />}
               <Button variant="ghost" className="w-10 px-0" onClick={() => setPalette(true)} aria-label="Search">
-                🔍
+                <IconSearch size={17} />
               </Button>
             </div>
           </header>

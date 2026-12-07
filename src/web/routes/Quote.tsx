@@ -5,7 +5,7 @@ import { invalidateRecords, useCan } from "../lib/hooks";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { type FormEvent, useEffect, useMemo, useState } from "react";
 // Before the shared quote schemas are created: zod's JIT probes eval(), which the CSP forbids.
-import { computeTotals, formatPct, formatQty, type QuoteStatus } from "../../shared/quotes";
+import { computeTotals, formatPct, formatQty, type QuoteStatus } from "../../shared/quote-math";
 import { useWorkspace } from "../components/Shell";
 import { Badge, Button, Card, Dialog, EmptyState, Field, Input, QueryError, Select, Skeleton, SkeletonCard, Textarea, useConfirm, useCopy, useToast } from "../components/ui";
 import { api, ApiError } from "../lib/api";

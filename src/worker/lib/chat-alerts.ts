@@ -105,6 +105,7 @@ export async function postChatAlert(provider: "slack" | "teams", url: string, pa
       // The URL was checked above; a redirect could point anywhere, so none are followed.
       redirect: "manual",
     });
+    await res.body?.cancel();
     return res.status;
   } catch {
     return 0;

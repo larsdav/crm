@@ -3,12 +3,6 @@
  * (OpenID Connect, authorization code + PKCE).
  */
 import { countSignup } from "../lib/metrics";
-import {
-  generateAuthenticationOptions,
-  generateRegistrationOptions,
-  verifyAuthenticationResponse,
-  verifyRegistrationResponse,
-} from "@simplewebauthn/server";
 import { Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { z } from "zod";
@@ -58,6 +52,7 @@ authMethods.post("/auth/passkeys/register/options", async (c) => {
   const user = c.get("user");
   const { results: existing } = await c.env.DB.prepare(`SELECT id, transports FROM passkeys WHERE user_id = ?`).bind(user.id).all<{ id: string; transports: string }>();
   if (existing.length >= 10) throw new AppError("forbidden", "You can register up to 10 passkeys");
+  const { generateRegistrationOptions } = await import("@simplewebauthn/server");
   const options = await generateRegistrationOptions({
     rpName: "Clearline",
     rpID: rp(c.env).id,
@@ -85,6 +80,7 @@ authMethods.post("/auth/passkeys/register/verify", async (c) => {
   const { id, origin } = rp(c.env);
   let verified;
   try {
+    const { verifyRegistrationResponse } = await import("@simplewebauthn/server");
     verified = await verifyRegistrationResponse({
       response: body.response as never,
       expectedChallenge: ch.challenge,
@@ -122,6 +118,7 @@ authMethods.delete("/auth/passkeys/:id", async (c) => {
 /** Public: start a passkey sign-in (discoverable credentials, no email needed). */
 authMethods.post("/auth/passkeys/login/options", async (c) => {
   await rateLimit(c);
+  const { generateAuthenticationOptions } = await import("@simplewebauthn/server");
   const options = await generateAuthenticationOptions({ rpID: rp(c.env).id, userVerification: "required" });
   const id = ulid();
   await c.env.DB.prepare(`INSERT INTO webauthn_challenges (id, challenge, purpose, expires_at) VALUES (?, ?, 'login', ?)`)
@@ -142,6 +139,7 @@ authMethods.post("/auth/passkeys/login/verify", async (c) => {
   const { id, origin } = rp(c.env);
   let verified;
   try {
+    const { verifyAuthenticationResponse } = await import("@simplewebauthn/server");
     verified = await verifyAuthenticationResponse({
       response: body.response as never,
       expectedChallenge: ch.challenge,

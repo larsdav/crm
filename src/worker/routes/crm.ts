@@ -51,7 +51,12 @@ crm.get("/live", async (c) => {
     throw new AppError("forbidden", "Cross-site WebSocket blocked");
   }
   // Build a fresh request so no client-supplied identity headers reach the DO.
-  const headers = new Headers({ upgrade: "websocket", "x-user-id": c.get("user").id });
+  const role = c.get("membership").role;
+  const headers = new Headers({
+    upgrade: "websocket",
+    "x-user-id": c.get("user").id,
+    "x-user-role": role === "owner" || role === "admin" ? "admin" : "member",
+  });
   for (const h of ["sec-websocket-key", "sec-websocket-version", "sec-websocket-extensions"]) {
     const v = c.req.header(h);
     if (v) headers.set(h, v);

@@ -2,12 +2,12 @@
  * Offline support: caches the app shell and hashed assets, never API responses.
  * Recently viewed workspace data is kept in IndexedDB and cleared on sign-out.
  */
-const SHELL = "clearline-shell-v2";
+const SHELL = "clearline-shell-v3";
 const ASSETS = "clearline-assets-v2";
 const MAX_ASSETS = 140;
 
 self.addEventListener("install", (event) => {
-  event.waitUntil(caches.open(SHELL).then((c) => c.addAll(["/", "/app", "/favicon.svg", "/manifest.webmanifest"])));
+  event.waitUntil(caches.open(SHELL).then((c) => c.addAll(["/", "/app", "/theme.js", "/favicon.svg", "/manifest.webmanifest"])));
   self.skipWaiting();
 });
 

@@ -190,9 +190,8 @@ export const revenueGoalInput = z.object({
   target_minor: z.number().int().min(100).max(1e15),
 });
 
-// ------------------------------------------------------------------ Global tags
-export const TAG_COLORS = ["slate", "indigo", "emerald", "amber", "rose", "sky", "violet"] as const;
-export type TagColor = (typeof TAG_COLORS)[number];
+import { CHAT_ALERT_EVENTS, type ChatAlertEvent, renderEmailTemplate, TAG_COLORS, type TagColor } from "./extras-core";
+export { CHAT_ALERT_EVENTS, type ChatAlertEvent, renderEmailTemplate, TAG_COLORS, type TagColor };
 
 export const tagInput = z.object({
   name: text(40).min(1, "Tag name is required"),
@@ -231,8 +230,6 @@ export const publicBookingSubmitInput = z.object({
 });
 
 // ------------------------------------------------------------------ Slack / Teams alerts
-export const CHAT_ALERT_EVENTS = ["deal_won", "quote_accepted", "lead_submitted", "booking_created"] as const;
-export type ChatAlertEvent = (typeof CHAT_ALERT_EVENTS)[number];
 
 export const chatAlertInput = z.object({
   name: text(80).min(1, "Alert name is required"),
@@ -323,10 +320,4 @@ export const reassignMemberInput = z.object({
   remove_member: z.boolean().default(false),
 });
 
-/** Substitute {{variable}} tokens safely in email templates. */
-export function renderEmailTemplate(template: string, vars: Record<string, string | null | undefined>): string {
-  return template.replace(/\{\{\s*([a-z0-9_]+)\s*\}\}/gi, (_m, key: string) => {
-    const val = vars[key.toLowerCase()];
-    return val != null ? String(val) : "";
-  });
-}
+

@@ -1,6 +1,5 @@
 import type { QueryClient } from "@tanstack/react-query";
 import { createRootRouteWithContext, createRoute, createRouter, lazyRouteComponent, Outlet } from "@tanstack/react-router";
-import { Shell } from "./components/Shell";
 import { FullPageSpinner } from "./components/ui";
 import { safeNext } from "./lib/nav";
 import {
@@ -99,7 +98,11 @@ const verify = createRoute({ staticData: { title: "Signing in" }, getParentRoute
 const invite = createRoute({ staticData: { title: "Join workspace" }, getParentRoute: () => root, path: "/invite", component: lazyRouteComponent(() => import("./routes/Auth"), "InvitePage") });
 const onboarding = createRoute({ staticData: { title: "Create a workspace" }, getParentRoute: () => root, path: "/onboarding", component: lazyRouteComponent(() => import("./routes/Auth"), "OnboardingPage") });
 
-export const wsRoute = createRoute({ getParentRoute: () => root, path: "/w/$wid", component: Shell });
+export const wsRoute = createRoute({
+  getParentRoute: () => root,
+  path: "/w/$wid",
+  component: lazyRouteComponent(() => import("./components/Shell"), "Shell"),
+});
 
 // Route-level code splitting keeps the initial bundle small.
 const today = createRoute({

@@ -1,7 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
-import { renderEmailTemplate } from "../../../shared/extras";
+import { renderEmailTemplate } from "../../../shared/extras-core";
+import { IconMail } from "../Icons";
 import { Button, Dialog, Field, Input, Select, Textarea, useToast } from "../ui";
 import { api, type Rec } from "../../lib/api";
 import { invalidateRecords, useFeatures, useMe } from "../../lib/hooks";
@@ -194,7 +195,7 @@ export function SendEmailDialog({
   return (
     <>
       <Button variant="primary" onClick={() => setOpen(true)}>
-        ✉ Send email
+        <IconMail size={14} /> Send email
       </Button>
       <Dialog open={open} onClose={() => setOpen(false)} title={recipients.length > 1 ? "Send email" : `Email ${to}`}>
         <form

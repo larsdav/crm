@@ -4,6 +4,7 @@ import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { useState } from "react";
 import { formatPhone } from "../../shared/directory";
 import { EditableField } from "../components/EditableField";
+import { IconMail } from "../components/Icons";
 import { CatchMeUp, CompanyWebsite, DealHealth, PublicRecords, Suggestions } from "../components/Intel";
 import { RecordPicker } from "../components/RecordForms";
 import {
@@ -68,7 +69,7 @@ function RecordPageBody() {
     mutationFn: ({ patch }: PatchRecordVars) =>
       api<Full>(`/w/${wid}/${type}/${id}`, { method: "PATCH", body: patch, version: qc.getQueryData<Full>(key)?.version ?? rec.data?.version }),
     onSuccess: (data) => {
-      qc.setQueryData(key, (old: Full | undefined) => ({ ...data, related: old?.related ?? data.related }));
+      qc.setQueryData(key, (old: Full | undefined) => ({ ...data, related: data.related ?? old?.related }));
       invalidateRecords(qc, wid, type ?? undefined);
     },
     onError: (err) => {
@@ -235,7 +236,7 @@ function RecordPageBody() {
                       aria-label={`Open your mail app to email ${r.email}`}
                       title="Open in your mail app"
                     >
-                      ✉
+                      <IconMail size={15} />
                     </a>
                   ) : undefined
                 }

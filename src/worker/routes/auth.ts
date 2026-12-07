@@ -4,7 +4,7 @@ import { assertSsoNotRequired } from "./sso";
 import { z } from "zod";
 import { validTimeZone } from "../digest";
 import { magicLinkInput, notifyPrefsPatchSchema, parseNotifyPrefs, profileInput, tokenInput, verifyCodeInput } from "../../shared/schema";
-import { type AppEnv, type Ctx, exposeDevLinks, clientIp, jsonBody, parse } from "../lib/context";
+import { type AppEnv, type Ctx, exposeDevLinks, clientIp, jsonBody, parse, workspaceStub } from "../lib/context";
 import { AppError } from "../lib/errors";
 import { sendActionEmail } from "../lib/mail";
 import { takeUserDaily } from "../lib/usage";
@@ -164,14 +164,23 @@ auth.post("/auth/verify-code", async (c) => {
   return c.json({ ok: true });
 });
 
+async function closeAllUserSockets(env: Env, userId: string): Promise<void> {
+  const { results } = await env.DB.prepare(`SELECT workspace_id FROM memberships WHERE user_id = ?`)
+    .bind(userId)
+    .all<{ workspace_id: string }>();
+  await Promise.allSettled(results.map((r) => workspaceStub(env, r.workspace_id).closeUserSockets(userId)));
+}
+
 auth.post("/auth/logout", async (c) => {
   await destroySession(c, c.get("sessionHash"));
   return c.json({ ok: true });
 });
 
 auth.post("/auth/logout-all", async (c) => {
-  await c.env.DB.prepare(`DELETE FROM sessions WHERE user_id = ?`).bind(c.get("user").id).run();
+  const uid = c.get("user").id;
+  await c.env.DB.prepare(`DELETE FROM sessions WHERE user_id = ?`).bind(uid).run();
   await destroySession(c, undefined);
+  c.executionCtx.waitUntil(closeAllUserSockets(c.env, uid));
   return c.json({ ok: true });
 });
 
@@ -320,6 +329,8 @@ auth.delete("/me/sessions/:id", async (c) => {
   await c.env.DB.prepare(`DELETE FROM sessions WHERE id_hash = ? AND user_id = ?`).bind(matchedHash, uid).run();
   const current = matchedHash === c.get("sessionHash");
   if (current) await destroySession(c, matchedHash);
+  // Close open sockets so a revoked browser stops receiving live events immediately; remaining valid sessions reconnect cleanly.
+  c.executionCtx.waitUntil(closeAllUserSockets(c.env, uid));
   return c.json({ ok: true, revoked_current: current });
 });
 

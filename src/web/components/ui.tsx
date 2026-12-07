@@ -318,11 +318,50 @@ export const useToast = () => useContext(ToastCtx);
 
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([]);
-  const push = useCallback((t: Omit<Toast, "id">) => {
-    const id = Date.now() + Math.random();
-    setToasts((ts) => [...ts.slice(-3), { ...t, id }]);
-    setTimeout(() => setToasts((ts) => ts.filter((x) => x.id !== id)), t.action ? 8000 : 5000);
+  const timers = useRef<Map<number, ReturnType<typeof setTimeout>>>(new Map());
+
+  const dismiss = useCallback((id: number) => {
+    const t = timers.current.get(id);
+    if (t) {
+      clearTimeout(t);
+      timers.current.delete(id);
+    }
+    setToasts((ts) => ts.filter((x) => x.id !== id));
   }, []);
+
+  useEffect(() => {
+    const map = timers.current;
+    return () => {
+      for (const t of map.values()) clearTimeout(t);
+      map.clear();
+    };
+  }, []);
+
+  const push = useCallback(
+    (t: Omit<Toast, "id">) => {
+      const id = Date.now() + Math.random();
+      setToasts((ts) => {
+        const next = [...ts, { ...t, id }];
+        while (next.length > 4) {
+          const dropped = next.shift()!;
+          const oldTimer = timers.current.get(dropped.id);
+          if (oldTimer) {
+            clearTimeout(oldTimer);
+            timers.current.delete(dropped.id);
+          }
+        }
+        return next;
+      });
+      const ms = t.action || t.tone === "error" ? 8000 : 5000;
+      const timer = setTimeout(() => {
+        timers.current.delete(id);
+        setToasts((ts) => ts.filter((x) => x.id !== id));
+      }, ms);
+      timers.current.set(id, timer);
+    },
+    [],
+  );
+
   return (
     <ToastCtx.Provider value={push}>
       {children}
@@ -343,12 +382,20 @@ export function ToastProvider({ children }: { children: ReactNode }) {
                 className="font-semibold underline"
                 onClick={() => {
                   t.action!.onClick();
-                  setToasts((ts) => ts.filter((x) => x.id !== t.id));
+                  dismiss(t.id);
                 }}
               >
                 {t.action.label}
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => dismiss(t.id)}
+              aria-label="Dismiss notification"
+              className="ml-1 inline-flex size-6 shrink-0 items-center justify-center rounded opacity-75 hover:opacity-100"
+            >
+              ×
+            </button>
           </div>
         ))}
       </div>

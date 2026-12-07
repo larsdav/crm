@@ -13,7 +13,7 @@
  */
 import { env } from "cloudflare:test";
 import { exports } from "cloudflare:workers";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { IDP_CERT } from "./fixtures/saml-keys";
 import { api, createWorkspace, ORIGIN, type Session, signIn, uniqueEmail } from "./helpers";
 
@@ -339,3 +339,87 @@ describe("M8 & M9: onboarding dismiss role and delete permissions", () => {
     expect((await api(w(`/attachments/${att.id}`), { method: "DELETE", session: member })).status).toBe(204);
   });
 });
+
+describe("Sweep 2: live WebSocket scoping, session revocation, and click rate limit", () => {
+  async function connectLive(session: Session) {
+    const res = await exports.default.fetch(`${ORIGIN}/api/w/${wid}/live`, {
+      headers: { upgrade: "websocket", cookie: session.cookie, origin: ORIGIN },
+    });
+    expect(res.status).toBe(101);
+    const ws = res.webSocket!;
+    ws.accept();
+    const msgs: { object_type?: string; id?: string; op?: string }[] = [];
+    let closed = false;
+    ws.addEventListener("message", (ev) => {
+      try {
+        msgs.push(JSON.parse(String(ev.data)));
+      } catch {
+        // ignore non-JSON frames
+      }
+    });
+    ws.addEventListener("close", () => {
+      closed = true;
+    });
+    return { ws, msgs, isClosed: () => closed };
+  }
+
+  it("scopes live WebSocket change broadcasts in owner_only mode while still sending workspace-wide config", async () => {
+    const ownerConn = await connectLive(owner);
+    const memberConn = await connectLive(member);
+
+    await setVisibility("owner_only");
+    try {
+      const ownerPerson = (await api(w("/people"), { body: { first_name: "Private", owner_id: ownerId }, session: owner })).json;
+      await vi.waitFor(() => expect(ownerConn.msgs.some((m) => m.object_type === "people" && m.id === ownerPerson.id)).toBe(true));
+      // Brief settle window to ensure no frame leaked to member socket.
+      await new Promise((r) => setTimeout(r, 40));
+      expect(memberConn.msgs.some((m) => m.object_type === "people" && m.id === ownerPerson.id)).toBe(false);
+
+      // Workspace-wide config (tags) still reaches every connected tab.
+      const tag = (await api(w("/tags"), { body: { name: "BroadcastTag", color: "emerald" }, session: owner })).json;
+      await vi.waitFor(() => expect(memberConn.msgs.some((m) => m.object_type === "tags" && m.id === tag.id)).toBe(true));
+
+      // Member's own writes reach both member and admin.
+      const memberPerson = (await api(w("/people"), { body: { first_name: "Mine", owner_id: memberId }, session: member })).json;
+      await vi.waitFor(() => expect(memberConn.msgs.some((m) => m.object_type === "people" && m.id === memberPerson.id)).toBe(true));
+      await vi.waitFor(() => expect(ownerConn.msgs.some((m) => m.object_type === "people" && m.id === memberPerson.id)).toBe(true));
+    } finally {
+      ownerConn.ws.close();
+      memberConn.ws.close();
+      await setVisibility("workspace");
+    }
+  });
+
+  it("closes open live WebSockets on logout-all without deleting the user's calendar feed token", async () => {
+    const rev = await signIn(uniqueEmail("ws-revoke"));
+    await join(rev, "member");
+    const cal = await api(w("/calendar-feed"), { method: "POST", session: rev });
+    expect(cal.status).toBe(201);
+    const feedUrl = String(cal.json.url);
+
+    const conn = await connectLive(rev);
+    expect(conn.isClosed()).toBe(false);
+    const out = await api("/auth/logout-all", { method: "POST", session: rev });
+    expect(out.status).toBe(200);
+    await vi.waitFor(() => expect(conn.isClosed()).toBe(true));
+
+    // Calendar feed subscription stays intact (unlike workspace member removal).
+    const ics = await exports.default.fetch(feedUrl);
+    expect(ics.status).toBe(200);
+  });
+
+  it("rate-limits public click tracking redirects via RL_SEARCH", async () => {
+    const spy = vi.spyOn(env.RL_SEARCH, "limit").mockResolvedValueOnce({ success: false });
+    try {
+      const res = await exports.default.fetch(`${ORIGIN}/api/public/t/c/${wid}/any-token`, {
+        redirect: "manual",
+        headers: { "cf-connecting-ip": "198.51.100.240" },
+      });
+      expect(res.status).toBe(429);
+      expect(spy).toHaveBeenCalledWith({ key: "clk:198.51.100.240" });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+

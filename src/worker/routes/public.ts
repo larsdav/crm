@@ -419,6 +419,8 @@ publicRoutes.get("/t/o/:wid/:token", async (c) => {
 });
 
 publicRoutes.get("/t/c/:wid/:token", async (c) => {
+  const rl = await c.env.RL_SEARCH.limit({ key: `clk:${clientIp(c)}` });
+  if (!rl.success) throw new AppError("rate_limited", "Too many requests. Try again in a moment.");
   const ws = await resolveWorkspace(c, c.req.param("wid"));
   const token = validToken(c.req.param("token"));
   const res = await workspaceStub(c.env, ws.id).recordEmailClick(token);
