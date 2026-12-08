@@ -1,5 +1,5 @@
 import { reportSpec } from "../../shared/reports";
-import { replyAddress, sendToContact } from "../lib/mail";
+import { replyAddress, requireEmailsOn, sendToContact } from "../lib/mail";
 import { productInput, quoteInput, quotePatch } from "../../shared/quotes";
 import { Hono } from "hono";
 import { z } from "zod";
@@ -164,6 +164,7 @@ phase2.put("/email-settings", async (c) => {
 
 // ------------------------------------------------------------- send email
 phase2.post("/emails", async (c) => {
+  requireEmailsOn(c.env);
   requireRole(c, "member");
   await requirePermission(c, "send_email");
   if (c.get("apiKey")) throw new AppError("forbidden", "Email can only be sent by a signed-in user");

@@ -94,7 +94,15 @@ CRM_LOCAL_ONLY=1 npm run preview   # fully offline preview: no remote AI/Vectori
 
 ## Deploy
 
-**Live at https://crm.predigg.com** (first deployed 30 Nov 2026). The Turnstile secret is stored in the Worker, and predigg.com's Email Routing catch-all points at the Worker. The Worker rejects any address that isn't a `@crm.predigg.com` workspace alias.
+**Live at https://crm.predigg.com** (first deployed 30 Nov 2026).
+
+**Email is turned off in production** (`EMAILS_OFF = "1"` in `wrangler.jsonc`, the owner's choice, Dec 2026). The CRM then emails nobody except the sign-in link and code, without which no one could sign in:
+- Daily summaries, sequences, quote nudges, scheduled reports, "email owner" automations and booking confirmations don't send. Sequences, nudges and reports stand still and carry on from where they were once email is back on. Bookings still stand, unconfirmed.
+- Replies captured through reply capture are still logged, but not passed on to the rep.
+- Sending from a person's page, emailing a quote, "Send next step now" and invites are refused with "Email is turned off for this CRM, so nothing was sent."
+- Notices (a new passkey, an SSO change, a quote accepted, a booking for the host, ops alerts) are dropped. Ops alerts are still logged.
+
+Remove the line to send email again. The Turnstile secret is stored in the Worker, and predigg.com's Email Routing catch-all points at the Worker. The Worker rejects any address that isn't a `@crm.predigg.com` workspace alias.
 
 Production is `crm.predigg.com` (the `production` environment in `wrangler.jsonc`). These already exist in the Cloudflare account:
 - **D1:** `crm-control`. Migrations are applied automatically by the deploy command.

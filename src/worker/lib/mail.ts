@@ -15,10 +15,33 @@ function cleanAddress<T>(a: T): T {
 }
 
 /**
+ * EMAILS_OFF = "1" (wrangler.jsonc): the CRM emails nobody, except the sign-in link and code, without which
+ * no one could sign in. Background senders (daily summaries, sequences, quote nudges, scheduled reports,
+ * automations, booking confirmations, passed-on replies) stand still; a send someone asks for is refused
+ * with EmailsOff; notices (invite links aside, which are refused) are dropped. Set by the owner, Dec 2026.
+ */
+export function emailsOff(env: Env): boolean {
+  return env.EMAILS_OFF === "1";
+}
+
+export class EmailsOff extends AppError {
+  constructor() {
+    super("validation", "Email is turned off for this CRM, so nothing was sent.");
+  }
+}
+
+/** Throws EmailsOff when email is turned off: call it before a send someone asked for uses up any allowance. */
+export function requireEmailsOn(env: Env): void {
+  if (emailsOff(env)) throw new EmailsOff();
+}
+
+/**
  * Every email goes out through here. Subjects and display names often contain text someone else
  * typed (a record's name, a guest's name, an incoming subject), so they're flattened to one line.
+ * With email turned off it refuses everything but the sign-in email (`signIn`).
  */
-export function sendMail(env: Env, message: Message): Promise<EmailSendResult> {
+export function sendMail(env: Env, message: Message, opts: { signIn?: boolean } = {}): Promise<EmailSendResult> {
+  if (emailsOff(env) && !opts.signIn) return Promise.reject(new EmailsOff());
   const m = message as Message & { subject?: string; from?: unknown; replyTo?: unknown; to?: unknown };
   const clean = {
     ...m,
@@ -41,8 +64,11 @@ export async function sendActionEmail(
     url: string;
     code?: { label: string; value: string };
     outro?: string;
+    /** The sign-in link and code: the one email that still goes out with email turned off. */
+    signIn?: boolean;
   },
 ): Promise<void> {
+  if (emailsOff(env) && !opts.signIn) return; // a notice: dropped, so the request it rides on still works
   const formattedCode = opts.code ? opts.code.value.replace(/^(\d{3})(\d{3})$/, "$1 $2") : null;
   const codeHtml =
     opts.code && formattedCode
@@ -56,7 +82,7 @@ export async function sendActionEmail(
 <p style="color:#555;font-size:13px;margin-top:20px">${escapeHtml(outro)}</p>
 </body></html>`;
   const text = `${opts.intro}\n\n${opts.cta}: ${opts.url}${codeText}\n\n${outro}`;
-  await sendMail(env, { from: { email: env.MAIL_FROM, name: "Clearline" }, to: opts.to, subject: opts.subject, html, text });
+  await sendMail(env, { from: { email: env.MAIL_FROM, name: "Clearline" }, to: opts.to, subject: opts.subject, html, text }, { signIn: opts.signIn });
 }
 
 /**

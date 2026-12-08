@@ -5,7 +5,7 @@ import { type AppEnv, type Ctx, jsonBody, parse, parseIfMatch, requireRole, view
 import { ownsKey } from "../queue";
 import { AppError } from "../lib/errors";
 import { ensureQuotePdf, PdfUnavailable, quoteFilename, quoteHtml, renderQuotePdfBytes, storeQuotePdf } from "../quote-pdf";
-import { replyAddress, sendToContact } from "../lib/mail";
+import { replyAddress, requireEmailsOn, sendToContact } from "../lib/mail";
 import { takeUserDaily } from "../lib/usage";
 import { contentDisposition } from "../lib/net";
 
@@ -138,6 +138,7 @@ quotes.post("/quotes/:id/send", async (c) => {
   requireRole(c, "member");
   await requirePermission(c, "send_email");
   if (c.get("apiKey")) throw new AppError("forbidden", "Quotes can only be emailed by a signed-in user");
+  requireEmailsOn(c.env);
   const input = parse(
     z.object({
       person_id: z.string().regex(ID).optional(),

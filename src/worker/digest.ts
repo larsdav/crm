@@ -8,7 +8,7 @@
  * unsubscribe link (RFC 8058).
  */
 import { escapeHtml, randomToken } from "./lib/util";
-import { sendMail } from "./lib/mail";
+import { emailsOff, sendMail } from "./lib/mail";
 
 export const DIGEST_HOUR = 7;
 /** Must match the hourly entry in wrangler.jsonc "triggers.crons". */
@@ -59,6 +59,7 @@ export function validTimeZone(tz: string): boolean {
 
 /** Users whose local time is the digest hour and who haven't had today's digest. Paged so it scales. */
 export async function dueDigests(env: Env, now = Date.now()): Promise<{ user_id: string; date: string }[]> {
+  if (emailsOff(env)) return []; // email turned off: nothing to queue
   const out: { user_id: string; date: string }[] = [];
   let after = "";
   for (;;) {
@@ -135,6 +136,7 @@ export function buildDigest(appUrl: string, name: string | null, sections: Diges
 
 /** Send one user's digest for a local date. Safe to retry: the date is claimed before sending. */
 export async function sendDigest(env: Env, userId: string, date: string, now = Date.now()): Promise<"sent" | "empty" | "skipped"> {
+  if (emailsOff(env)) return "skipped"; // email turned off: the day is not claimed and nothing goes out
   const claim = await env.DB.prepare(
     `UPDATE users SET digest_sent_on = ?, unsubscribe_token = coalesce(unsubscribe_token, ?)
      WHERE id = ? AND digest = 1 AND (digest_sent_on IS NULL OR digest_sent_on <> ?) RETURNING email, name, timezone, unsubscribe_token`,

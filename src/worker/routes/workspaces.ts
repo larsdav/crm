@@ -5,7 +5,7 @@ import { reassignMemberInput } from "../../shared/extras";
 import { inviteInput, roleInput, tokenInput, workspaceInput } from "../../shared/schema";
 import { type AppEnv, exposeDevLinks, jsonBody, parse, requireRole, workspaceStub } from "../lib/context";
 import { AppError } from "../lib/errors";
-import { sendActionEmail } from "../lib/mail";
+import { requireEmailsOn, sendActionEmail } from "../lib/mail";
 import { DAY, randomAlias, randomToken, sha256, ulid } from "../lib/util";
 
 /** Routes that don't need an existing membership. */
@@ -102,6 +102,7 @@ workspaceAdmin.get("/members", async (c) => {
 
 workspaceAdmin.post("/invites", async (c) => {
   requireRole(c, "admin");
+  if (!exposeDevLinks(c)) requireEmailsOn(c.env); // the invite link only reaches them by email
   const { email, role } = parse(inviteInput, await jsonBody(c, 10_000));
   const m = c.get("membership");
   const existing = await c.env.DB.prepare(

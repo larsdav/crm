@@ -8,7 +8,7 @@ import { type AppEnv, type Ctx, clientIp, jsonBody, parse, workspaceStub } from 
 import { TRANSPARENT_GIF_BYTES } from "../lib/email-tracking";
 import { AppError } from "../lib/errors";
 import { buildIcsFeed, type CalendarEvent } from "../lib/ics";
-import { sendActionEmail, sendMail } from "../lib/mail";
+import { emailsOff, sendActionEmail, sendMail } from "../lib/mail";
 import { isSafeOutboundUrl } from "../lib/net";
 import { sha256, escapeHtml } from "../lib/util";
 import { verifyTurnstile } from "./auth";
@@ -300,7 +300,7 @@ publicRoutes.post("/book/:wid/:token/submit", async (c) => {
   // first name (no notes: this must not work as a way to mail arbitrary text), and counts
   // against the workspace's daily email allowance. Past it the booking still stands, unconfirmed.
   const guestFirst = res.booking.guest_name.trim().split(/\s+/)[0]?.replace(/[^\p{L}\p{M}'-]/gu, "").slice(0, 40) || "there";
-  const confirmGuest = await workspaceStub(c.env, ws.id).reserveDaily("email");
+  const confirmGuest = !emailsOff(c.env) && (await workspaceStub(c.env, ws.id).reserveDaily("email"));
   c.executionCtx.waitUntil(
     Promise.allSettled([
       confirmGuest
