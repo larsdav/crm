@@ -872,6 +872,7 @@ workspaceExtras.delete("/report-schedules/:id", async (c) => {
 
 workspaceExtras.post("/report-schedules/:id/send-now", async (c) => {
   requireRole(c, "member");
+  requireEmailsOn(c.env); // before any allowance is used or the report is run
   const id = idParam(c, "id", "Report schedule");
   await requireOwnerOrAdmin(c, "report_schedules", id);
   const m = c.get("membership");

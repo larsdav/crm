@@ -55,3 +55,38 @@ describe("email turned off", () => {
     expect(row?.digest_sent_on ?? null).not.toBe("2026-12-01");
   });
 });
+
+describe("email turned off, through the routes", () => {
+  const ctx = (jobs: Promise<unknown>[]) => ({ waitUntil: (p: Promise<unknown>) => jobs.push(p), passThroughOnException: () => {}, props: {} }) as unknown as ExecutionContext;
+  // "development" on a host that isn't localhost: no dev links, no Turnstile, so the real email path runs
+  const post = async (e: Env, path: string, body: unknown, jobs: Promise<unknown>[] = [], cookie?: string) => {
+    const { app } = await import("../src/worker/app");
+    const res = await app.request(`https://crm.example.com/api${path}`, {
+      method: "POST",
+      headers: { origin: "https://crm.example.com", "content-type": "application/json", "cf-connecting-ip": "198.51.100.77", ...(cookie ? { cookie } : {}) },
+      body: JSON.stringify(body),
+    }, e, ctx(jobs));
+    await Promise.allSettled(jobs);
+    return res;
+  };
+
+  it("the sign-in link still goes out, so no one is locked out", async () => {
+    const off = mailEnv(true);
+    const jobs: Promise<unknown>[] = [];
+    const res = await post({ ...off.env, ENVIRONMENT: "development" } as Env, "/auth/magic-link", { email: uniqueEmail("signin") }, jobs);
+    expect(res.status).toBe(202);
+    expect(off.sent).toHaveLength(1);
+    expect(off.sent[0].subject).toBe("Your Clearline sign-in link & code");
+  });
+
+  it("an invite is refused before it is made", async () => {
+    const s = await signIn(uniqueEmail("inviter"));
+    const wid = await createWorkspace(s);
+    const off = mailEnv(true);
+    const res = await post({ ...off.env, ENVIRONMENT: "development" } as Env, `/w/${wid}/invites`, { email: uniqueEmail("guest"), role: "member" }, [], s.cookie);
+    expect(res.status).toBe(422);
+    expect(((await res.json()) as { detail?: string }).detail ?? "").toContain("Email is turned off");
+    expect(off.sent).toEqual([]);
+    expect(await env.DB.prepare(`SELECT count(*) AS n FROM invites WHERE workspace_id = ?`).bind(wid).first<{ n: number }>()).toEqual({ n: 0 });
+  });
+});

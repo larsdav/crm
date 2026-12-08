@@ -332,7 +332,8 @@ publicRoutes.post("/book/:wid/:token/submit", async (c) => {
     ]),
   );
 
-  return c.json({ ok: true, booking: res.booking, link: res.link, ics }, 201);
+  // emailed: whether the guest's confirmation was sent (not with email off or past the day's allowance), so the page only promises one then
+  return c.json({ ok: true, booking: res.booking, link: res.link, ics, emailed: confirmGuest }, 201);
 });
 
 // ------------------------------------------------------------------ private calendar feed (.ics)
