@@ -14,6 +14,7 @@ import { MAX_SEQUENCE_ROUNDS, runWorkspaceSequenceBatch } from "./lib/sequence-r
 import { deletePrefix } from "./jobs";
 import { batchesBySize } from "./lib/batch";
 import { sendDigest } from "./digest";
+import { emailsOff } from "./lib/mail";
 
 export interface WebhookEvent {
   id: string;
@@ -114,6 +115,8 @@ function handleOne(msg: Message<QueueMessage>, env: Env): Promise<void> {
 async function hourlyJob(msg: Message<Extract<QueueMessage, { kind: "hourly" }>>, env: Env): Promise<void> {
   const { workspace_id: wid, at, round = 0 } = msg.body;
   if (!(await workspaceExists(env, wid))) return msg.ack();
+  // All three runners only send email: with email off they stand still and pick up where they were once it's back on.
+  if (emailsOff(env)) return msg.ack();
   const sequences = runWorkspaceSequenceBatch(env, wid, at).then(async (r) => {
     // More were due than one batch holds: carry on in a minute instead of waiting for the next hour.
     if (r.full && round < MAX_SEQUENCE_ROUNDS) {

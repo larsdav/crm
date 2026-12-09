@@ -10,7 +10,7 @@
 import type { Address } from "postal-mime";
 import type { EmailAddress } from "../do/workspace";
 import { ulid } from "../lib/util";
-import { sendMail } from "../lib/mail";
+import { emailsOff, sendMail } from "../lib/mail";
 
 const MAX_RAW_BYTES = 10 * 1024 * 1024;
 
@@ -301,6 +301,7 @@ async function handleReply(message: ForwardableEmailMessage, env: Env, workspace
     logged = !!id;
   }
   if (!rep) return; // The rep left the workspace: the reply is logged, there's no one to pass it to.
+  if (emailsOff(env)) return; // Email turned off: the reply is logged, not passed on.
   if (isAutomatedOrLoop(parsed.headers, message.headers, sender, from.email, env.INBOUND_DOMAIN)) return;
   if (env.RL_EMAIL && !(await env.RL_EMAIL.limit({ key: `reply:${workspaceId}:${token}` })).success) return;
 

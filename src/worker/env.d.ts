@@ -15,6 +15,8 @@ interface Env {
   SEC_CONTACT_EMAIL?: string;
   /** Where operational alerts go (backups failing, erasure clean-up stuck). Optional: they're always logged too. */
   OPS_ALERT_EMAIL?: string;
+  /** "1": the CRM emails nobody but the sign-in link (src/worker/lib/mail.ts `emailsOff`). */
+  EMAILS_OFF?: string;
   /** Secret mixed into stored sign-in code hashes (HMAC key). Any long random string. */
   AUTH_PEPPER?: string;
 }

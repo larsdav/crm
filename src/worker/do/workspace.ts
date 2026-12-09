@@ -88,7 +88,7 @@ import {
   type TrashItem,
   type TrashPurgeResult,
 } from "./trash";
-import { sendMail } from "../lib/mail";
+import { emailsOff, sendMail } from "../lib/mail";
 import * as sampleData from "./sample-data";
 import * as bookingsDo from "./bookings";
 import { FREEMAIL } from "./bookings";
@@ -2071,8 +2071,8 @@ export class WorkspaceDO extends DurableObject<Env> {
                 .bind(record.owner_id as string, this.workspaceId())
                 .first<{ email: string }>()
             : null;
-          if (!owner) {
-            markDone(); // No owner to notify: nothing to do.
+          if (!owner || emailsOff(this.env)) {
+            markDone(); // No owner to notify, or email turned off: nothing to do.
             continue;
           }
           if (!(await this.reserveDaily("email"))) throw new AppError("rate_limited", "Daily workspace email limit reached");

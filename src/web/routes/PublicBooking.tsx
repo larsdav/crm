@@ -41,6 +41,7 @@ interface BookingResult {
   booking: { id: string; guest_name: string; guest_email: string; start_at: number; end_at: number };
   link: { title: string; duration_min: number; location: string };
   ics: string;
+  emailed?: boolean;
 }
 
 /**
@@ -162,7 +163,11 @@ export function PublicBookingPage() {
               <span className="text-muted">Where:</span> {link.location}
             </div>
           </div>
-          <p className="mt-3 text-xs text-muted">A confirmation email has been sent to {confirmed.booking.guest_email}.</p>
+          <p className="mt-3 text-xs text-muted">
+            {confirmed.emailed
+              ? `A confirmation email has been sent to ${confirmed.booking.guest_email}.`
+              : "No confirmation email is sent: download the calendar invite to keep the time."}
+          </p>
           {confirmed.ics && (
             <div className="mt-4">
               <Button variant="primary" onClick={downloadIcs}>

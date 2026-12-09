@@ -36,7 +36,7 @@ import { type AppEnv, type Ctx, hasRole, jsonBody, limitedBody, parse, requireRo
 import { prepareTrackedEmail } from "../lib/email-tracking";
 import { ownsKey } from "../queue";
 import { AppError } from "../lib/errors";
-import { RecipientBlocked, replyAddress, sendToContact, withUnsubscribe } from "../lib/mail";
+import { RecipientBlocked, replyAddress, requireEmailsOn, sendToContact, withUnsubscribe } from "../lib/mail";
 import { requireAiBudget, requireEmailBudget } from "../lib/usage";
 import { isSafeOutboundUrl } from "../lib/net";
 import { deliverReportSchedule, memberEmails, type ReportScheduleRow } from "../lib/report-scheduler";
@@ -481,6 +481,7 @@ workspaceExtras.post("/sequences/enrollments/:id/send-next", async (c) => {
   requireRole(c, "member");
   humanSender(c);
   await requirePermission(c, "send_email");
+  requireEmailsOn(c.env);
   const eid = idParam(c, "id", "Enrollment");
   await requireEmailBudget(c);
   const doStub = stub(c);
@@ -871,6 +872,7 @@ workspaceExtras.delete("/report-schedules/:id", async (c) => {
 
 workspaceExtras.post("/report-schedules/:id/send-now", async (c) => {
   requireRole(c, "member");
+  requireEmailsOn(c.env); // before any allowance is used or the report is run
   const id = idParam(c, "id", "Report schedule");
   await requireOwnerOrAdmin(c, "report_schedules", id);
   const m = c.get("membership");

@@ -99,6 +99,7 @@ auth.post("/auth/magic-link", async (c) => {
         label: "Opening this on a different device? Enter this 6-digit code on the sign-in screen:",
         value: code,
       },
+      signIn: true,
     }).catch((err) => console.error("magic link email failed", err)),
   );
   return c.json({ ok: true }, 202);
